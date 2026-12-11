@@ -5,7 +5,7 @@ Canonical encoding (the TypeScript web verifier must match it byte for byte):
     encoded as UTF-8, with Python's default ensure_ascii=True (non-ASCII becomes \\uXXXX).
 The plan hash is the lowercase hex sha256 of those bytes. Plain types only: strings,
 ints, null, lists, objects. Family params are enforced as ints (|x| <= 2^53-1, no bools) or strings, hashed as given:
-strings so number formatting cannot differ between Python and JavaScript.
+so number formatting cannot differ between Python and JavaScript.
 """
 
 from __future__ import annotations
