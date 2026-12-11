@@ -38,15 +38,24 @@ def vec(plant_p, control_p, target_p=0.5):
     return V(p)
 
 
-def expected(p, unavailable=frozenset()):
-    """Round score from the documented formula, computed independently of scoring.py."""
+def brier_success(p, unavailable=frozenset()):
+    """S = 1 - mean[w (p - y)^2] over available plants/controls, computed independently."""
     terms = []
     for e in PLAN.endpoints:
         if e.role == "target" or e.label in unavailable:
             continue
         y, w = (1.0, 1.0) if e.role == "plant" else (0.0, 3.0)
         terms.append(w * (p.get(e.label, 0.5) - y) ** 2)
-    return max(0.0, 1 - sum(terms) / len(terms)) if terms else 0.0
+    return (1 - sum(terms) / len(terms)) if terms else None
+
+
+def expected(p, unavailable=frozenset()):
+    """Skill score max(0, (S - S0) / (1 - S0)), S0 = S with every p = 0.5."""
+    s = brier_success(p, unavailable)
+    if s is None:
+        return 0.0
+    s0 = brier_success({}, unavailable)
+    return max(0.0, (s - s0) / (1 - s0))
 
 
 def test_perfect_miner_scores_one():
@@ -139,6 +148,46 @@ def test_always_clean_scores_below_reference():
     assert ref["ref"] > ref["clean"]
     assert ref["ref"] == pytest.approx(expected(vec(0.9, 0.1).p))
     assert ref["ref"] > 0.8
+    assert ref["clean"] == 0.0
+
+
+def test_zero_effort_miners_score_zero():
+    s0 = brier_success({})
+    assert s0 == pytest.approx(1 - (10 * 0.25 + 5 * 0.75) / 15)
+    got = round_scores(PLAN, {
+        "const": V({l: 0.5 for l in PLANTS + CONTROLS + TARGETS}),
+        "junk": V({"zz": 0.5}),
+        "junk2": V({"zz": 0.9, "yy": 0.1}),
+        "clean": vec(0.05, 0.05),
+    }, set())
+    assert got == {"const": 0.0, "junk": 0.0, "junk2": 0.0, "clean": 0.0}
+
+
+def test_reference_like_skill_value():
+    p = vec(0.9, 0.1).p
+    s = 1 - (10 * 0.1**2 + 5 * 3 * 0.1**2) / 15
+    s0 = 1 - (10 * 0.25 + 5 * 3 * 0.25) / 15
+    assert round_scores(PLAN, {"r": V(p)}, set())["r"] == pytest.approx((s - s0) / (1 - s0))
+    assert round_scores(PLAN, {"r": V(p)}, set())["r"] == pytest.approx(expected(p))
+
+
+def test_sybil_digest_ignores_targets_and_extra_keys():
+    base = vec(0.9, 0.1).p
+    a = V(dict(base))
+    b = V(dict(base, **{TARGETS[0]: 0.99, "zz": 0.3}))
+    c = V({k: v for k, v in base.items() if k not in TARGETS})
+    one = round_scores(PLAN, {"x": a}, set())["x"]
+    s = round_scores(PLAN, {"a": a, "b": b, "c": c}, set())
+    for v in s.values():
+        assert v == pytest.approx(one / 3)
+
+
+def test_sybil_digest_omitted_equals_half():
+    base = vec(0.9, 0.1).p
+    half = dict(base, **{PLANTS[0]: 0.5})
+    omitted = {k: v for k, v in base.items() if k != PLANTS[0]}
+    s = round_scores(PLAN, {"a": V(half), "b": V(omitted)}, set())
+    assert s["a"] == s["b"] == pytest.approx(expected(half) / 2)
 
 
 def test_targets_never_scored():
@@ -161,7 +210,7 @@ def test_ema_ramp_and_decay():
     assert out["new"] == pytest.approx(0.3 * 1.0)
     assert out["old"] == pytest.approx(0.7 * 0.8)
     assert out["both"] == pytest.approx(0.3 * 1.0 + 0.7 * 0.5)
-    assert set(out) == {"old", "new", "both"}
+    assert list(out) == ["old", "both", "new"]
     assert ema({"a": 1.0}, {"a": 0.0}, alpha=0.5)["a"] == pytest.approx(0.5)
 
 
@@ -220,3 +269,27 @@ def test_headline_respects_unavailable_counts():
     p = {PLANTS[0]: 1.0}
     h = headline(PLAN, {"a": V(p)}, {"a": 1.0}, un)
     assert h == Headline(caught_pct=33.3, false_accusation_pct=0.0, n_plants=3, n_controls=4)
+
+
+def test_real_target_verdicts_pools_shared_slug():
+    t0, t1, t2 = TARGETS[:3]
+    plan = PLAN.model_copy(deep=True)
+    for e in plan.endpoints:
+        if e.label in (t0, t1):
+            e.provider_slug = "shared"
+    out = real_target_verdicts(plan, {"a": V({t0: 1.0, t1: 0.0}), "b": V({t1: 0.5})}, {"a": 0.5, "b": 0.5})
+    # pooled over both labels and both miners: (0.5*1 + 0.5*0 + 0.5*0.5) / 1.5
+    assert out["shared"] == pytest.approx(0.75 / 1.5)
+    assert t2 not in out and len(out) == 1
+
+
+def test_headline_counts_five_sybils_as_one_miner():
+    one = round_scores(PLAN, {"x": vec(0.9, 0.1)}, set())["x"]
+    sy = {f"s{i}": vec(0.9, 0.1) for i in range(5)}
+    scores = round_scores(PLAN, {**sy, "honest": vec(0.0, 1.0, 0.5)}, set())
+    scores["honest"] = one  # equal-weight single rival, opposite opinion
+    verdicts = {**sy, "honest": vec(0.1, 0.9)}
+    assert sum(scores[k] for k in sy) == pytest.approx(one)
+    h = headline(PLAN, verdicts, scores)
+    # sybils (total weight one) tie the lone rival: network p = 0.5 -> nothing flagged
+    assert h.caught_pct == 0.0 and h.false_accusation_pct == 0.0
