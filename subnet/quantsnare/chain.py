@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+
 import bittensor as bt
 
 from .types import Neuron
 
+log = logging.getLogger("quantsnare.chain")
 CHANNEL = 0
 
 
@@ -29,6 +32,7 @@ class Chain:
     def __init__(self, wallet: bt.Wallet):
         self.wallet = wallet
         self._client: bt.Client | None = None
+        self.last_reveal_round: int | None = None
 
     @property
     def client(self) -> bt.Client:
@@ -108,10 +112,20 @@ class Chain:
         return out
 
     async def set_weights(self, netuid: int, weights: dict[int, float]) -> str:
-        """Set weights (commit-reveal handled by the SDK). Returns the extrinsic id."""
+        """Set weights (timelocked commit-reveal handled by the SDK). Returns the extrinsic id;
+        the drand round the chain reveals them at is logged and kept in last_reveal_round."""
         intent = bt.SetWeights(netuid=netuid, weights=weights)
         result = (await self.client.execute(intent, self.wallet)).raise_for_failure()
-        return result.extrinsic_id or result.block_hash or ""
+        rr = (result.data or {}).get("reveal_round")
+        self.last_reveal_round = int(rr) if rr is not None else None
+        ref = result.extrinsic_id or result.block_hash or ""
+        log.info("weights committed (%s) for %d uids; chain reveals them at drand round %s",
+                 ref, len(weights), rr)
+        return ref
+
+    async def hyperparameters(self, netuid: int) -> dict:
+        """Subnet hyperparameters as a flat name -> raw value dict ({} if the subnet is gone)."""
+        return await self.client.read("subnet_hyperparameters", netuid=netuid) or {}
 
     async def incentive(self, netuid: int) -> dict[int, float]:
         mg = await self.client.subnets.metagraph(netuid, commitments=False)

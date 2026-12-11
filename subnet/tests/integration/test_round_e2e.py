@@ -29,6 +29,8 @@ from tests.integration.test_chain import _set_weights_respecting_rate_limit
 from tests.integration.test_localnet import NETWORK, _load_bootstrap
 from tests.test_store import BASE, TOKEN, FakeBlob
 
+POOL_INVALID = "The pool marked the extrinsic invalid"
+
 pytestmark = pytest.mark.integration
 
 REGISTRY = [
@@ -125,10 +127,15 @@ async def test_round_e2e(tmp_path):
             try:
                 await _set_weights_respecting_rate_limit(chain, netuid, {uid_last: 1.0})
                 break
-            except ChainError as exc:  # stale drand estimate on 0.25 s blocks: retry
-                if STALE_DRAND not in str(exc) or attempt == 2:
+            except ChainError as exc:
+                if attempt == 2:
                     raise
-                await asyncio.sleep(2)
+                if STALE_DRAND in str(exc):  # stale drand estimate on 0.25 s blocks: retry
+                    await asyncio.sleep(2)
+                elif POOL_INVALID in str(exc):  # rate limit seen by the pool (test_chain just
+                    await asyncio.sleep(100 * 0.25 + 2)  # set weights): wait out 100 blocks
+                else:
+                    raise
 
         settings = Settings(openrouter_api_key="sk-or-sim", blob_rw_token=TOKEN,
                             blob_base_url=BASE, network=NETWORK, netuid=netuid,
@@ -160,9 +167,15 @@ async def test_round_e2e(tmp_path):
         assert len(blob.puts) == 4  # the Blob write budget: 4 PUTs per round
         # verify against the chain, at the commit block
         code = await cli.verify_round(out.round_id, base_url=BASE, chain=chain,
+                                      validator=wallet.hotkey.ss58_address,
                                       http=httpx.AsyncClient(
                                           transport=httpx.MockTransport(blob.handler)))
         assert code == 0
+        # keep-alive inputs: the SDK's commit reveal round, and the bootstrap's raised cutoff
+        # (500 blocks at tempo 10) -> weights re-submitted every 250 blocks between rounds
+        assert chain.last_reveal_round is not None
+        assert await v._keepalive_interval() == 250
+        assert not await v.keep_alive(250)  # weights were just set: not due yet
     finally:
         stop.set()
         if miners_task is not None:

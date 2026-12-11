@@ -10,6 +10,13 @@ One round, in order:
                   verdicts and publish their sha256 before the reveal round
   7. open         all sealed verdicts concurrently once the drand reveal round is out
   8. score  9. set weights  10. publish the reveal (Blob store)
+Chain incentive is read at the start of the next round and recorded for the previous one
+(commit-reveal weights need a reveal and an epoch before they move incentive).
+
+Between rounds run_forever keeps the validator active: it re-submits the current EMA weights
+every max(weights_rate_limit + 5, activity_cutoff // 2) blocks (subnet hyperparameters), so the
+chain never drops it as inactive during a long QS_ROUND_SECONDS gap. No Blob writes and no
+OpenRouter calls; all-zero EMA means skip; failures are logged, never raised.
 
 Probe dedupe: probes are keyed by the canonical JSON of {messages, max_tokens} plus their
 occurrence index within the asking miner's suite. Identical probes from different miners
@@ -18,7 +25,9 @@ suite repeats on purpose (the reference's det_repeat pair) still runs twice.
 
 A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
 run_forever from starting new rounds (the process stays alive). Any other per-miner or
-per-endpoint failure is isolated: the endpoint becomes unavailable, the miner scores 0.
+per-endpoint failure is isolated: the endpoint becomes unavailable, the miner scores 0. Any
+other error that escapes the round marks its index entry "failed" (published with the next
+index write) and is re-raised to run_forever, which logs it and waits for the next round.
 """
 
 from __future__ import annotations
@@ -67,6 +76,7 @@ WEIGHTS_RATE_LIMIT_BLOCKS = 100
 WEIGHTS_ATTEMPTS = 3
 STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5
+KEEPALIVE_POLL_S = 12.0
 EXTERNAL = "external"
 
 Opener = Callable[[str, float], Awaitable[bytes]]
@@ -80,7 +90,7 @@ class MinerError(Exception):
 @dataclass
 class RoundOutcome:
     round_id: int
-    status: str  # revealed | paused_credit
+    status: str  # revealed | paused_credit (other failures raise)
     reveal_round: int = 0
     plan_hash: str = ""
     scores: dict[str, float] = field(default_factory=dict)
@@ -100,6 +110,21 @@ async def _default_opener(sealed_hex: str, deadline_s: float) -> bytes:
 
 def has_axon(n: Neuron) -> bool:
     return bool(n.ip) and n.ip != "0.0.0.0" and bool(n.port)
+
+
+def activity_cutoff(hp: dict) -> int:
+    """Effective activity cutoff in blocks: activity_cutoff_factor (per-mille of tempo) x tempo
+    / 1000 when the chain has the factor, else the legacy activity_cutoff."""
+    factor, tempo = hp.get("activity_cutoff_factor"), hp.get("tempo")
+    if factor and tempo:
+        return int(factor) * int(tempo) // 1000
+    return int(hp.get("activity_cutoff") or 0)
+
+
+def keepalive_interval(hp: dict) -> int:
+    """Blocks between keep-alive weight submissions."""
+    rate = int(hp.get("weights_rate_limit") or WEIGHTS_RATE_LIMIT_BLOCKS)
+    return max(rate + 5, activity_cutoff(hp) // 2)
 
 
 def probe_keys(suite: ProbeSuite) -> list[ProbeKey]:
@@ -162,6 +187,7 @@ class Validator:
         probe_budget_s: float = PROBE_BUDGET_S,
         margin_s: float = MARGIN_S,
         weights_retry_s: float = 2.0,
+        keepalive_poll_s: float = KEEPALIVE_POLL_S,
     ):
         self.settings = settings
         self.chain = chain
@@ -176,6 +202,7 @@ class Validator:
         self.probe_budget_s = probe_budget_s
         self.margin_s = margin_s
         self.weights_retry_s = weights_retry_s
+        self.keepalive_poll_s = keepalive_poll_s
         self.state = ValidatorState(Path(state_path) if state_path else None)
         self.budget = WriteBudget(settings.blob_max_writes_30d, self.state.blob_writes,
                                   on_change=self.state.save)
@@ -361,8 +388,11 @@ class Validator:
         if not self._store_loaded:
             await self.store.load()
             self._store_loaded = True
+        previous = max(self.state.last_round_id, self.store.last_round_id)
+        if previous:
+            await self._record_incentive(previous)
         registry = [p for p in await self.router.fetch_registry(self.model) if p.supports_logprobs]
-        round_id = max(self.state.last_round_id, self.store.last_round_id) + 1
+        round_id = previous + 1
         plan = make_plan(round_id, registry, self.rng, self.families, model=self.model)
         self.plan = plan
         digest = plan_hash(plan)
@@ -382,6 +412,25 @@ class Validator:
             self.paused = True
             await self._publish("paused status", self.store.set_status("paused_credit"))
             return RoundOutcome(round_id, "paused_credit", reveal_round, digest)
+        except BaseException:
+            self.store.abort_round()  # entry -> "failed", carried by the next index write
+            raise
+
+    async def _record_incentive(self, round_id: int) -> None:
+        """Chain incentive per miner kind, recorded for `round_id` (the previous round)."""
+        try:
+            neurons = await self.chain.miners(self.settings.netuid)
+            inc = await self.chain.incentive(self.settings.netuid)
+            kinds = self._kinds()
+            by_kind: dict[str, float] = {}
+            for n in self._select_miners(neurons):
+                kind = kinds.get(n.hotkey, EXTERNAL)
+                by_kind[kind] = by_kind.get(kind, 0.0) + float(inc.get(n.uid, 0.0))
+            self.store.record_incentive(round_id, by_kind)
+            log.info("incentive after round %d: %s", round_id,
+                     {k: round(v, 4) for k, v in sorted(by_kind.items())})
+        except Exception as exc:
+            log.warning("could not read incentive (%s)", _brief(exc))
 
     async def _finish_round(self, plan: RoundPlan, registry: list[ProviderInfo], digest: str,
                             reveal_round: int) -> RoundOutcome:
@@ -437,26 +486,22 @@ class Validator:
         weights = scoring.to_weights(self.state.ema, uid_of)
         weights_set = await self._set_weights(weights)
 
-        try:
-            inc = await self.chain.incentive(netuid)
-            by_kind: dict[str, float] = {}
-            for hk, (uid, kind) in meta.items():
-                by_kind[kind] = by_kind.get(kind, 0.0) + float(inc.get(uid, 0.0))
-            self.store.record_incentive(round_id, by_kind)
-        except Exception as exc:
-            log.warning("could not read incentive (%s)", _brief(exc))
-
         available = plan.model_copy(update={
             "endpoints": [e for e in plan.endpoints if e.label not in unavailable]})
         real = scoring.real_target_verdicts(available, verdicts, scores)
-        head = scoring.headline(plan, verdicts, scores, unavailable)
+        valid = any(v is not None for v in verdicts.values())
+        head = scoring.headline(plan, verdicts, scores, unavailable) if valid else None
         signed = signed_verdict_list(self.wallet, model=plan.model, round_id=round_id,
                                      real_verdicts=real)
         await self._publish("reveal", self.store.reveal_round(
             plan, scores, verdicts, real, head, cost, signed, unavailable=unavailable,
             miners=meta))
-        log.info("round %d revealed: caught %.1f%%, false accusations %.1f%%, $%.4f",
-                 round_id, head.caught_pct, head.false_accusation_pct, cost)
+        if head is None:
+            log.warning("round %d revealed with no valid verdicts (none opened), $%.4f",
+                        round_id, cost)
+        else:
+            log.info("round %d revealed: caught %.1f%%, false accusations %.1f%%, $%.4f",
+                     round_id, head.caught_pct, head.false_accusation_pct, cost)
         return RoundOutcome(round_id, "revealed", reveal_round, digest, scores, dict(self.state.ema),
                             weights, weights_set, head, cost, unavailable, verdicts,
                             {hk: kind for hk, (_uid, kind) in meta.items()})
@@ -489,23 +534,59 @@ class Validator:
         self.state.save()
         return True
 
+    async def keep_alive(self, interval: int) -> bool:
+        """Re-submit the current EMA weights if `interval` blocks passed since the last set.
+        Returns whether weights were set. Never raises."""
+        try:
+            head = await self.chain.block()
+            last = self.state.last_weights_block
+            if last is not None and 0 <= head - last < interval:
+                return False
+            neurons = await self.chain.miners(self.settings.netuid)
+            uid_of = {n.hotkey: n.uid for n in neurons if n.hotkey != self.self_ss58}
+            weights = scoring.to_weights(self.state.ema, uid_of)
+            if not weights:
+                return False
+            log.info("weights keep-alive at block %d (last set %s, interval %d)",
+                     head, last, interval)
+            return await self._set_weights(weights)
+        except Exception as exc:
+            log.warning("weights keep-alive failed (%s); continuing", _brief(exc))
+            return False
+
+    async def _keepalive_interval(self) -> int:
+        try:
+            hp = await self.chain.hyperparameters(self.settings.netuid) or {}
+            return keepalive_interval(hp)
+        except Exception as exc:
+            log.warning("could not read hyperparameters (%s); keep-alive every %d blocks",
+                        _brief(exc), WEIGHTS_RATE_LIMIT_BLOCKS + 5)
+            return WEIGHTS_RATE_LIMIT_BLOCKS + 5
+
+    async def between_rounds(self, until: float) -> None:
+        """Wait until monotonic time `until`, keeping the weights alive."""
+        interval = await self._keepalive_interval()
+        log.info("weights keep-alive every %d blocks until the next round", interval)
+        while (left := until - time.monotonic()) > 0:
+            await self.keep_alive(interval)
+            await asyncio.sleep(min(left, self.keepalive_poll_s))
+
     async def run_forever(self) -> None:
         announced = False
         while True:
+            started = time.monotonic()
             if self.paused:
                 if not announced:
                     log.error("paused: OpenRouter credit exhausted. Top up and restart.")
                     announced = True
-                await asyncio.sleep(self.settings.round_seconds)
-                continue
-            started = time.monotonic()
-            try:
-                await self.run_round()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.exception("round failed; next round after the usual spacing")
-            await asyncio.sleep(max(0.0, self.settings.round_seconds - (time.monotonic() - started)))
+            else:
+                try:
+                    await self.run_round()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("round failed; next round after the usual spacing")
+            await self.between_rounds(started + self.settings.round_seconds)
 
 
 def _brief(exc: BaseException) -> str:

@@ -90,6 +90,12 @@ class FakeChain:
         self.pruned: set[int] = set()
         self.weights_error: Exception | None = None
         self.stale_drand_errors = 0
+        self.miners_error: Exception | None = None
+        self.block_error: Exception | None = None
+        self.block_step = 0  # blocks the head advances per block() call
+        self.hp: dict | Exception = {"weights_rate_limit": 100, "activity_cutoff_factor": 50000,
+                                     "tempo": 10}  # keep-alive interval 250 blocks
+        self.incentive_of: dict[int, float] | None = None
 
     async def commit_plan_hash(self, netuid, hex_hash):
         self.events.append(("commit", hex_hash))
@@ -110,10 +116,20 @@ class FakeChain:
         return (await self.plan_commitment(netuid, hotkey, block))[0]
 
     async def miners(self, netuid):
+        if self.miners_error:
+            raise self.miners_error
         return self.neurons
 
     async def block(self):
+        if self.block_error:
+            raise self.block_error
+        self.head += self.block_step
         return self.head
+
+    async def hyperparameters(self, netuid):
+        if isinstance(self.hp, Exception):
+            raise self.hp
+        return self.hp
 
     async def set_weights(self, netuid, weights):
         if self.stale_drand_errors:
@@ -126,6 +142,8 @@ class FakeChain:
         return "0xabc"
 
     async def incentive(self, netuid):
+        if self.incentive_of is not None:
+            return self.incentive_of
         return {n.uid: 0.1 for n in self.neurons}
 
 
@@ -370,8 +388,12 @@ async def test_miner_set_is_every_axon_serving_neuron(tmp_path, wallet):
     doc = env.blob.doc(f"rounds/{out.round_id}.json")
     kinds = {m["hotkey"]: (m["uid"], m["kind"]) for m in doc["miners"]}
     assert kinds == {hk(1): (2, "reference"), hk(9): (9, "external")}
+    assert env.blob.doc("index.json")["incentive"] == {}  # read lagged, at the next round
+    env.chain.head += 500
+    await env.validator.run_round()
     index = env.blob.doc("index.json")
-    assert set(index["incentive"]) == {"reference", "external"}
+    assert index["incentive"] == {"reference": [{"round_id": out.round_id, "value": 0.1}],
+                                  "external": [{"round_id": out.round_id, "value": 0.1}]}
 
 
 async def test_sealed_hashes_published_before_opening(tmp_path, wallet):
@@ -419,6 +441,12 @@ async def test_weights_skipped_when_all_zero_and_errors_never_crash(tmp_path, wa
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "garbage")])
     out = await env.validator.run_round()
     assert out.status == "revealed" and out.weights == {} and env.chain.weights == []
+    # no verdict opened: headline null and no_valid_verdicts, never "caught 0%" (M6)
+    assert out.headline is None
+    doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    assert doc["headline"] is None and doc["no_valid_verdicts"] is True
+    entry = env.blob.doc("index.json")["rounds"][0]
+    assert entry["headline"] is None and entry["no_valid_verdicts"] is True
     env2 = Env(tmp_path / "b", wallet, [FakeMiner(hk(1), "oracle")])
     env2.chain.weights_error = RuntimeError("chain says no")
     out2 = await env2.validator.run_round()
@@ -567,3 +595,181 @@ async def test_stale_drand_weights_commit_is_retried(tmp_path, wallet):
     env2.chain.stale_drand_errors = 5
     out2 = await env2.validator.run_round()
     assert out2.status == "revealed" and not out2.weights_set
+
+
+# ---- fix round 1 ----------------------------------------------------------------------------
+
+async def test_failed_round_entry_is_failed_and_published_by_next_round(tmp_path, wallet):
+    """I1: an error after the commit leaves no fake "sealed" entry behind."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    env.chain.miners_error = RuntimeError("metagraph read failed")
+    with pytest.raises(RuntimeError, match="metagraph"):
+        await env.validator.run_round()
+    assert env.blob.puts == []  # marking it failed costs no write
+    env.chain.miners_error = None
+    env.chain.head += 500
+    out = await env.validator.run_round()
+    assert out.round_id == 2
+    rounds = env.blob.doc("index.json")["rounds"]
+    assert [(r["id"], r["status"]) for r in rounds] == [(2, "revealed"), (1, "failed")]
+
+
+async def test_failed_reveal_write_marks_round_failed(tmp_path, wallet):
+    """I1: "revealed" only after the round document PUT succeeded."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    orig = env.blob.handler
+
+    def refuse_reveal(req):
+        if req.method == "PUT" and req.url.params["pathname"] == "rounds/1.json" and any(
+                r.url.params["pathname"] == "rounds/1.json" for r, _ in env.blob.puts):
+            return httpx.Response(403, json={"error": {"code": "forbidden"}})
+        return orig(req)
+
+    env.blob.handler = refuse_reveal
+    out = await env.validator.run_round()  # Blob failures are logged; the round still scores
+    assert out.weights_set
+    assert blob_puts(env) == ["rounds/1.json"]  # no index advertising a missing reveal
+    env.blob.handler = orig
+    env.chain.head += 500
+    await env.validator.run_round()
+    rounds = env.blob.doc("index.json")["rounds"]
+    assert [(r["id"], r["status"]) for r in rounds] == [(2, "revealed"), (1, "failed")]
+
+
+def test_keepalive_interval_from_hyperparameters():
+    hp = {"weights_rate_limit": 100, "activity_cutoff_factor": 50000, "tempo": 10}
+    assert vmod.activity_cutoff(hp) == 500 and vmod.keepalive_interval(hp) == 250
+    assert vmod.keepalive_interval({**hp, "activity_cutoff_factor": 13889}) == 105  # cutoff 138
+    assert vmod.keepalive_interval({"weights_rate_limit": 100, "activity_cutoff": 5000}) == 2500
+    assert vmod.keepalive_interval({}) == 105
+
+
+async def test_keepalive_resubmits_ema_weights_every_interval(tmp_path, wallet):
+    """I2a: between rounds the current EMA weights are re-submitted every interval blocks, with
+    no Blob writes and no provider calls."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))])
+    out = await env.validator.run_round()
+    assert out.weights_set and env.validator.state.last_weights_block == 1000
+    puts, calls = len(env.blob.puts), len(env.router.calls)
+    v = env.validator
+    env.chain.head = 1249
+    assert not await v.keep_alive(250)
+    env.chain.head = 1250
+    assert await v.keep_alive(250)
+    assert env.chain.weights[-1] == out.weights and v.state.last_weights_block == 1250
+    env.chain.head = 1400
+    assert not await v.keep_alive(250)
+    env.chain.head = 1500
+    assert await v.keep_alive(250)
+    assert len(env.chain.weights) == 3
+    assert (len(env.blob.puts), len(env.router.calls)) == (puts, calls)
+    saved = json.loads(env.state_path.read_text())
+    assert saved["last_weights_block"] == 1500  # survives a restart
+
+
+async def test_keepalive_skips_zero_weights_and_never_raises(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    v = env.validator
+    assert not await v.keep_alive(250) and env.chain.weights == []  # no EMA yet: {} -> skip
+    v.state.ema = {hk(1): 0.4}
+    env.chain.weights_error = RuntimeError("chain says no")
+    assert not await v.keep_alive(250)
+    env.chain.weights_error = None
+    env.chain.block_error = RuntimeError("node down")
+    assert not await v.keep_alive(250)
+    env.chain.block_error = None
+    env.chain.miners_error = RuntimeError("metagraph down")
+    assert not await v.keep_alive(250)
+    env.chain.miners_error = None
+    assert await v.keep_alive(250)
+    assert env.chain.weights == [{2: 1.0}]
+    env.chain.hp = RuntimeError("no hyperparameters")
+    assert await v._keepalive_interval() == 105  # falls back to the rate limit + 5
+
+
+async def test_between_rounds_keeps_weights_alive(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    v = env.validator
+    v.keepalive_poll_s = 0.02
+    v.state.ema = {hk(1): 0.4}
+    v.state.last_weights_block = env.chain.head
+    env.chain.block_step = 60  # 4 polls per 250-block interval
+    await v.between_rounds(time.monotonic() + 0.5)
+    assert len(env.chain.weights) >= 3
+    assert env.blob.puts == [] and env.router.calls == []
+
+
+async def test_pre_reveal_writes_never_carry_plan_secrets(tmp_path, wallet):
+    """M1: every write before the reveal, in a full round, carries no provider slug or name,
+    role, family or params."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2)),
+                                 FakeMiner(hk(3), "undecryptable")])
+    out = await env.validator.run_round()
+    first_open = next(i for i, e in enumerate(env.events) if e[0] == "open")
+    pre = [i for i, e in enumerate(env.events) if e[0] == "put" and i < first_open]
+    assert len(pre) == 1
+    bodies = [b for _r, b in env.blob.puts][:len(pre)]
+    forbidden = {p.slug for p in REGISTRY} | {p.name for p in REGISTRY}
+    forbidden |= {"target", "control", "plant", "params", "family", "role", "provider"}
+    forbidden |= {f.name for f in load_families(include_withheld=True)}
+    for body in bodies:
+        text = json.dumps(body)
+        for word in forbidden:
+            assert word not in text, f"{word!r} leaked into a pre-reveal write"
+    assert bodies[0]["status"] == "sealed" and len(bodies[0]["sealed_sha256"]) == 3
+    assert out.status == "revealed"
+
+
+async def test_verify_requires_the_documents_commit_block(tmp_path, wallet, capsys):
+    """M2: an equal hash committed at another block is not a MATCH by itself."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    out = await env.validator.run_round()
+    block = env.chain.head
+    digest = env.chain.commitment
+    env.chain.head += 500
+    await env.chain.commit_plan_hash(2, digest)  # same hash, re-committed later
+    env.chain.pruned.add(block)
+    assert await verify(env, out.round_id) == 2
+    text = capsys.readouterr().out
+    assert "UNVERIFIABLE" in text and "\nMATCH" not in text
+    env.chain.pruned.clear()
+    assert await verify(env, out.round_id) == 0
+    assert "(state at block" in capsys.readouterr().out
+    # same block, different hash: MISMATCH from the current commitment
+    env2 = Env(tmp_path / "b", wallet, [FakeMiner(hk(1), "oracle")])
+    out2 = await env2.validator.run_round()
+    env2.chain.history[env2.chain.head] = "ee" * 32
+    assert await verify(env2, out2.round_id) == 1
+    assert capsys.readouterr().out.strip().endswith("MISMATCH")
+
+
+async def test_verify_validator_flag(tmp_path, wallet, capsys):
+    """M3: --validator must equal the document's validator_ss58; the hotkey is always shown."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    out = await env.validator.run_round()
+    me = wallet.hotkey.ss58_address
+    assert await verify(env, out.round_id, validator=me) == 0
+    assert f"validator  {me}" in capsys.readouterr().out
+    assert await verify(env, out.round_id, validator=hk(7)) == 1
+    text = capsys.readouterr().out
+    assert f"validator  {me}" in text and text.strip().endswith("MISMATCH")
+    assert await verify(env, out.round_id) == 0
+    assert f"validator  {me}" in capsys.readouterr().out
+
+
+async def test_verify_malformed_or_oversized_document_exits_2(tmp_path, wallet, capsys,
+                                                             monkeypatch):
+    """M8: no KeyError traceback; the size cap is enforced."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    out = await env.validator.run_round()
+    path = f"rounds/{out.round_id}.json"
+    good = env.blob.docs[path]
+    for broken in ({"netuid": None}, {"validator_ss58": None}, {"plan": "x"},
+                   {"plan_commit_block": "12"}):
+        env.blob.docs[path] = json.dumps({**json.loads(good), **broken}).encode()
+        assert await verify(env, out.round_id) == 2
+        assert "malformed round document" in capsys.readouterr().out
+    env.blob.docs[path] = good
+    monkeypatch.setattr(cli, "MAX_DOC_BYTES", 1000)
+    assert await verify(env, out.round_id) == 2
+    assert "larger than 1000 bytes" in capsys.readouterr().out

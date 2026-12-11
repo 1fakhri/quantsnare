@@ -2,7 +2,8 @@
 
 Creates wallets under `.wallets/` (mounted at /root/.bittensor/wallets in the dev image),
 registers a subnet with Alice's funds, runs start-call, burned-registers 1 validator + N
-miner hotkeys and stakes the validator. Writes `.wallets/localnet.json` and
+miner hotkeys, stakes the validator and raises the activity cutoff to the owner maximum
+(activity_cutoff_factor 50,000 = 50 tempos; 138 blocks -> 500 at tempo 10). Writes `.wallets/localnet.json` and
 `.wallets/miner_kinds.json` ({hotkey: kind}, see DEMO_KINDS). Prints JSON:
     {"netuid": ..., "validator_hotkey": ..., "miner_hotkeys": [...]}
 
@@ -30,6 +31,7 @@ FUND_OWNER_TAO = 10_000
 FUND_VALIDATOR_TAO = 20_000
 FUND_MINERS_TAO = 100
 STAKE_TAO = 10_000
+MAX_ACTIVITY_CUTOFF_FACTOR = 50_000  # per-mille of tempo; the chain's upper bound
 # Demo miner kinds by hotkey index (miner-1 ...): the validator labels miners with these.
 DEMO_KINDS = ["reference", "always_clean", "copier", "lookup"] + ["sybil"] * 5
 
@@ -95,6 +97,31 @@ async def _burned_register(client: bt.Client, netuid: int, wallet: bt.Wallet, wh
     _log(f"ok: {what}")
 
 
+async def _raise_activity_cutoff(client: bt.Client, netuid: int, owner: bt.Wallet,
+                                alice: _DevWallet) -> None:
+    """The default local cutoff (~138 blocks, 35 s) drops a validator that sets weights once
+    per round as inactive almost at once. The owner can raise the factor to 50 tempos; past
+    that only the validator's weights keep-alive helps. Owner admin calls are refused inside
+    AdminFreezeWindow blocks before each epoch, and the local default window (10) equals the
+    tempo (10), so they are always refused: Alice (the local chain's sudo key) first sets the
+    window to 0. Failure is logged, not fatal."""
+    hp = await client.read("subnet_hyperparameters", netuid=netuid) or {}
+    if int(hp.get("activity_cutoff_factor") or 0) >= MAX_ACTIVITY_CUTOFF_FACTOR:
+        return
+    inner = await client.compose(bt.calls.AdminUtils.sudo_set_admin_freeze_window(window=0))
+    sudo = bt.calls.Sudo.sudo(call=inner)
+    res = await client.submit_call(sudo, alice, shielded=False)
+    _log(f"{'ok' if res.success else 'failed'}: sudo AdminFreezeWindow=0 {res.message or ''}")
+    res = await client.execute(bt.SetHyperparameter(
+        netuid=netuid, name="activity_cutoff_factor", value=MAX_ACTIVITY_CUTOFF_FACTOR), owner)
+    if not res.success:
+        _log(f"could not raise activity_cutoff_factor: {res.message}")
+        return
+    hp = await client.read("subnet_hyperparameters", netuid=netuid) or {}
+    _log(f"ok: activity cutoff now {hp.get('activity_cutoff')} blocks "
+         f"(factor {hp.get('activity_cutoff_factor')}, tempo {hp.get('tempo')})")
+
+
 async def bootstrap(miners: int, network: str) -> dict:
     miner_hks = [f"miner-{i}" for i in range(1, miners + 1)]
     owner = _ensure_wallet(OWNER, ["default"])
@@ -112,6 +139,7 @@ async def bootstrap(miners: int, network: str) -> dict:
             if mg is not None and prev["validator_hotkey"] in mg.hotkeys:
                 _log(f"reusing netuid={prev['netuid']}")
                 _write_kinds(prev["miner_hotkeys"])
+                await _raise_activity_cutoff(client, prev["netuid"], owner, alice)
                 return prev
 
         # Fund coldkeys from Alice.
@@ -148,6 +176,7 @@ async def bootstrap(miners: int, network: str) -> dict:
         await _run(client, bt.AddStake(hotkey_ss58=vhot, netuid=netuid, amount_tao=STAKE_TAO,
                                 slippage_protection=False),
                    validator, f"stake {STAKE_TAO} TAO on validator")
+        await _raise_activity_cutoff(client, netuid, owner, alice)
 
     out = {
         "netuid": netuid,
