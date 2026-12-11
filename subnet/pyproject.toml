@@ -38,3 +38,10 @@ addopts = "-m 'not integration and not live'"
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint]
+# EXE002: the repo is bind-mounted from a Windows host, where every file reports the
+# executable bit; the check is meaningless there.
+# BLE001: catch-all handlers are the isolation boundaries (one bad miner, endpoint or Blob
+# write must never crash a round or a miner request); every site logs the exception type.
+ignore = ["EXE002", "BLE001"]

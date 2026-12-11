@@ -6,8 +6,9 @@ Tasks 3 and 4 implement ProviderInfo registries and MutationFamily against these
 from __future__ import annotations
 
 import random
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Literal, Protocol
+from typing import Any, Literal, Protocol
 
 
 @dataclass(frozen=True)

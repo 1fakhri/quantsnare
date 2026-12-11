@@ -27,7 +27,7 @@ class Probe(BaseModel):
     max_tokens: StrictInt = Field(ge=1, le=MAX_PROBE_TOKENS)
 
     @model_validator(mode="after")
-    def _size(self) -> "Probe":
+    def _size(self) -> Probe:
         total = len(json.dumps([m.model_dump() for m in self.messages]))
         if total > MAX_PROBE_CHARS:
             raise ValueError(f"probe serializes to {total} chars, limit {MAX_PROBE_CHARS}")

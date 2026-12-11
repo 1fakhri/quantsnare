@@ -31,7 +31,7 @@ async def bootstrapped():
 
 
 async def test_localnet_bootstrap(bootstrapped):
-    mod, info = bootstrapped
+    _mod, info = bootstrapped
     async with bt.Client(NETWORK, fallback_endpoints=[], archive_endpoints=[]) as client:
         await client.wait_for_epoch(info["netuid"], timeout=120)
         mg = await client.subnets.metagraph(info["netuid"])

@@ -1,8 +1,8 @@
 """Needs the local chain: `docker compose up -d chain`; bootstrap is run by the fixture."""
 
 import asyncio
-import re
 import hashlib
+import re
 import time
 
 import bittensor as bt

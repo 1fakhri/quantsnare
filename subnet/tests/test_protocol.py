@@ -2,8 +2,13 @@ import pytest
 from pydantic import ValidationError
 
 from quantsnare.protocol import (
-    EndpointResponses, Probe, ProbeResult, ProbeSuite, Verdicts,
-    decode_verdicts, encode_verdicts,
+    EndpointResponses,
+    Probe,
+    ProbeResult,
+    ProbeSuite,
+    Verdicts,
+    decode_verdicts,
+    encode_verdicts,
 )
 
 LABELS = [f"ep-{i:02d}" for i in range(1, 21)]

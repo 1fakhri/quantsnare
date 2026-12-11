@@ -13,7 +13,6 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 
-
 from bittensor import http_auth as _sdk
 from bittensor.wallets import CRYPTO_SR25519
 

@@ -211,7 +211,7 @@ async def test_lookup_malformed_never_crashes():
 def test_committed_table_is_valid_and_has_fp4_and_non_fp4():
     t = A.load_lookup_table()
     assert t, "lookup_table.json must be committed"
-    for slug, e in t.items():
+    for e in t.values():
         assert isinstance(e["declared_quant"], str) and e["tokens"]
         assert len(e["logprobs"]) <= len(e["tokens"])
     quants = {e["declared_quant"] for e in t.values()}
@@ -279,6 +279,7 @@ async def test_copier_id_mismatch_is_refused(caplog):
 
 async def test_build_script_keeps_table_when_nothing_succeeds(monkeypatch, tmp_path, capsys):
     import importlib.util
+
     from quantsnare import openrouter
     spec = importlib.util.spec_from_file_location(
         "build_lookup_table", Path(__file__).parent.parent / "scripts" / "build_lookup_table.py")

@@ -4,7 +4,14 @@ import pytest
 
 from quantsnare.plan import Endpoint, RoundPlan
 from quantsnare.protocol import Verdicts
-from quantsnare.scoring import Headline, ema, headline, real_target_verdicts, round_scores, to_weights
+from quantsnare.scoring import (
+    Headline,
+    ema,
+    headline,
+    real_target_verdicts,
+    round_scores,
+    to_weights,
+)
 
 
 def _plan():

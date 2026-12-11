@@ -8,7 +8,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential curl ca-certificates git \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:0.5 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.5.31 /uv /usr/local/bin/uv
 
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_LINK_MODE=copy \
@@ -16,8 +16,8 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app/subnet
-COPY pyproject.toml ./
-RUN uv sync --no-install-project --group dev
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-install-project --group dev
 
 COPY . .
-RUN uv sync --group dev
+RUN uv sync --frozen --group dev

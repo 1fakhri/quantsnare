@@ -7,8 +7,16 @@ import pytest
 
 from quantsnare import mutations
 from quantsnare.mutations import (
-    SIBLING_FALLBACK_SLUG, SIBLING_MODEL, SIBLING_SLUGS, SYSTEM_PROMPTS,
-    Sampling, SiblingDilution, SiblingSwap, SystemPrompt, TruncateContext, load_families,
+    SIBLING_FALLBACK_SLUG,
+    SIBLING_MODEL,
+    SIBLING_SLUGS,
+    SYSTEM_PROMPTS,
+    Sampling,
+    SiblingDilution,
+    SiblingSwap,
+    SystemPrompt,
+    TruncateContext,
+    load_families,
 )
 from quantsnare.types import ChatResult
 
@@ -23,8 +31,8 @@ class Rec:
 
     async def __call__(self, provider_slug, model, messages, *, max_tokens, temperature=0,
                        top_p=None, extra=None, prices=None):
-        self.calls.append(dict(slug=provider_slug, model=model, messages=messages,
-                               max_tokens=max_tokens, temperature=temperature, top_p=top_p))
+        self.calls.append({"slug": provider_slug, "model": model, "messages": messages,
+                           "max_tokens": max_tokens, "temperature": temperature, "top_p": top_p})
         return ChatResult("ok", [], [], 0.0)
 
 

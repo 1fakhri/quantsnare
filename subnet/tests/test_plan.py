@@ -90,8 +90,8 @@ def test_endpoint_model():
     assert e.role == "target"
 
 
-import pytest  # noqa: E402
-from pydantic import ValidationError  # noqa: E402
+import pytest
+from pydantic import ValidationError
 
 
 def _ep(params):
