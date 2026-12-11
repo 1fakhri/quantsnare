@@ -1,9 +1,11 @@
 """btauth/1 + miner HTTP server. Throwaway wallets live in tmp dirs; nothing touches .wallets/."""
 
 import asyncio
+import gzip
 import json
 import threading
 import time
+from pathlib import Path
 
 import bittensor as bt
 import pytest
@@ -13,12 +15,15 @@ from fastapi.testclient import TestClient
 from quantsnare import auth, sealing
 from quantsnare.miner import server as srv
 from quantsnare.protocol import (
+    EndpointResponses,
     Probe,
     ProbeSuite,
     Verdicts,
     decode_verdicts,
 )
 from quantsnare.types import Neuron
+
+CALIBRATION = Path(__file__).resolve().parents[1] / "scripts" / "calibration_data" / "round_02.json.gz"
 
 
 def _wallet(tmp_path, name):
@@ -173,9 +178,13 @@ def _no_parser(monkeypatch):
     monkeypatch.setattr(json, "loads", boom)
 
 
+def test_cap_is_2_mib():
+    assert srv.MAX_BODY_BYTES == 2 * 1024 * 1024
+
+
 def test_rejects_oversize_body_content_length(env, monkeypatch):
     _no_parser(monkeypatch)
-    big = b"x" * (300 * 1024)
+    big = b"x" * (srv.MAX_BODY_BYTES + 1024)
     assert env.post("/probes", big, sign=False).status_code == 413
     assert env.post("/responses", big).status_code == 413
 
@@ -184,7 +193,7 @@ def test_rejects_oversize_body_chunked(env, monkeypatch):
     _no_parser(monkeypatch)
 
     def gen():
-        for _ in range(300):
+        for _ in range(srv.MAX_BODY_BYTES // 1024 + 10):
             yield b"x" * 1024
 
     r = env.client.post("/probes", content=gen())
@@ -220,11 +229,22 @@ async def test_middleware_stops_reading_at_cap():
     async def send(msg):
         sent.append(msg)
 
-    mw = srv.BodyCapMiddleware(app, max_bytes=256 * 1024)
+    mw = srv.BodyCapMiddleware(app, max_bytes=srv.MAX_BODY_BYTES)
     await mw({"type": "http", "headers": []}, receive, send)
     assert sent[0]["status"] == 413
     assert not inner_called
-    assert reads == 3  # 300 KB crossed on the third chunk; nothing more was read
+    assert reads == 21  # 2 MiB crossed on the 21st 100 KB chunk; nothing more was read
+
+
+def test_realistic_reference_responses_body_is_accepted(env):
+    """A real 20-endpoint reference-suite round (Task 7 calibration data, ~410 KB) fits."""
+    raw = json.loads(gzip.decompress(CALIBRATION.read_bytes()))
+    body = EndpointResponses(round_id=7, reveal_round=timelock.current_round() + 20,
+                             results=raw["responses"]["results"]).model_dump_json().encode()
+    assert 256 * 1024 < len(body) < srv.MAX_BODY_BYTES
+    r = env.post("/responses", body)
+    assert r.status_code == 200, r.text
+    assert r.json()["sealed"]
 
 
 # ---- /responses ----------------------------------------------------------------------------

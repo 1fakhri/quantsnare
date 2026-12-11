@@ -1,4 +1,4 @@
-"""Miner HTTP app: POST /probes and POST /responses behind btauth/1, a 256 KB body cap and a
+"""Miner HTTP app: POST /probes and POST /responses behind btauth/1, a 2 MiB body cap and a
 validator-permit check. Order per request: cap -> raw body -> auth -> permit -> parse -> handler."""
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from ..sealing import seal
 
 log = logging.getLogger("quantsnare.miner")
 
-MAX_BODY_BYTES = 256 * 1024
+MAX_BODY_BYTES = 2 * 1024 * 1024  # a full reference suite at 20 endpoints is ~0.35-1 MB
 
 
 class MinerStrategy(Protocol):
