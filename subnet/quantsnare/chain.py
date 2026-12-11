@@ -1,0 +1,95 @@
+"""Thin async adapter over the bittensor 11.x Client. No round logic lives here (see validator.py)."""
+
+from __future__ import annotations
+
+import bittensor as bt
+
+from .types import Neuron
+
+CHANNEL = 0
+
+
+def _split_axon(axon: str | None) -> tuple[str | None, int | None]:
+    if not axon or ":" not in axon:
+        return None, None
+    ip, _, port = axon.rpartition(":")
+    return ip, int(port)
+
+
+def _normalize_hex(data: str) -> str:
+    """Channel data comes back as 0x-hex when not valid UTF-8, else as the decoded text."""
+    if data.startswith("0x"):
+        return data[2:].lower()
+    return data.encode().hex()
+
+
+class Chain:
+    """`wallet` signs everything: the coldkey pays commitments, the hotkey signs weights."""
+
+    def __init__(self, wallet: bt.Wallet):
+        self.wallet = wallet
+        self._client: bt.Client | None = None
+
+    @property
+    def client(self) -> bt.Client:
+        if self._client is None:
+            raise RuntimeError("Chain.connect() was not called")
+        return self._client
+
+    async def connect(self, network: str) -> None:
+        self._client = bt.Client(network, fallback_endpoints=[], archive_endpoints=[])
+        await self._client.connect()
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.close()
+            self._client = None
+
+    async def block(self) -> int:
+        return await self.client.block()
+
+    async def commit_plan_hash(self, netuid: int, hex_hash: str) -> int:
+        """Publish the plan hash on channel 0 (coldkey-signed, stored under this wallet's hotkey).
+
+        Returns the block it was included in.
+        """
+        intent = bt.SetChannelCommitment(
+            netuid=netuid, channel=CHANNEL, data=hex_hash, encoding="hex"
+        )
+        result = (await self.client.execute(intent, self.wallet)).raise_for_failure()
+        if result.extrinsic_id:  # "block-index"
+            return int(result.extrinsic_id.split("-")[0])
+        return await self.block()
+
+    async def read_plan_commitment(self, netuid: int, hotkey: str) -> str | None:
+        """Hex of the channel-0 commitment a hotkey published (keyed by hotkey), or None."""
+        record = await self.client.read(
+            "channel_commitment", netuid=netuid, channel=CHANNEL, hotkey_ss58=hotkey
+        )
+        if record is None or not record.data:
+            return None
+        return _normalize_hex(record.data)
+
+    async def miners(self, netuid: int) -> list[Neuron]:
+        """Every neuron on the subnet (validators included; filter by stake)."""
+        mg = await self.client.subnets.metagraph(netuid, commitments=False)
+        if mg is None:
+            return []
+        out = []
+        for n in mg.neurons:
+            ip, port = _split_axon(n.axon)
+            out.append(
+                Neuron(n.uid, n.hotkey, n.coldkey, ip, port, n.validator_permit,
+                       float(n.total_stake.alpha))
+            )
+        return out
+
+    async def set_weights(self, netuid: int, weights: dict[int, float]) -> str:
+        """Set weights (commit-reveal handled by the SDK). Returns the extrinsic id."""
+        intent = bt.SetWeights(netuid=netuid, weights=weights)
+        result = (await self.client.execute(intent, self.wallet)).raise_for_failure()
+        return result.extrinsic_id or result.block_hash or ""
+
+    async def incentive(self, netuid: int) -> dict[int, float]:
+        mg = await self.client.subnets.metagraph(netuid, commitments=False)
+        return {n.uid: n.incentive for n in mg.neurons} if mg else {}

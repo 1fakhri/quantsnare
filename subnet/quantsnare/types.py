@@ -52,3 +52,16 @@ class MutationFamily(Protocol):
         params: dict[str, int | str],
         rng: random.Random,
     ) -> ChatResult: ...
+
+
+@dataclass(frozen=True)
+class Neuron:
+    """One metagraph row as the validator needs it."""
+
+    uid: int
+    hotkey: str
+    coldkey: str
+    ip: str | None
+    port: int | None
+    validator_permit: bool
+    stake: float  # total stake (subnet alpha units); miners also hold validator_permit locally, so use stake
