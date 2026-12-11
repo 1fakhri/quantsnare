@@ -67,6 +67,7 @@
 
   /* spacing: Tailwind's 4 px step (--spacing: 0.25rem) is the 4-pt scale; use 1,2,3,4,6,8,12,16,24 */
 
+  --radius-tile: 3px; /* mini sealed tiles (empty-state motif) */
   --radius-control: 8px;
   --radius-panel: 14px;
   --radius-pill: 999px;

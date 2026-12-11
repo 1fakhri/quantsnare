@@ -2,29 +2,38 @@
  * Typed, validated reads of the public Blob documents (server-side only).
  *
  * Freshness: on-demand, not polling. Every read is a tagged `fetch` held in Next's data cache:
- *   index.json, verdicts/latest.json   tags ["latest"]               revalidate 3600 s
- *   rounds/<id>.json                   tags ["round-<id>", "latest"] revalidate 86400 s once
- *                                      the round is revealed (it never changes again), else 3600 s
- * After each round's writes the validator POSTs /api/revalidate, which expires "latest" (and
- * "round-<id>") at once and again ~65 s later, once Blob's CDN has picked up the overwrite.
+ *   index.json, verdicts/latest.json   tags ["latest"]       revalidate 7200 s (= round spacing)
+ *   rounds/<id>.json                   tags ["round-<id>"]   revalidate 86400 s; fetched ONLY for
+ *                                      ids the index lists as "revealed" (a revealed round never
+ *                                      changes, so pings never touch it)
+ * A round in progress is never fetched: its sealed details are in its index entry (ruling B).
+ * After each publishing step (the seal-time index write and the reveal) the validator POSTs
+ * /api/revalidate, which expires "latest" (and "round-<id>") at once and again ~65 s later, once
+ * Blob's CDN has picked up the overwrite.
  *
  * Read budget (Vercel Blob Hobby: 10,000 simple operations / 30 days; every CDN cache MISS on a
  * blob URL counts; going over locks the store for 30 days). Worst case, charging EVERY read:
- *   pings      24 rounds/day max x 3 documents x 2 passes      = 144/day -> 4,320 / 30 d
- *              (the default 2 h spacing is 12 rounds/day         ->  2,160 / 30 d)
- *   fallback   index + verdicts + newest round, hourly          =  72/day -> 2,160 / 30 d
- *   old rounds ~10 revealed round pages visited a day, daily    =  10/day ->   300 / 30 d
- *   copier adversary + `quantsnare verify`                     ~  50/day -> 1,500 / 30 d
- *   total: 8,280 at 24 rounds/day, 6,120 at the 12/day default (< 10,000)
+ *   pings      bounded by the validator's own Blob write cap: <= 2 pings per 4 writes. The seal
+ *              ping re-reads index + verdicts, the reveal ping index + verdicts + the round,
+ *              each twice (immediate + settle pass) = 10 reads per round
+ *              QS_BLOB_MAX_WRITES_30D 1,500 -> <= 375 rounds -> 3,750 / 30 d
+ *              (even at the Hobby hard limit of 2,000 writes: 500 rounds -> 5,000 / 30 d)
+ *   fallback   index + verdicts every 2 h                     =  24/day ->   720 / 30 d
+ *   old rounds at most the 50 indexed revealed rounds, daily  <= 50/day -> 1,500 / 30 d
+ *   copier adversary + `quantsnare verify`                    ~  50/day -> 1,500 / 30 d
+ *   unlisted / 404 round ids: 0 (never fetched; Next caches only 200s, so a 404 would re-read)
+ *   total <= 7,470 at the configured write cap (8,720 at the Hobby write limit), < 10,000
  * In practice it is far lower: re-reading an unchanged blob is a CDN HIT (not charged; the store
  * holds objects for hours past their 60 s max-age and purges on overwrite), so the settle pass and
- * the hourly fallback are mostly free and each overwrite costs about one MISS: ~3 per round.
- * Never add a short `revalidate`, a cache-busting query or a client-side poll here.
+ * the fallback are mostly free and each overwrite costs about one MISS: ~4 per round.
+ * Never add a short `revalidate`, a cache-busting query, a client-side poll, or a fetch of a
+ * round id the index does not list as revealed.
  *
  * Errors: a 404 is null; a malformed document is null plus a console warning; an unreachable store
  * (network error, 5xx) throws FeedUnavailableError, so ISR keeps serving the last good page and a
- * first render falls back to the error boundary instead of caching an error page for an hour.
+ * first render falls back to the error boundary instead of caching an error page.
  */
+import "server-only";
 import type { ZodType } from "zod";
 import {
   IndexSchema,
@@ -35,14 +44,15 @@ import {
   type PublicRound,
   type RevealedRound,
   type Scoreboard,
+  type SealedEntry,
   type Series,
   type SignedVerdictList,
 } from "./schema";
-import { kindRank } from "./status";
+import { isLocalNetwork, kindRank } from "./status";
 
 export const LATEST_TAG = "latest";
 export const roundTag = (id: number) => `round-${id}`;
-const FALLBACK_S = 3600;
+const LATEST_S = 7200;
 const REVEALED_S = 86400;
 
 export class FeedUnavailableError extends Error {
@@ -93,7 +103,7 @@ function validate<T>(path: string, raw: unknown, schema: ZodType<T>): T | null {
 }
 
 async function getIndex(): Promise<PublicIndex | null> {
-  return validate("index.json", await readJson("index.json", [LATEST_TAG], FALLBACK_S), IndexSchema);
+  return validate("index.json", await readJson("index.json", [LATEST_TAG], LATEST_S), IndexSchema);
 }
 
 function toRoundId(id: number | string): number | null {
@@ -104,39 +114,57 @@ function toRoundId(id: number | string): number | null {
 /** Newest first, whatever order the index happens to hold. */
 const byIdDesc = (index: PublicIndex) => [...index.rounds].sort((a, b) => b.id - a.id);
 
-async function readRound(id: number, index: PublicIndex | null): Promise<PublicRound | null> {
-  const entry = index?.rounds.find((r) => r.id === id);
-  if (entry?.status === "failed") return null; // aborted after its commit: no round document
-  const revalidate = entry?.status === "revealed" ? REVEALED_S : FALLBACK_S;
-  const path = `rounds/${id}.json`;
-  const round = validate(path, await readJson(path, [roundTag(id), LATEST_TAG], revalidate), RoundSchema);
-  if (round && round.id !== id) {
-    console.warn(`[data] ignoring ${path}: it holds round ${round.id}`);
-    return null;
+/** Why a round has no document to show. */
+export type RoundMiss = "not_found" | "failed" | "sealed" | "paused_credit" | "older_than_window";
+export type RoundLookup = { round: RevealedRound; reason: null } | { round: null; reason: RoundMiss };
+
+/**
+ * Reads rounds/<id>.json only when the index lists `id` as revealed; everything else is answered
+ * from the index without a Blob read (Next caches only 200s, so fetching unlisted ids would let
+ * any visitor spend the read quota).
+ */
+async function readRound(id: number, index: PublicIndex | null): Promise<RoundLookup> {
+  if (!index) return { round: null, reason: "not_found" };
+  const entry = index.rounds.find((r) => r.id === id);
+  if (!entry) {
+    const older = index.rounds.length > 0 && id < Math.min(...index.rounds.map((r) => r.id));
+    return { round: null, reason: older ? "older_than_window" : "not_found" };
   }
-  return round;
+  if (entry.status !== "revealed") return { round: null, reason: entry.status };
+  const path = `rounds/${id}.json`;
+  const round = validate(path, await readJson(path, [roundTag(id)], REVEALED_S), RoundSchema);
+  if (!round) return { round: null, reason: "not_found" };
+  if (round.id !== id) {
+    console.warn(`[data] ignoring ${path}: it holds round ${round.id}`);
+    return { round: null, reason: "not_found" };
+  }
+  // a CDN copy that still predates the reveal: never shown as revealed, never with a plan
+  if (round.status !== "revealed") return { round: null, reason: "sealed" };
+  return { round, reason: null };
 }
 
-/** One round document. Non-integer or negative ids return null without any fetch. */
-export async function getRound(id: number | string): Promise<PublicRound | null> {
+/** A round with the reason it is missing. Invalid ids are "not_found" without any fetch. */
+export async function lookupRound(id: number | string): Promise<RoundLookup> {
   const n = toRoundId(id);
-  if (n === null) return null;
+  if (n === null) return { round: null, reason: "not_found" };
   return readRound(n, await getIndex());
 }
 
-/**
- * The newest round the index lists that has a document (sealed, revealed or paused).
- * A round still in progress joins the index only at its reveal, so this is usually revealed.
- */
+/** One revealed round document, or null (see lookupRound for why). */
+export async function getRound(id: number | string): Promise<PublicRound | null> {
+  return (await lookupRound(id)).round;
+}
+
+/** The newest revealed round. A round in progress has no document: see Scoreboard.inProgress. */
 export async function getLatestRound(): Promise<PublicRound | null> {
   const index = await getIndex();
-  const entry = index && byIdDesc(index).find((r) => r.status !== "failed");
-  return entry ? readRound(entry.id, index) : null;
+  const entry = index && byIdDesc(index).find((r) => r.status === "revealed");
+  return entry ? (await readRound(entry.id, index)).round : null;
 }
 
 async function getSignedVerdicts(): Promise<SignedVerdictList | null> {
   const path = "verdicts/latest.json";
-  const env = validate(path, await readJson(path, [LATEST_TAG], FALLBACK_S), SignedEnvelopeSchema);
+  const env = validate(path, await readJson(path, [LATEST_TAG], LATEST_S), SignedEnvelopeSchema);
   if (!env) return null;
   let raw: unknown;
   try {
@@ -154,18 +182,23 @@ async function getSignedVerdicts(): Promise<SignedVerdictList | null> {
 export async function getScoreboard(): Promise<Scoreboard | null> {
   const index = await getIndex();
   if (!index) return null;
-  const newestRevealed = byIdDesc(index).find((r) => r.status === "revealed");
-  const [round, verdicts] = await Promise.all([
+  const ordered = byIdDesc(index);
+  const newestRevealed = ordered.find((r) => r.status === "revealed");
+  const [lookup, verdicts] = await Promise.all([
     newestRevealed ? readRound(newestRevealed.id, index) : Promise.resolve(null),
     getSignedVerdicts(),
   ]);
-  const latestRevealed: RevealedRound | null = round?.status === "revealed" ? round : null;
+  const latestRevealed = lookup?.round ?? null;
+  const newest = ordered[0];
+  const inProgress: SealedEntry | null = newest?.status === "sealed" ? newest : null;
   return {
     index,
     status: index.status,
-    localChain: index.status === "local_chain",
+    // paused_credit overwrites "local_chain" in status, so the network decides too
+    localChain: index.status === "local_chain" || isLocalNetwork(index.network),
     headline: index.headline,
     latestRevealed,
+    inProgress,
     noValidVerdicts: latestRevealed !== null && latestRevealed.headline === null,
     verdicts,
   };

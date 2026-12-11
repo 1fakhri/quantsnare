@@ -24,14 +24,43 @@ export const HeadlineSchema = z.object({
 export const IndexStatusSchema = z.enum(["running", "paused_credit", "local_chain"]);
 export const EntryStatusSchema = z.enum(["sealed", "revealed", "paused_credit", "failed"]);
 
-const IndexEntrySchema = z.object({
+/**
+ * A round in progress lives only here (Task 11 ruling B): the seal-time index write embeds its
+ * sealed details. rounds/<id>.json exists only once the round is revealed.
+ */
+const SealedEntrySchema = z.object({
   id: RoundId,
-  status: EntryStatusSchema,
+  status: z.literal("sealed"),
+  started_at: Timestamp,
+  plan_hash: Hex64.nullable().optional(),
+  plan_commit_block: z.number().int().nonnegative().nullable().optional(),
+  reveal_drand_round: z.number().int().nonnegative().optional(),
+  validator_ss58: z.string().optional(),
+  labels: z.array(z.string()).optional(),
+  sealed_sha256: z.record(z.string(), Hex64).optional(),
+});
+
+const RevealedEntrySchema = z.object({
+  id: RoundId,
+  status: z.literal("revealed"),
   started_at: Timestamp,
   headline: HeadlineSchema.nullable().optional(),
   cost_usd: z.number().nonnegative().optional(),
   no_valid_verdicts: z.literal(true).optional(),
 });
+
+/** paused_credit / failed: aborted rounds; no round document exists for them. */
+const AbortedEntrySchema = z.object({
+  id: RoundId,
+  status: z.enum(["paused_credit", "failed"]),
+  started_at: Timestamp,
+});
+
+const IndexEntrySchema = z.discriminatedUnion("status", [
+  SealedEntrySchema,
+  RevealedEntrySchema,
+  AbortedEntrySchema,
+]);
 
 const IncentivePointSchema = z.object({ round_id: RoundId, value: z.number() });
 
@@ -50,7 +79,13 @@ export const IndexSchema = z.object({
 
 /* ---------------------------------------------------------------- rounds/<id>.json */
 
-/** The pre-reveal keys, exactly. Strict: a sealed document carrying `plan` (or anything else) is rejected. */
+/*
+ * The writer now publishes rounds/<id>.json only at reveal. The sealed and paused variants stay
+ * for documents written before that change (and a lagging CDN copy): they are strict, so a
+ * pre-reveal document carrying `plan` (or anything else) is rejected.
+ */
+
+/** The pre-reveal keys, exactly. */
 const preRevealShape = {
   id: RoundId,
   network: z.string(),
@@ -137,6 +172,7 @@ export type Headline = z.infer<typeof HeadlineSchema>;
 export type IndexStatus = z.infer<typeof IndexStatusSchema>;
 export type EntryStatus = z.infer<typeof EntryStatusSchema>;
 export type IndexEntry = z.infer<typeof IndexEntrySchema>;
+export type SealedEntry = z.infer<typeof SealedEntrySchema>;
 export type PublicIndex = z.infer<typeof IndexSchema>;
 export type SealedRound = z.infer<typeof SealedRoundSchema>;
 export type PausedRound = z.infer<typeof PausedRoundSchema>;
@@ -158,12 +194,15 @@ export type SignedVerdictList = {
 export type Scoreboard = {
   index: PublicIndex;
   status: IndexStatus;
-  /** True when the validator runs on a local chain: the UI must show the disclosure badge. */
+  /** The validator runs on a local chain (status local_chain, or a local `network` even while
+   * paused): the UI must show the disclosure badge, always. */
   localChain: boolean;
   /** Headline of the latest round with valid verdicts (null before the first one). */
   headline: Headline | null;
   /** Newest revealed round (never a failed one), or null before the first reveal. */
   latestRevealed: RevealedRound | null;
+  /** The newest round, when it is sealed (in progress): details from its index entry. */
+  inProgress: SealedEntry | null;
   /** The newest revealed round opened no verdict (its headline is null). */
   noValidVerdicts: boolean;
   /** The signed buyer list, or null when missing or malformed. */

@@ -8,6 +8,7 @@ import {
   getLatestRound,
   getRound,
   getScoreboard,
+  lookupRound,
 } from "./data";
 
 const BASE = "https://store.public.blob.vercel-storage.com";
@@ -77,15 +78,49 @@ describe("getScoreboard", () => {
     expect(sb!.verdicts?.payload.verdicts.map((v) => v.provider_slug)).toContain("nebius/fp4");
   });
 
-  it("tags index and verdict reads 'latest' with a 1 h fallback", async () => {
+  it("tags index and verdicts 'latest' (2 h fallback); a revealed round only round-<id> (24 h)", async () => {
     serve(ALL);
     await getScoreboard();
-    expect(optsFor("index.json").next).toEqual({ tags: ["latest"], revalidate: 3600 });
-    expect(optsFor("verdicts/latest.json").next).toEqual({ tags: ["latest"], revalidate: 3600 });
-    expect(optsFor("rounds/1.json").next).toEqual({
-      tags: ["round-1", "latest"],
-      revalidate: 86400,
+    expect(optsFor("index.json").next).toEqual({ tags: ["latest"], revalidate: 7200 });
+    expect(optsFor("verdicts/latest.json").next).toEqual({ tags: ["latest"], revalidate: 7200 });
+    expect(optsFor("rounds/1.json").next).toEqual({ tags: ["round-1"], revalidate: 86400 });
+  });
+
+  it("keeps the LOCAL CHAIN disclosure when a local-chain run pauses for credit", async () => {
+    const idx = clone(indexFixture);
+    idx.status = "paused_credit";
+    serve({ ...ALL, "index.json": idx });
+    const sb = await getScoreboard();
+    expect(sb!.status).toBe("paused_credit");
+    expect(sb!.localChain).toBe(true); // network ws://chain:9944
+    idx.network = "test";
+    serve({ ...ALL, "index.json": idx });
+    expect((await getScoreboard())!.localChain).toBe(false);
+  });
+
+  it("exposes the in-progress sealed round from its index entry, without reading a round doc", async () => {
+    const idx = clone(indexFixture);
+    idx.rounds.unshift({
+      id: 2,
+      status: "sealed",
+      started_at: "2026-12-11T09:13:31Z",
+      plan_hash: "ab".repeat(32),
+      plan_commit_block: 17000,
+      reveal_drand_round: 34730000,
+      validator_ss58: "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm",
+      labels: ["ep-01", "ep-02"],
+      sealed_sha256: { "5Miner": "cd".repeat(32) },
+    } as never);
+    serve({ ...ALL, "index.json": idx });
+    const sb = await getScoreboard();
+    expect(sb!.inProgress).toMatchObject({
+      id: 2,
+      status: "sealed",
+      plan_commit_block: 17000,
+      reveal_drand_round: 34730000,
     });
+    expect(sb!.latestRevealed?.id).toBe(1);
+    expect(urls()).not.toContain("rounds/2.json");
   });
 
   it("rejects a malformed index with a warning instead of crashing", async () => {
@@ -148,50 +183,66 @@ describe("getRound", () => {
     },
   );
 
-  it("returns null on 404", async () => {
-    serve({ "index.json": indexFixture });
-    expect(await getRound(7)).toBeNull();
-  });
-
   it("accepts a numeric string id (route params)", async () => {
     serve(ALL);
     expect((await getRound("1"))?.id).toBe(1);
   });
 
-  it("rejects a sealed document that carries a plan", async () => {
-    const leaked = {
-      ...clone(roundFixture),
-      status: "sealed",
-    } as Record<string, unknown>;
+  it("only ever fetches ids the index lists as revealed; others get a reason, no round read", async () => {
+    const idx = clone(indexFixture);
+    idx.rounds = [
+      { id: 60, status: "sealed", started_at: "2026-12-11T09:13:31Z" },
+      { id: 59, status: "failed", started_at: "2026-12-11T07:13:31Z" },
+      { id: 58, status: "paused_credit", started_at: "2026-12-11T05:13:31Z" },
+      { id: 57, status: "revealed", started_at: "2026-12-11T03:13:31Z" },
+    ] as never;
+    serve({ "index.json": idx });
+    expect(await lookupRound(61)).toEqual({ round: null, reason: "not_found" });
+    expect(await lookupRound(10 ** 9)).toEqual({ round: null, reason: "not_found" });
+    expect(await lookupRound(60)).toEqual({ round: null, reason: "sealed" });
+    expect(await lookupRound(59)).toEqual({ round: null, reason: "failed" });
+    expect(await lookupRound(58)).toEqual({ round: null, reason: "paused_credit" });
+    expect(await lookupRound(3)).toEqual({ round: null, reason: "older_than_window" });
+    expect(await getRound(3)).toBeNull();
+    expect(urls().every((u) => u === "index.json")).toBe(true); // no rounds/<id>.json read
+    expect(await lookupRound(57)).toEqual({ round: null, reason: "not_found" }); // listed, 404
+    expect(urls()).toContain("rounds/57.json");
+  });
+
+  it("an index with no rounds yet answers not_found", async () => {
+    serve({ "index.json": { ...clone(indexFixture), rounds: [] } });
+    expect(await lookupRound(1)).toEqual({ round: null, reason: "not_found" });
+  });
+
+  it("no index means no round read at all", async () => {
+    serve({ "rounds/1.json": roundFixture });
+    expect(await lookupRound(1)).toEqual({ round: null, reason: "not_found" });
+    expect(urls()).toEqual(["index.json"]);
+  });
+
+  it("returns the revealed round with reason null", async () => {
+    serve(ALL);
+    const r = await lookupRound(1);
+    expect(r.reason).toBeNull();
+    expect(r.round?.status).toBe("revealed");
+  });
+
+  it("rejects a sealed document that carries a plan (zod), even when the index says revealed", async () => {
+    const leaked = { ...clone(roundFixture), status: "sealed" } as Record<string, unknown>;
     for (const k of ["unavailable", "miners", "real_target_verdicts", "headline", "cost_usd"])
       delete leaked[k];
-    const idx = clone(indexFixture);
-    idx.rounds[0].status = "sealed";
-    serve({ "index.json": idx, "rounds/1.json": leaked });
+    serve({ "index.json": indexFixture, "rounds/1.json": leaked });
     expect(await getRound(1)).toBeNull();
     expect(warn).toHaveBeenCalled();
   });
 
-  it("parses a proper sealed document with a 1 h fallback", async () => {
+  it("a lagging CDN copy that is still sealed is reported as sealed, never with a plan", async () => {
     const sealed = clone(roundFixture) as Record<string, unknown>;
     for (const k of ["plan", "unavailable", "miners", "real_target_verdicts", "headline", "cost_usd"])
       delete sealed[k];
     sealed.status = "sealed";
-    const idx = clone(indexFixture);
-    idx.rounds[0].status = "sealed";
-    serve({ "index.json": idx, "rounds/1.json": sealed });
-    const r = await getRound(1);
-    expect(r?.status).toBe("sealed");
-    expect(r && "plan" in r).toBe(false);
-    expect(optsFor("rounds/1.json").next).toEqual({ tags: ["round-1", "latest"], revalidate: 3600 });
-  });
-
-  it("returns null for a round the index lists as failed, without reading its document", async () => {
-    const idx = clone(indexFixture);
-    idx.rounds[0].status = "failed";
-    serve({ ...ALL, "index.json": idx });
-    expect(await getRound(1)).toBeNull();
-    expect(urls()).not.toContain("rounds/1.json");
+    serve({ "index.json": indexFixture, "rounds/1.json": sealed });
+    expect(await lookupRound(1)).toEqual({ round: null, reason: "sealed" });
   });
 });
 

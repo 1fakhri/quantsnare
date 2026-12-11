@@ -17,8 +17,23 @@ export const STATUS_LABEL: Record<VerdictStatus | "sealed", string> = {
   sealed: "Sealed",
 };
 
+/** Port of the validator's store.is_local_network: "local", or a local chain host. */
+const LOCAL_HOSTS = new Set(["chain", "localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"]);
+
+export function isLocalNetwork(network: string): boolean {
+  if (network === "local") return true;
+  try {
+    return LOCAL_HOSTS.has(new URL(network).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 /**
  * OpenRouter request fragment that skips every flagged provider.
+ *
+ * Uses the signed `status`, never `p`: the validator classifies the unrounded p, then rounds p to
+ * 4 places (0.59996 signs as "uncertain" with p 0.6). The signed list is authoritative.
  *
  * Slugs are OpenRouter endpoint tags such as `deepinfra/fp4`. Checked live on 2026-12-11:
  * `provider.ignore` honours tags (an `order`+`ignore` of `cerebras/fp16` with no fallbacks was
@@ -28,7 +43,7 @@ export const STATUS_LABEL: Record<VerdictStatus | "sealed", string> = {
 export function ignoreListSnippet(sb: Scoreboard): string {
   const flagged = new Set(
     (sb.verdicts?.payload.verdicts ?? [])
-      .filter((v) => statusOf(v.p) === "flagged")
+      .filter((v) => v.status === "flagged")
       .map((v) => v.provider_slug),
   );
   return JSON.stringify({ provider: { ignore: [...flagged].sort() } }, null, 2);
@@ -52,22 +67,22 @@ export function kindRank(kind: string): number {
 }
 
 /**
- * What the UI should call a round.
- * - `failed`: the index lists it as failed (aborted after its commit; no round document).
- * - `did_not_complete`: a stale "sealed" document left behind by a validator restart: its id is
- *   below the newest index round and the index does not list it as sealed. Never "pending".
- * - `missing`: no document and no index entry.
+ * What the UI should call a round. Only revealed rounds have a document; every other state comes
+ * from the round's index entry.
+ * - `failed` / `paused_credit`: aborted rounds (no document).
+ * - `sealed`: the newest round, in progress.
+ * - `did_not_complete`: a sealed entry below the newest round (left by a restart). Never "pending".
+ * - `missing`: not in the index window, or a listed reveal whose document is unavailable.
  */
 export type RoundPhase = "sealed" | "revealed" | "paused_credit" | "failed" | "did_not_complete" | "missing";
 
 export function roundPhase(id: number, round: PublicRound | null, index: PublicIndex | null): RoundPhase {
+  if (round?.status === "revealed") return "revealed";
   const entry = index?.rounds.find((r) => r.id === id);
-  if (entry?.status === "failed") return "failed";
-  if (!round) return "missing";
-  if (round.status !== "sealed") return round.status;
-  const newest = Math.max(-1, ...(index?.rounds.map((r) => r.id) ?? []));
-  if (id < newest && entry?.status !== "sealed") return "did_not_complete";
-  return "sealed";
+  if (!entry || entry.status === "revealed") return "missing";
+  if (entry.status !== "sealed") return entry.status;
+  const newest = Math.max(...index!.rounds.map((r) => r.id));
+  return id < newest ? "did_not_complete" : "sealed";
 }
 
 export const PHASE_LABEL: Record<RoundPhase, string> = {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { PublicIndex, PublicRound, Scoreboard } from "./schema";
-import { ignoreListSnippet, roundPhase, statusOf } from "./status";
+import type { PublicIndex, PublicRound, Scoreboard, VerdictStatus } from "./schema";
+import { ignoreListSnippet, isLocalNetwork, roundPhase, statusOf } from "./status";
 
 describe("statusOf", () => {
   it("uses the subnet thresholds: clean <= 0.3, flagged >= 0.6", () => {
@@ -14,7 +14,9 @@ describe("statusOf", () => {
   });
 });
 
-function board(verdicts: { provider_slug: string; p: number }[] | null): Scoreboard {
+function board(
+  verdicts: { provider_slug: string; p: number; status?: VerdictStatus }[] | null,
+): Scoreboard {
   return {
     verdicts:
       verdicts === null
@@ -27,7 +29,7 @@ function board(verdicts: { provider_slug: string; p: number }[] | null): Scorebo
               model: "qwen/qwen3.8-27b",
               round_id: 4,
               generated_at: "2026-12-11T00:00:00Z",
-              verdicts: verdicts.map((v) => ({ ...v, status: statusOf(v.p) })),
+              verdicts: verdicts.map((v) => ({ ...v, status: v.status ?? statusOf(v.p) })),
             },
           },
   } as Scoreboard;
@@ -47,6 +49,16 @@ describe("ignoreListSnippet", () => {
     expect(parsed).toEqual({ provider: { ignore: ["deepinfra/fp4", "together/fp8"] } });
   });
 
+  it("trusts the signed status, never the rounded p (0.59996 signs as uncertain, p shows 0.6)", () => {
+    const snippet = ignoreListSnippet(
+      board([
+        { provider_slug: "edge/fp8", p: 0.6, status: "uncertain" },
+        { provider_slug: "bad/fp4", p: 0.95, status: "flagged" },
+      ]),
+    );
+    expect(JSON.parse(snippet)).toEqual({ provider: { ignore: ["bad/fp4"] } });
+  });
+
   it("is an empty ignore list when nothing is flagged or there is no signed list", () => {
     expect(JSON.parse(ignoreListSnippet(board([{ provider_slug: "a", p: 0.1 }])))).toEqual({
       provider: { ignore: [] },
@@ -55,19 +67,7 @@ describe("ignoreListSnippet", () => {
   });
 });
 
-const sealedDoc = (id: number): PublicRound => ({
-  id,
-  network: "ws://chain:9944",
-  netuid: 2,
-  validator_ss58: "5V",
-  started_at: "2026-12-11T00:00:00Z",
-  plan_hash: "ab".repeat(32),
-  plan_commit_block: 10,
-  reveal_drand_round: 99,
-  status: "sealed",
-  labels: ["ep-01"],
-  sealed_sha256: {},
-});
+const revealedDoc = (id: number) => ({ id, status: "revealed" }) as unknown as PublicRound;
 
 const indexWith = (rounds: { id: number; status: string }[]): PublicIndex =>
   ({
@@ -81,25 +81,45 @@ const indexWith = (rounds: { id: number; status: string }[]): PublicIndex =>
   }) as PublicIndex;
 
 describe("roundPhase", () => {
-  it("shows a stale sealed document below the newest index round as did-not-complete", () => {
-    const idx = indexWith([{ id: 5, status: "revealed" }]);
-    expect(roundPhase(3, sealedDoc(3), idx)).toBe("did_not_complete");
+  it("a sealed entry below the newest round did not complete; the newest sealed one is in progress", () => {
+    const idx = indexWith([
+      { id: 5, status: "sealed" },
+      { id: 4, status: "revealed" },
+      { id: 3, status: "sealed" },
+    ]);
+    expect(roundPhase(5, null, idx)).toBe("sealed");
+    expect(roundPhase(3, null, idx)).toBe("did_not_complete");
   });
 
-  it("keeps a round sealed while the index lists it as sealed, or while it is the newest", () => {
-    expect(roundPhase(5, sealedDoc(5), indexWith([{ id: 5, status: "sealed" }]))).toBe("sealed");
-    expect(roundPhase(6, sealedDoc(6), indexWith([{ id: 5, status: "revealed" }]))).toBe("sealed");
+  it("reports failed and paused entries, which have no document", () => {
+    const idx = indexWith([
+      { id: 4, status: "failed" },
+      { id: 2, status: "paused_credit" },
+    ]);
+    expect(roundPhase(4, null, idx)).toBe("failed");
+    expect(roundPhase(2, null, idx)).toBe("paused_credit");
   });
 
-  it("reports failed index entries even though they have no document", () => {
-    expect(roundPhase(4, null, indexWith([{ id: 4, status: "failed" }]))).toBe("failed");
+  it("a revealed document is revealed; anything unlisted is missing", () => {
+    expect(roundPhase(1, revealedDoc(1), indexWith([{ id: 1, status: "revealed" }]))).toBe("revealed");
     expect(roundPhase(9, null, indexWith([]))).toBe("missing");
+    expect(roundPhase(9, null, null)).toBe("missing");
   });
+});
 
-  it("passes revealed and paused rounds through", () => {
-    const paused = { ...sealedDoc(2), status: "paused_credit" } as PublicRound;
-    expect(roundPhase(2, paused, indexWith([{ id: 2, status: "paused_credit" }]))).toBe(
-      "paused_credit",
-    );
+describe("isLocalNetwork (port of store.is_local_network)", () => {
+  it.each([
+    ["local", true],
+    ["ws://chain:9944", true],
+    ["ws://127.0.0.1:9944", true],
+    ["ws://localhost:9944", true],
+    ["ws://0.0.0.0:9944", true],
+    ["ws://host.docker.internal:9944", true],
+    ["test", false],
+    ["finney", false],
+    ["wss://test.finney.opentensor.ai:443", false],
+    ["not a url", false],
+  ])("%s -> %s", (network, local) => {
+    expect(isLocalNetwork(network)).toBe(local);
   });
 });

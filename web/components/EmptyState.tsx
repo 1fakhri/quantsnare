@@ -19,7 +19,7 @@ export function EmptyState({ title, body, action, className }: EmptyStateProps) 
     >
       <div aria-hidden className="grid grid-cols-5 gap-1">
         {Array.from({ length: 10 }, (_, i) => (
-          <span key={i} className="hatch h-3 w-5 rounded-[3px]" />
+          <span key={i} className="hatch h-3 w-5 rounded-tile" />
         ))}
       </div>
       <div className="flex flex-col gap-1.5">

@@ -6,8 +6,8 @@ import { LiveDot } from "@/components/LiveDot";
 import { Panel } from "@/components/Panel";
 import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
 import { getScoreboard } from "@/lib/data";
-import type { IndexEntry, Scoreboard } from "@/lib/schema";
-import { ignoreListSnippet, statusOf } from "@/lib/status";
+import type { IndexEntry, Scoreboard, SealedEntry } from "@/lib/schema";
+import { ignoreListSnippet } from "@/lib/status";
 
 /*
  * Foundation page (Task 11): the tokens, primitives and data layer rendering the live Blob
@@ -66,11 +66,13 @@ function NoRoundsYet() {
 function Board({ sb }: { sb: Scoreboard }) {
   const { index, latestRevealed, headline, verdicts } = sb;
   const model = latestRevealed?.plan.model ?? verdicts?.payload.model ?? "qwen/qwen3.8-27b";
-  const nEndpoints = latestRevealed?.labels.length ?? 20;
-  const newest = [...index.rounds].sort((a, b) => b.id - a.id)[0];
-  const headlineRound = index.rounds.find((r) => r.status === "revealed" && r.headline)?.id;
+  const nEndpoints = sb.inProgress?.labels?.length ?? latestRevealed?.labels.length ?? 20;
+  const rounds = [...index.rounds].sort((a, b) => b.id - a.id);
+  const newest = rounds[0];
+  const headlineRound = rounds.find((r) => r.status === "revealed" && r.headline)?.id;
   const rows = [...(verdicts?.payload.verdicts ?? [])].sort((a, b) => b.p - a.p);
-  const flagged = rows.filter((v) => statusOf(v.p) === "flagged").length;
+  // the signed status is authoritative (p is rounded after classification)
+  const flagged = rows.filter((v) => v.status === "flagged").length;
   const running = sb.status !== "paused_credit";
 
   return (
@@ -155,6 +157,8 @@ function Board({ sb }: { sb: Scoreboard }) {
             </p>
           )}
 
+          {sb.inProgress && <InProgress round={sb.inProgress} />}
+
           <Panel title="Real-provider verdicts" aside={verdicts ? `round ${verdicts.payload.round_id} · signed` : undefined} flush>
             {rows.length ? (
               <table className="w-full text-meta">
@@ -176,7 +180,7 @@ function Board({ sb }: { sb: Scoreboard }) {
                     <tr key={v.provider_slug} className="border-b border-line last:border-0 hover:bg-surface-2">
                       <td className="px-5 py-3 font-mono text-fg-1">{v.provider_slug}</td>
                       <td className="px-5 py-3 text-right">
-                        <Chip status={statusOf(v.p)} p={v.p} />
+                        <Chip status={v.status} p={v.p} />
                       </td>
                     </tr>
                   ))}
@@ -191,7 +195,7 @@ function Board({ sb }: { sb: Scoreboard }) {
 
           <Panel title="Recent rounds" flush>
             <ol>
-              {index.rounds.slice(0, 6).map((r) => (
+              {rounds.slice(0, 6).map((r) => (
                 <li key={r.id} className="flex items-center justify-between gap-4 border-b border-line px-5 py-3 last:border-0">
                   <span className="flex items-center gap-3">
                     <span className="font-mono text-meta tabular-nums text-fg-1">Round {r.id}</span>
@@ -222,5 +226,39 @@ function Board({ sb }: { sb: Scoreboard }) {
         <span>built with Claude Code</span>
       </footer>
     </>
+  );
+}
+
+/** Minimal in-progress state from the round's sealed index entry. Task 12 designs it properly. */
+function InProgress({ round }: { round: SealedEntry }) {
+  const block = round.plan_commit_block;
+  const drand = round.reveal_drand_round;
+  const sealedCount = Object.keys(round.sealed_sha256 ?? {}).length;
+  return (
+    <Panel title="Round in progress" aside={<Chip status="sealed" />}>
+      <p className="text-body text-fg-1">
+        Round <span className="font-mono tabular-nums">{round.id}</span> sealed: plan hash committed
+        {block != null ? (
+          <>
+            {" "}at block <span className="font-mono tabular-nums">{block}</span>
+          </>
+        ) : null}
+        {drand != null ? (
+          <>
+            , reveals at drand round <span className="font-mono tabular-nums">{drand}</span>
+          </>
+        ) : null}
+        .
+      </p>
+      {round.plan_hash && (
+        <p className="mt-3 truncate font-mono text-label text-fg-3" title={round.plan_hash}>
+          plan sha256 {round.plan_hash}
+        </p>
+      )}
+      <p className="mt-1 text-meta text-fg-2">
+        {sealedCount} miner verdict set{sealedCount === 1 ? "" : "s"} sealed · providers and roles stay hidden until
+        the reveal
+      </p>
+    </Panel>
   );
 }
