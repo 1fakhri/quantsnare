@@ -17,8 +17,10 @@ describe("format", () => {
     expect(formatP(0.59)).toBe("0.59");
     expect(formatP(0.3004)).toBe("0.3004");
     expect(formatP(0.6)).toBe("0.60");
-    // the signed status wins over p (the validator classifies before rounding)
-    expect(formatP(0.6, "uncertain")).toBe("0.6000");
+    // the signed status wins over p (the validator classifies before rounding): when no precision
+    // resolves it, show the side of the threshold the signed status is on
+    expect(formatP(0.6, "uncertain")).toBe("<0.6000");
+    expect(formatP(0.3, "uncertain")).toBe(">0.3000");
   });
 
   it("pct: whole numbers without decimals, else one decimal", () => {

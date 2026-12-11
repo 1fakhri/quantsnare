@@ -5,12 +5,14 @@ import { useEffect, useState } from "react";
 import type { Clock } from "@/lib/board";
 import { cn } from "@/lib/cn";
 import { LiveDot } from "./LiveDot";
+import { RelTime } from "./RelTime";
 
 type RoundClockProps = {
+  /** The effective clock (server decision, re-derived on the client by StripPanel). */
   clock: Clock;
-  /** Server-rendered relative time of the newest round's start, e.g. "41 min ago". */
-  startedAgo?: string;
-  /** index.json is older than 2 x round spacing. */
+  /** The newest round's start (ISO); shown relative on the client, absolute on the server. */
+  startedAt?: string;
+  /** index.json is older than 2 x round spacing (re-derived on the client). */
   stale: boolean;
   /** Rounds are paused (audit credit): never pulse. */
   paused: boolean;
@@ -28,7 +30,7 @@ const hhmm = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
  * this only counts down to the drand reveal and switches to "revealing…" once it passes. It never
  * fetches: the next server render (revalidation after the reveal ping) brings the revealed round.
  */
-export function RoundClock({ clock, startedAgo, stale, paused, className }: RoundClockProps) {
+export function RoundClock({ clock, startedAt, stale, paused, className }: RoundClockProps) {
   const revealAtMs = clock.kind === "sealed" ? clock.revealAtMs : null;
   const [now, setNow] = useState<number | null>(null);
 
@@ -69,7 +71,13 @@ export function RoundClock({ clock, startedAgo, stale, paused, className }: Roun
     case "revealed":
       text = (
         <>
-          Round {clock.roundId} · revealed{startedAgo ? ` · started ${startedAgo}` : ""}
+          Round {clock.roundId} · revealed
+          {startedAt && (
+            <>
+              {" · started "}
+              <RelTime iso={startedAt} />
+            </>
+          )}
         </>
       );
       break;
@@ -78,6 +86,9 @@ export function RoundClock({ clock, startedAgo, stale, paused, className }: Roun
       break;
     case "did_not_complete":
       text = <>Round {clock.roundId} · did not complete</>;
+      break;
+    case "paused":
+      text = <>Round {clock.roundId} · paused (audit credit)</>;
       break;
   }
 

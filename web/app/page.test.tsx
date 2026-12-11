@@ -63,7 +63,7 @@ describe("Home: live data path", () => {
     expect(screen.getByText("90%")).toBeTruthy();
     expect(screen.getByText("$0.006129")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Copy OpenRouter ignore list/ })).toBeTruthy();
-    expect(screen.getByRole("listitem", { name: /ep-04: darkbloom\/fp4/ })).toBeTruthy();
+    expect(screen.getByText(/^ep-04: darkbloom\/fp4/).closest("li")).toBeTruthy();
     expect(screen.getByRole("table", { name: /real provider/i }).textContent).toContain("nebius/fp4");
     // known-truth check from the same round: nebius/fp4 is uncertain, so "not flagged ✗"
     expect(container.textContent).toMatch(/nebius\/fp4 declares fp4.*audited against "BF16".*reference cerebras\/fp16.*not flagged/);
@@ -105,6 +105,8 @@ describe("Home: every state (dev fixtures)", () => {
   it("paused_credit: the banner text", async () => {
     await renderState("paused");
     expect(screen.getByRole("status").textContent).toContain("Rounds are paused: the audit credit ran out.");
+    expect(document.body.textContent).toContain("Round 4 · paused (audit credit)");
+    expect(document.body.textContent).not.toContain("did not complete");
     expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
   });
 
@@ -124,7 +126,7 @@ describe("Home: every state (dev fixtures)", () => {
   it("failed newest round: the latest revealed round with a note", async () => {
     const { container } = await renderState("failed");
     expect(container.textContent).toContain("Round 4 did not complete");
-    expect(screen.getByRole("listitem", { name: /ep-04: / })).toBeTruthy();
+    expect(screen.getByText(/^ep-04: /).closest("li")).toBeTruthy();
   });
 
   it("stale: a sealed round past its reveal + 15 min, and an old index", async () => {

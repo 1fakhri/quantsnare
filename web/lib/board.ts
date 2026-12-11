@@ -21,6 +21,13 @@ export type Role = "target" | "control" | "plant";
 export const ROUND_SPACING_MS = 2 * 3600_000;
 /** A sealed round this long past its reveal time didn't reveal (validator stopped, write cap). */
 export const REVEAL_GRACE_MS = 15 * 60_000;
+/** The reveal flip and the hero count-up play only this soon after a reveal (design direction). */
+export const REVEAL_FLIP_WINDOW_MS = 15 * 60_000;
+
+/** True while a reveal is fresh enough to animate. Re-checked on the client: ISR may serve an old render. */
+export function isRecentReveal(revealedAtMs: number | null, nowMs: number): boolean {
+  return revealedAtMs !== null && nowMs - revealedAtMs < REVEAL_FLIP_WINDOW_MS;
+}
 /** The spec's reference endpoint: always a control, declared fp16 ("BF16" class). */
 export const REFERENCE_SLUG = "cerebras/fp16";
 export const DEFAULT_LABELS = Array.from({ length: 20 }, (_, i) => `ep-${String(i + 1).padStart(2, "0")}`);
@@ -121,6 +128,7 @@ export type Clock =
   | { kind: "sealed"; roundId: number; revealAtMs: number | null }
   | { kind: "no_reveal"; roundId: number }
   | { kind: "did_not_complete"; roundId: number }
+  | { kind: "paused"; roundId: number }
   | { kind: "revealed"; roundId: number; startedAt: string };
 
 /** What the newest round is doing, decided server-side at render time. */
@@ -135,6 +143,8 @@ export function roundClock(sb: Scoreboard, nowMs: number): Clock {
     }
     case "revealed":
       return { kind: "revealed", roundId: newest.id, startedAt: newest.started_at };
+    case "paused_credit":
+      return { kind: "paused", roundId: newest.id };
     default:
       return { kind: "did_not_complete", roundId: newest.id };
   }
@@ -142,6 +152,8 @@ export function roundClock(sb: Scoreboard, nowMs: number): Clock {
 
 export type Tile =
   | { label: string; state: "sealed" }
+  /** A revealed round whose plan doesn't list this label (odd data). */
+  | { label: string; state: "nodata" }
   | { label: string; state: "unavailable"; provider: string; role: Role }
   | {
       label: string;
@@ -153,7 +165,14 @@ export type Tile =
       truth: "correct" | "wrong" | null;
     };
 
-export type StripModel = { mode: "sealed" | "revealed" | "empty"; roundId: number | null; tiles: Tile[] };
+export type StripModel = {
+  /** missing: the index lists a revealed round but its document can't be read right now. */
+  mode: "sealed" | "revealed" | "empty" | "missing";
+  roundId: number | null;
+  tiles: Tile[];
+  /** When the shown round revealed (drand time); gates the flip. */
+  revealedAtMs?: number;
+};
 
 const sealedTiles = (labels: string[]): Tile[] => [...labels].sort().map((label) => ({ label, state: "sealed" }));
 
@@ -164,25 +183,43 @@ export function stripModel(sb: Scoreboard, clock: Clock): StripModel {
     return { mode: "sealed", roundId: clock.roundId, tiles: sealedTiles(labels) };
   }
   const round = sb.latestRevealed;
-  if (!round) return { mode: "empty", roundId: null, tiles: sealedTiles(DEFAULT_LABELS) };
+  if (!round) {
+    const listed = revealedEntries(sb.index)[0];
+    return listed
+      ? { mode: "missing", roundId: listed.id, tiles: sealedTiles(DEFAULT_LABELS) }
+      : { mode: "empty", roundId: null, tiles: sealedTiles(DEFAULT_LABELS) };
+  }
   const nv = networkVerdicts(round);
   const byLabel = new Map(round.plan.endpoints.map((e) => [e.label, e]));
   const tiles = [...round.labels].sort().map((label): Tile => {
     const ep = byLabel.get(label);
-    if (!ep) return { label, state: "sealed" };
+    if (!ep) return { label, state: "nodata" };
     if (round.unavailable.includes(label)) return { label, state: "unavailable", provider: ep.provider_slug, role: ep.role };
     const v = nv[label];
     const status = v.status === "unavailable" ? null : v.status;
     return { label, state: "revealed", provider: ep.provider_slug, role: ep.role, p: v.p, status, truth: truthOutcome(ep.role, status) };
   });
-  return { mode: "revealed", roundId: round.id, tiles };
+  return { mode: "revealed", roundId: round.id, tiles, revealedAtMs: drandRoundTimeMs(round.reveal_drand_round) };
+}
+
+/**
+ * The server decided the clock at render time; ISR can serve that render much later. The client
+ * re-derives "didn't reveal" from the embedded reveal time on load (no fetch).
+ */
+export function effectiveClock(clock: Clock, nowMs: number): Clock {
+  if (clock.kind === "sealed" && clock.revealAtMs !== null && nowMs > clock.revealAtMs + REVEAL_GRACE_MS) {
+    return { kind: "no_reveal", roundId: clock.roundId };
+  }
+  return clock;
 }
 
 /** updated_at older than 2 x round spacing (4 h). */
-export function indexIsStale(index: PublicIndex, nowMs: number): boolean {
-  const t = Date.parse(index.updated_at);
+export function isStaleAt(updatedAt: string, nowMs: number): boolean {
+  const t = Date.parse(updatedAt);
   return Number.isFinite(t) && nowMs - t > 2 * ROUND_SPACING_MS;
 }
+
+export const indexIsStale = (index: PublicIndex, nowMs: number): boolean => isStaleAt(index.updated_at, nowMs);
 
 /* ------------------------------------------------------------------ tables */
 
@@ -284,7 +321,8 @@ export type RailValues = {
   answered: { n: number; of: number } | null;
   sealedMiners: number | null;
   revealDrandRound: number | null;
-  weightsSet: boolean;
+  /** set: some miner scored; none: no scoring miner, so no weights; pending: not revealed yet. */
+  weights: "set" | "none" | "pending";
 };
 
 /** Live values for the 5-step rail: the round in progress if any, else the latest revealed one. */
@@ -299,7 +337,7 @@ export function railValues(sb: Scoreboard, clock: Clock): RailValues | null {
         answered: null,
         sealedMiners: e.sealed_sha256 ? Object.keys(e.sealed_sha256).length : null,
         revealDrandRound: e.reveal_drand_round ?? null,
-        weightsSet: false,
+        weights: "pending",
       };
     }
   }
@@ -312,6 +350,6 @@ export function railValues(sb: Scoreboard, clock: Clock): RailValues | null {
     answered: { n: r.labels.length - r.unavailable.length, of: r.labels.length },
     sealedMiners: Object.keys(r.sealed_sha256).length,
     revealDrandRound: r.reveal_drand_round,
-    weightsSet: r.miners.some((m) => m.score > 0),
+    weights: r.miners.some((m) => m.score > 0) ? "set" : "none",
   };
 }

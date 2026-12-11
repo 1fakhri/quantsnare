@@ -4,6 +4,9 @@ import roundFixture from "./fixtures/round-1-revealed.json";
 import verdictsFixture from "./fixtures/verdicts-latest.json";
 import {
   costPerVerdict,
+  effectiveClock,
+  isRecentReveal,
+  railValues,
   heroFigures,
   incentiveShares,
   indexIsStale,
@@ -277,5 +280,62 @@ describe("tables", () => {
       ["sybil", "0.300"],
       ["lookup", "0.100"],
     ]);
+  });
+});
+
+describe("fix round 1", () => {
+  const NOW = Date.parse("2026-12-11T10:00:00Z");
+
+  it("a revealed strip carries its reveal time (drand) so the flip can be gated", () => {
+    const sb = board();
+    const strip = stripModel(sb, roundClock(sb, NOW));
+    expect(strip.revealedAtMs).toBe(drandRoundTimeMs(ROUND.reveal_drand_round));
+  });
+
+  it("isRecentReveal: only within 15 min of the reveal", () => {
+    const at = Date.parse("2026-12-11T07:18:15Z");
+    expect(isRecentReveal(at, at + 60_000)).toBe(true);
+    expect(isRecentReveal(at, at + 15 * 60_000 + 1)).toBe(false);
+    expect(isRecentReveal(at, at - 1000)).toBe(true); // clock skew: not yet past
+    expect(isRecentReveal(null, at)).toBe(false);
+  });
+
+  it("a paused newest round is 'paused', not 'did not complete'", () => {
+    const sb = board({ index: index([{ id: 2, status: "paused_credit", started_at: "x" }, revealed(1, H(90, 0))]) });
+    expect(roundClock(sb, NOW)).toEqual({ kind: "paused", roundId: 2 });
+    expect(stripModel(sb, roundClock(sb, NOW)).roundId).toBe(1);
+  });
+
+  it("effectiveClock re-derives 'didn't reveal' from the embedded reveal time (client, no fetch)", () => {
+    const revealAtMs = NOW;
+    const sealed = { kind: "sealed", roundId: 4, revealAtMs } as const;
+    expect(effectiveClock(sealed, NOW + 14 * 60_000)).toBe(sealed);
+    expect(effectiveClock(sealed, NOW + 16 * 60_000)).toEqual({ kind: "no_reveal", roundId: 4 });
+    expect(effectiveClock({ kind: "sealed", roundId: 4, revealAtMs: null }, NOW + 99 * 60_000).kind).toBe("sealed");
+    const revealedClock = { kind: "revealed", roundId: 3, startedAt: "x" } as const;
+    expect(effectiveClock(revealedClock, NOW)).toBe(revealedClock);
+  });
+
+  it("a label missing from the plan of a revealed round is 'no data', never sealed", () => {
+    const r = clone(ROUND);
+    r.plan.endpoints = r.plan.endpoints.filter((e) => e.label !== "ep-07");
+    const sb = board({ latestRevealed: r });
+    const t = stripModel(sb, roundClock(sb, NOW)).tiles.find((x) => x.label === "ep-07");
+    expect(t).toEqual({ label: "ep-07", state: "nodata" });
+  });
+
+  it("revealed rounds listed but the latest document unreadable: 'missing', not the first-round empty state", () => {
+    const sb = board({ latestRevealed: null });
+    const strip = stripModel(sb, roundClock(sb, NOW));
+    expect(strip.mode).toBe("missing");
+    expect(strip.roundId).toBe(1);
+  });
+
+  it("rail: a revealed round with no scoring miners sets no weights", () => {
+    const r = clone(ROUND);
+    r.miners = r.miners.map((m) => ({ ...m, score: 0 }));
+    const sb = board({ latestRevealed: r });
+    expect(railValues(sb, roundClock(sb, NOW))?.weights).toBe("none");
+    expect(railValues(board(), roundClock(board(), NOW))?.weights).toBe("set");
   });
 });

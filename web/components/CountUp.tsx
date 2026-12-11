@@ -2,19 +2,30 @@
 
 import { animate } from "framer-motion";
 import { useEffect, useRef } from "react";
+import { isRecentReveal } from "@/lib/board";
 import { pct } from "@/lib/format";
 
+const SEEN_KEY = "qs:countup-seen";
+
 /**
- * A percentage that counts up once on first paint (600 ms). The server render and the first client
- * render both carry the final value (no hydration mismatch, correct without JS); under
- * prefers-reduced-motion it never animates.
+ * A percentage that counts up (600 ms), gated like the reveal flip: only within 15 min of the
+ * round's reveal (re-checked on the visitor's clock), once per browser, never under reduced motion.
+ * Otherwise it is just the final value, so an old round never flashes 90% -> 0% -> 90%. The server
+ * render carries the final value (correct without JS).
  */
-export function CountUp({ value, className }: { value: number; className?: string }) {
+export function CountUp({ value, revealedAtMs = null, className }: { value: number; revealedAtMs?: number | null; className?: string }) {
   const ref = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     const el = ref.current;
-    if (!el || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (!el || !isRecentReveal(revealedAtMs, Date.now())) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    try {
+      if (localStorage.getItem(SEEN_KEY) === String(revealedAtMs)) return;
+      localStorage.setItem(SEEN_KEY, String(revealedAtMs));
+    } catch {
+      /* storage blocked: count once per page view */
+    }
     const controls = animate(0, value, {
       duration: 0.6,
       ease: [0.16, 1, 0.3, 1],
@@ -26,7 +37,7 @@ export function CountUp({ value, className }: { value: number; className?: strin
       },
     });
     return () => controls.stop();
-  }, [value]);
+  }, [value, revealedAtMs]);
 
   return (
     <span ref={ref} className={className}>

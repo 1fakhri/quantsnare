@@ -1,5 +1,3 @@
-import { Check, LockSimple, X } from "@phosphor-icons/react/dist/ssr";
-import { STATUS_LOOK } from "@/components/Chip";
 import { CopyField } from "@/components/CopyField";
 import { EmptyState } from "@/components/EmptyState";
 import { EndpointStrip } from "@/components/EndpointStrip";
@@ -10,6 +8,7 @@ import { HowItWorks } from "@/components/HowItWorks";
 import { IncentivePreview } from "@/components/IncentivePreview";
 import { KnownTruth } from "@/components/KnownTruth";
 import { RoundClock } from "@/components/RoundClock";
+import { StripPanel } from "@/components/StripPanel";
 import { SiteFooter } from "@/components/SiteFooter";
 import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
 import { VerdictTable } from "@/components/VerdictTable";
@@ -19,23 +18,23 @@ import {
   DEFAULT_LABELS,
   heroFigures,
   incentiveShares,
-  indexIsStale,
   pooledHeadline,
   railValues,
   roundClock,
   stripModel,
   verdictRows,
-  type Clock,
   type StripModel,
 } from "@/lib/board";
 import { blobFeed, type Feed } from "@/lib/data";
 import { fixtureFeed, fixturesEnabled } from "@/lib/devFixtures";
-import { modelDisplayName, relTime } from "@/lib/format";
+import { drandRoundTimeMs } from "@/lib/drand";
+import { modelDisplayName } from "@/lib/format";
 import type { Scoreboard } from "@/lib/schema";
-import { ignoreListSnippet, STATUS_LABEL } from "@/lib/status";
+import { ignoreListSnippet } from "@/lib/status";
 
 /*
- * Re-render at most every 5 min so relative times, staleness and the reveal clock stay current.
+ * Re-render at most every 5 min. Relative times, staleness and "didn't reveal" are also re-derived
+ * on the client from the embedded timestamps, since ISR can serve an old render.
  * The Blob fetches keep their own revalidate (lib/data.ts), so a re-render reads the data cache,
  * not the store: this costs no Blob operations.
  */
@@ -86,6 +85,7 @@ export default async function Home({ searchParams }: PageProps<"/">) {
           : null
       }
       knownTruth={knownTruth}
+      heroRevealedAtMs={heroRound ? drandRoundTimeMs(heroRound.reveal_drand_round) : null}
     />
   );
 }
@@ -111,33 +111,6 @@ function Section({ id, title, lede, children }: { id: string; title: string; led
       </div>
       <div className="min-w-0 lg:col-span-8">{children}</div>
     </section>
-  );
-}
-
-function StripLegend() {
-  const item = "inline-flex items-center gap-1.5";
-  return (
-    <ul aria-label="Legend" className="mt-4 flex flex-wrap gap-x-4 gap-y-2 text-label text-fg-3">
-      {(["flagged", "uncertain", "clean"] as const).map((s) => {
-        const { Icon, mark } = STATUS_LOOK[s];
-        return (
-          <li key={s} className={item}>
-            <Icon aria-hidden weight="regular" className={`size-3.5 ${mark}`} />
-            {STATUS_LABEL[s]}
-            <span className="font-mono">{s === "flagged" ? "≥ 0.6" : s === "clean" ? "≤ 0.3" : "0.3–0.6"}</span>
-          </li>
-        );
-      })}
-      <li className={item}>
-        <Check aria-hidden weight="bold" className="size-3 text-fg-1" />
-        <X aria-hidden weight="bold" className="size-3 text-fg-1" />
-        vs planted truth
-      </li>
-      <li className={item}>
-        <LockSimple aria-hidden weight="regular" className="size-3.5" />
-        sealed
-      </li>
-    </ul>
   );
 }
 
@@ -168,7 +141,7 @@ function NoRoundsYet({ nowMs }: { nowMs: number }) {
           </div>
           <div className="flex flex-col gap-4 xl:col-span-5">
             <RoundClock clock={{ kind: "none" }} stale={false} paused={false} />
-            <EndpointStrip strip={strip} />
+            <EndpointStrip strip={strip} nowMs={nowMs} />
           </div>
         </section>
         <section aria-labelledby="how" className="border-t border-line py-16 md:py-24">
@@ -193,28 +166,21 @@ type BoardProps = {
   fallbackFrom: number | null;
   cost: React.ComponentProps<typeof HeroNumber>["cost"];
   knownTruth: React.ComponentProps<typeof KnownTruth>["kt"];
+  heroRevealedAtMs: number | null;
 };
 
-function clockNote(clock: Clock, shownRound: number | null): string | null {
-  const showing = shownRound !== null ? ` Showing round ${shownRound}.` : "";
-  if (clock.kind === "no_reveal") return `Round ${clock.roundId} didn't reveal: the validator may be offline.${showing}`;
-  if (clock.kind === "did_not_complete") return `Round ${clock.roundId} did not complete.${showing}`;
-  return null;
-}
-
-function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth }: BoardProps) {
+function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth, heroRevealedAtMs }: BoardProps) {
   const { index, latestRevealed, verdicts } = sb;
   const model = latestRevealed?.plan.model ?? verdicts?.payload.model ?? DEFAULT_MODEL;
   const clock = roundClock(sb, nowMs);
   const strip = stripModel(sb, clock);
-  const stale = indexIsStale(index, nowMs);
   const paused = sb.status === "paused_credit";
   const nEndpoints = (clock.kind === "sealed" ? sb.inProgress?.labels?.length : latestRevealed?.labels.length) || 20;
   const rows = verdictRows(sb);
   const flagged = rows.filter((v) => v.status === "flagged").length;
-  const note = clockNote(clock, strip.mode === "revealed" ? strip.roundId : null);
+  // if a sealed round never reveals, the client swaps to the latest revealed round (StripPanel)
+  const fallbackStrip = clock.kind === "sealed" ? stripModel(sb, { kind: "no_reveal", roundId: clock.roundId }) : null;
   const newest = [...index.rounds].sort((a, b) => b.id - a.id)[0];
-  const roles = latestRevealed && strip.mode === "revealed" ? countRoles(latestRevealed.plan.endpoints) : null;
   const validator = verdicts?.validatorSs58 ?? latestRevealed?.validator_ss58 ?? null;
 
   return (
@@ -237,7 +203,13 @@ function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth }: BoardProps) 
             </p>
             <Headline model={model} />
             <div className="mt-10">
-              <HeroNumber hero={hero} cost={cost} pooled={pooledHeadline(index)} fallbackFrom={fallbackFrom} />
+              <HeroNumber
+                hero={hero}
+                cost={cost}
+                pooled={pooledHeadline(index)}
+                fallbackFrom={fallbackFrom}
+                revealedAtMs={heroRevealedAtMs}
+              />
             </div>
             <div className="mt-10 max-w-xl">
               <CopyField
@@ -261,24 +233,15 @@ function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth }: BoardProps) 
           </div>
 
           <div className="flex min-w-0 flex-col xl:col-span-5">
-            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-              <RoundClock
-                clock={clock}
-                startedAgo={newest ? relTime(newest.started_at, nowMs) : undefined}
-                stale={stale}
-                paused={paused}
-              />
-              {roles && (
-                <p className="font-mono text-label text-fg-3">
-                  {roles.target} targets · {roles.control} controls · {roles.plant} plants
-                </p>
-              )}
-            </div>
-            {note && (
-              <p className="mt-3 rounded-control border border-line-strong bg-surface-2 px-3 py-2 text-meta text-fg-1">{note}</p>
-            )}
-            <EndpointStrip strip={strip} className="mt-4" />
-            {strip.mode !== "empty" && <StripLegend />}
+            <StripPanel
+              clock={clock}
+              strip={strip}
+              fallbackStrip={fallbackStrip}
+              renderedAtMs={nowMs}
+              startedAt={newest?.started_at}
+              updatedAt={index.updated_at}
+              paused={paused}
+            />
           </div>
         </section>
 
@@ -296,7 +259,6 @@ function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth }: BoardProps) 
             rows={rows}
             roundId={verdicts?.payload.round_id ?? null}
             validatorSs58={verdicts?.validatorSs58 ?? null}
-            nowMs={nowMs}
           />
         </Section>
 
@@ -324,13 +286,7 @@ function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth }: BoardProps) 
           <IncentivePreview shares={incentiveShares(index)} />
         </Section>
       </main>
-      <SiteFooter netuid={index.netuid} validatorSs58={validator} updatedAt={index.updated_at} nowMs={nowMs} stale={stale} />
+      <SiteFooter netuid={index.netuid} validatorSs58={validator} updatedAt={index.updated_at} nowMs={nowMs} />
     </div>
   );
-}
-
-function countRoles(endpoints: { role: "target" | "control" | "plant" }[]) {
-  const c = { target: 0, control: 0, plant: 0 };
-  for (const e of endpoints) c[e.role] += 1;
-  return c;
 }

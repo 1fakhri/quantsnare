@@ -11,7 +11,11 @@ export function KnownTruth({ kt, latestRoundId }: { kt: KnownTruthResult; latest
   if (kt.roundId === null) {
     return (
       <EmptyState
-        title={`No declared-fp4 endpoint was sampled in the last ${kt.scanned || 5} rounds`}
+        title={
+          kt.scanned === 0
+            ? "No revealed round could be checked yet"
+            : `No declared-fp4 endpoint was sampled in the last ${kt.scanned === 1 ? "round" : `${kt.scanned} rounds`}`
+        }
         body="This check only shows real rows. It returns once a round samples a target that declares fp4."
       />
     );

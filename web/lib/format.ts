@@ -1,5 +1,5 @@
 /** Display formatting shared by server and client components (pure, no Date.now()). */
-import { statusOf } from "./status";
+import { CLEAN_P, FLAG_P, statusOf } from "./status";
 
 /** Whole percentages without decimals, else one decimal. */
 export function pct(n: number): string {
@@ -54,5 +54,9 @@ export function formatP(p: number, status: "flagged" | "clean" | "uncertain" = s
     const s = p.toFixed(d);
     if (statusOf(Number(s)) === status) return s;
   }
-  return p.toFixed(4);
+  // No precision resolves it (the signed p is rounded after classification, e.g. 0.59996 signs
+  // "uncertain" with p 0.6): show the side of the threshold the status is on.
+  const rank = { clean: 0, uncertain: 1, flagged: 2 } as const;
+  if (rank[statusOf(p)] > rank[status]) return status === "clean" ? `≤${CLEAN_P.toFixed(4)}` : `<${FLAG_P.toFixed(4)}`;
+  return status === "flagged" ? `≥${FLAG_P.toFixed(4)}` : `>${CLEAN_P.toFixed(4)}`;
 }

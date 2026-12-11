@@ -1,14 +1,15 @@
 "use client";
 
 import { CaretRight } from "@phosphor-icons/react/dist/ssr";
-import { Fragment, useState } from "react";
+import { Fragment, useId, useState } from "react";
 import type { MinerP, VerdictRow } from "@/lib/board";
 import { cn } from "@/lib/cn";
-import { formatP, relTime, shortKey, utc } from "@/lib/format";
+import { formatP, shortKey } from "@/lib/format";
 import { KIND_LABEL } from "@/lib/status";
 import { Chip } from "./Chip";
 import { EmptyState } from "./EmptyState";
 import { KindDot } from "./KindDot";
+import { RelTime } from "./RelTime";
 import { controlClass } from "./styles";
 
 type VerdictTableProps = {
@@ -16,8 +17,6 @@ type VerdictTableProps = {
   /** The round the signed list was produced in. */
   roundId: number | null;
   validatorSs58: string | null;
-  /** Render time from the server, so relative times match on hydration. */
-  nowMs: number;
 };
 
 const TH = "eyebrow px-5 py-3 text-left font-normal";
@@ -31,7 +30,8 @@ const CellLabel = ({ children }: { children: React.ReactNode }) => (
  * The signed buyer list (verdicts/latest.json). Statuses are the signed ones. Expanding a row
  * shows each miner's P for that target in the round (no probe excerpts: they aren't published).
  */
-export function VerdictTable({ rows, roundId, validatorSs58, nowMs }: VerdictTableProps) {
+export function VerdictTable({ rows, roundId, validatorSs58 }: VerdictTableProps) {
+  const uid = useId();
   const [open, setOpen] = useState<Set<string>>(new Set());
   const toggle = (slug: string) =>
     setOpen((prev) => {
@@ -83,9 +83,9 @@ export function VerdictTable({ rows, roundId, validatorSs58, nowMs }: VerdictTab
             </tr>
           </thead>
           <tbody className="max-md:block">
-            {rows.map((r) => {
+            {rows.map((r, i) => {
               const isOpen = open.has(r.slug);
-              const detailId = `miners-${r.slug.replace(/[^a-z0-9]+/gi, "-")}`;
+              const detailId = `${uid}-miners-${i}`;
               return (
                 <Fragment key={r.slug}>
                   <tr
@@ -98,8 +98,8 @@ export function VerdictTable({ rows, roundId, validatorSs58, nowMs }: VerdictTab
                       <button
                         type="button"
                         aria-expanded={isOpen}
-                        aria-label={`${isOpen ? "Hide" : "Show"} miner verdicts for ${r.slug}`}
-                        aria-controls={detailId}
+                        aria-label={`Miner verdicts for ${r.slug}`}
+                        aria-controls={r.miners.length ? detailId : undefined}
                         onClick={() => toggle(r.slug)}
                         disabled={!r.miners.length}
                         className="-mx-2 inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-control px-2 font-mono text-fg-1 hover:text-fg-1 disabled:cursor-default"
@@ -138,16 +138,14 @@ export function VerdictTable({ rows, roundId, validatorSs58, nowMs }: VerdictTab
                     <td className={cn(TD, "text-right text-fg-2")}>
                       <CellLabel>Last audited</CellLabel>
                       {r.auditedAt ? (
-                        <time dateTime={r.auditedAt} title={utc(r.auditedAt)}>
-                          {relTime(r.auditedAt, nowMs)}
-                        </time>
+                        <RelTime iso={r.auditedAt} />
                       ) : (
                         "—"
                       )}
                     </td>
                   </tr>
-                  {isOpen && (
-                    <tr id={detailId} className="border-b border-line bg-surface-2 max-md:block">
+                  {r.miners.length > 0 && (
+                    <tr id={detailId} hidden={!isOpen} className="border-b border-line bg-surface-2 max-md:block">
                       <td colSpan={5} className="px-5 pt-1 pb-4 max-md:block">
                         <MinerTable slug={r.slug} miners={r.miners} />
                       </td>

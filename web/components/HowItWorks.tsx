@@ -30,7 +30,7 @@ function steps(v: RailValues | null): Step[] {
     {
       title: "Weights",
       line: "Scores become on-chain weights, so incentive follows detection accuracy.",
-      value: v ? (v.weightsSet ? "weights set" : "after the reveal") : null,
+      value: v ? { set: "weights set", none: "no weights (no scoring miners)", pending: "after the reveal" }[v.weights] : null,
     },
   ];
 }

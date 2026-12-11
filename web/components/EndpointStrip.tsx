@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import type { StripModel, Tile } from "@/lib/board";
 import { cn } from "@/lib/cn";
 import { formatP } from "@/lib/format";
+import { flipPlan, serverShowsSealed } from "@/lib/reveal";
 import { STATUS_LABEL } from "@/lib/status";
 import { STATUS_LOOK } from "./Chip";
 
@@ -15,28 +16,38 @@ const STAGGER_S = 0.035;
 /**
  * The signature: 20 anonymized endpoints. Sealed during a round; on reveal each tile flips
  * (rotateX, 35 ms stagger, spring 120/20) to provider + role + the network's verdict.
- * The flip runs once per revealed round (remembered in localStorage); with reduced motion, or on a
- * later visit, the tiles swap instantly. Tiles under 6.5 rem (the 390 px grid) show labels only.
+ *
+ * The flip runs once per reveal, not once per visitor (lib/reveal.ts): the server renders the
+ * revealed faces unless the reveal is under 15 min old. Only then does the client flip on
+ * hydration, once per browser, re-checking the reveal time because ISR may serve an old render.
+ * Reduced motion swaps instantly. Tiles under 6.5 rem (the 390 px grid) show label + status icon.
  */
-export function EndpointStrip({ strip, className }: { strip: StripModel; className?: string }) {
+export function EndpointStrip({ strip, nowMs, className }: { strip: StripModel; nowMs: number; className?: string }) {
   const revealed = strip.mode === "revealed";
-  const [flipped, setFlipped] = useState(false);
+  const sealedFirst = revealed && serverShowsSealed(strip.revealedAtMs, nowMs);
+  const [flipped, setFlipped] = useState(!sealedFirst);
   const [instant, setInstant] = useState(true);
 
   useEffect(() => {
-    if (!revealed) return;
+    if (!sealedFirst) return;
     const key = String(strip.roundId);
     let seen = false;
     try {
       seen = localStorage.getItem(SEEN_KEY) === key;
       localStorage.setItem(SEEN_KEY, key);
     } catch {
-      /* storage blocked: flip every visit */
+      /* storage blocked: treat as unseen */
     }
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    setInstant(seen || reduce);
+    const plan = flipPlan({
+      revealedAtMs: strip.revealedAtMs,
+      serverNowMs: nowMs,
+      clientNowMs: Date.now(),
+      seen,
+      reduce: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+    });
+    setInstant(plan !== "animate");
     setFlipped(true);
-  }, [revealed, strip.roundId]);
+  }, [sealedFirst, strip.roundId, strip.revealedAtMs, nowMs]);
 
   return (
     <div className={className}>
@@ -57,12 +68,19 @@ export function EndpointStrip({ strip, className }: { strip: StripModel; classNa
       {strip.mode === "empty" && (
         <p className="mt-4 text-meta text-fg-2">Waiting for the first round. Its 20 endpoints appear here, sealed.</p>
       )}
+      {strip.mode === "missing" && (
+        <p className="mt-4 text-meta text-fg-2">
+          Round {strip.roundId}&apos;s document is unavailable right now, so its endpoints can&apos;t be shown. The signed
+          verdicts below are unaffected.
+        </p>
+      )}
     </div>
   );
 }
 
-function ariaLabel(tile: Tile): string {
+function tileName(tile: Tile): string {
   if (tile.state === "sealed") return `${tile.label}: sealed`;
+  if (tile.state === "nodata") return `${tile.label}: no data in the revealed plan`;
   if (tile.state === "unavailable") return `${tile.label}: ${tile.provider}, ${tile.role}, unavailable this round`;
   const verdict = tile.status && tile.p !== null ? `${STATUS_LABEL[tile.status]} ${formatP(tile.p, tile.status)}` : "no verdict";
   return `${tile.label}: ${tile.provider}, ${tile.role}, ${verdict}${tile.truth ? `, ${tile.truth}` : ""}`;
@@ -72,11 +90,18 @@ const TILE = "absolute inset-0 flex flex-col rounded-control border p-2 backface
 
 function TileItem({ tile, index, flipped, instant }: { tile: Tile; index: number; flipped: boolean; instant: boolean }) {
   return (
-    <li aria-label={ariaLabel(tile)} className="@container relative aspect-[1/1.05] perspective-[900px]">
+    <li data-tile={tile.label} className="@container relative aspect-[1/1.05] perspective-[900px]">
+      <span className="sr-only">{tileName(tile)}</span>
       {tile.state === "sealed" ? (
         <SealedFace label={tile.label} />
+      ) : tile.state === "nodata" ? (
+        <div aria-hidden className={cn(TILE, "justify-between border-dashed border-line-strong bg-surface-1")}>
+          <span className="font-mono text-label text-fg-2">{tile.label}</span>
+          <span className="font-mono text-label text-fg-2">no data</span>
+        </div>
       ) : (
         <motion.div
+          data-flip
           className="relative size-full transform-3d"
           initial={false}
           animate={{ rotateX: flipped ? 180 : 0 }}
@@ -94,7 +119,7 @@ function TileItem({ tile, index, flipped, instant }: { tile: Tile; index: number
   );
 }
 
-function faceSurface(tile: Exclude<Tile, { state: "sealed" }>): string {
+function faceSurface(tile: Exclude<Tile, { state: "sealed" } | { state: "nodata" }>): string {
   if (tile.state === "unavailable") return "border-dashed border-line-strong bg-surface-1";
   if (!tile.status) return "border-line bg-surface-1";
   return cn("border-transparent", STATUS_LOOK[tile.status].surface);
@@ -117,7 +142,7 @@ function splitSlug(slug: string): [string, string | null] {
   return i === -1 ? [slug, null] : [slug.slice(0, i), slug.slice(i + 1)];
 }
 
-function RevealedFace({ tile }: { tile: Exclude<Tile, { state: "sealed" }> }) {
+function RevealedFace({ tile }: { tile: Exclude<Tile, { state: "sealed" } | { state: "nodata" }> }) {
   const [provider, tag] = splitSlug(tile.provider);
   const look = tile.state === "revealed" && tile.status ? STATUS_LOOK[tile.status] : null;
   const TruthIcon = tile.state === "revealed" && tile.truth ? (tile.truth === "correct" ? Check : X) : null;

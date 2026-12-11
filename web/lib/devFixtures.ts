@@ -15,6 +15,7 @@ import { FeedUnavailableError, makeFeed, type Feed } from "./data";
 
 export const FIXTURE_NAMES = [
   "revealed",
+  "just-revealed",
   "sealed",
   "local",
   "paused",

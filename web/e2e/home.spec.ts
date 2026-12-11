@@ -8,6 +8,30 @@ async function open(page: Page, fixture: string) {
   await expect(page.locator("footer")).toBeVisible();
 }
 
+/** Samples ep-04's flip transform (cos of rotateX, from the computed matrix) every frame for 2.5 s from the first painted frame. */
+async function recordFlip(page: Page) {
+  await page.addInitScript(() => {
+    const w = window as unknown as { __cos: number[] };
+    w.__cos = [];
+    document.addEventListener("DOMContentLoaded", () => {
+      const t0 = performance.now();
+      const tick = () => {
+        const el = document.querySelector('[data-tile="ep-04"] [data-flip]');
+        if (el) {
+          const m = getComputedStyle(el).transform;
+          w.__cos.push(m === "none" ? 1 : Number(m.replace(/^matrix3d\(|\)$/g, "").split(",")[5]));
+        }
+        if (performance.now() - t0 < 2500) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick); // from the first painted frame (CSS applied)
+    });
+  });
+}
+async function flipSamples(page: Page): Promise<number[]> {
+  await page.waitForTimeout(2700);
+  return page.evaluate(() => (window as unknown as { __cos: number[] }).__cos);
+}
+
 async function noHorizontalScroll(page: Page) {
   const { scrollWidth, innerWidth } = await page.evaluate(() => ({
     scrollWidth: document.documentElement.scrollWidth,
@@ -61,28 +85,41 @@ test.describe("scoreboard", () => {
     expect((await firstRow.boundingBox())!.width).toBeLessThanOrEqual(390);
   });
 
-  test("the reveal flips once, staggered; reduced motion swaps instantly", async ({ browser }) => {
-    const tileTransform = (p: Page) =>
-      p.evaluate(() => {
-        const inner = document.querySelector('[aria-label^="ep-04"] > div') as HTMLElement | null;
-        return inner?.style.transform ?? "";
-      });
+  test("an old reveal never flips: the server already rendered revealed faces", async ({ browser }) => {
+    const ctx = await browser.newContext();
+    const page = await ctx.newPage();
+    await recordFlip(page);
+    await page.goto(at("revealed")); // round 3 revealed ~42 min before the fixture's now
+    const cos = await flipSamples(page);
+    expect(cos.length).toBeGreaterThan(10);
+    expect(cos.every((c) => c < -0.99)).toBe(true); // rotateX(180deg) from the first frame
+    await ctx.close();
+  });
+
+  test("a fresh reveal flips once (animated, staggered); a second visit and reduced motion swap instantly", async ({ browser }) => {
+    const ctx = await browser.newContext({ reducedMotion: "no-preference" });
+    const page = await ctx.newPage();
+    await recordFlip(page);
+    await page.goto(at("just-revealed")); // round 3 revealed 2 min before the fixture's now
+    let cos = await flipSamples(page);
+    expect(cos[0]).toBeGreaterThan(0.99); // server rendered sealed faces
+    expect(cos.some((c) => c > -0.95 && c < 0.95)).toBe(true); // mid-flip frames: animated
+    expect(cos.at(-1)!).toBeLessThan(-0.99);
+
+    await page.reload(); // same browser: the reveal was seen
+    cos = await flipSamples(page);
+    expect(cos.some((c) => c > -0.95 && c < 0.95)).toBe(false);
+    expect(cos.at(-1)!).toBeLessThan(-0.99);
+    await ctx.close();
 
     const reduced = await browser.newContext({ reducedMotion: "reduce" });
     const rp = await reduced.newPage();
-    await rp.goto(at("revealed"));
-    await expect.poll(() => tileTransform(rp), { timeout: 3000 }).toContain("rotateX(180deg)");
+    await recordFlip(rp);
+    await rp.goto(at("just-revealed"));
+    cos = await flipSamples(rp);
+    expect(cos.some((c) => c > -0.95 && c < 0.95)).toBe(false);
+    expect(cos.at(-1)!).toBeLessThan(-0.99);
     await reduced.close();
-
-    const ctx = await browser.newContext({ reducedMotion: "no-preference" });
-    const p = await ctx.newPage();
-    await p.goto(at("revealed"));
-    // mid-flip at some point, then settled at 180
-    await expect.poll(() => tileTransform(p), { timeout: 5000 }).toContain("rotateX(180deg)");
-    // second visit in the same browser: the round was seen, so it swaps instantly
-    await p.reload();
-    await expect.poll(() => tileTransform(p), { timeout: 1000 }).toContain("rotateX(180deg)");
-    await ctx.close();
   });
 
   test("keyboard: copy, verify link and row expansion are reachable with visible focus", async ({ page }) => {
@@ -95,13 +132,11 @@ test.describe("scoreboard", () => {
     const outline = await verify.evaluate((el) => getComputedStyle(el).outlineStyle);
     expect(outline).toBe("solid");
 
-    const toggle = page.getByRole("button", { name: /Show miner verdicts for darkbloom\/fp4/ });
+    const toggle = page.getByRole("button", { name: "Miner verdicts for darkbloom/fp4" });
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
     await toggle.focus();
     await page.keyboard.press("Enter");
-    await expect(page.getByRole("button", { name: /Hide miner verdicts for darkbloom\/fp4/ })).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await expect(page.getByRole("table", { name: /Each miner's P\(degraded\) for darkbloom\/fp4/ })).toBeVisible();
   });
 });

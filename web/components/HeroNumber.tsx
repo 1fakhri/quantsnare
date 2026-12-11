@@ -11,10 +11,12 @@ type HeroNumberProps = {
   pooled: Pooled | null;
   /** A newer revealed round that opened no valid verdicts (the hero fell back from it). */
   fallbackFrom: number | null;
+  /** When the hero round revealed: the count-up plays only for a fresh reveal. */
+  revealedAtMs?: number | null;
 };
 
 /** The spec's one number: caught X% at Y% false accusations, at $Z per verdict. */
-export function HeroNumber({ hero, cost, pooled, fallbackFrom }: HeroNumberProps) {
+export function HeroNumber({ hero, cost, pooled, fallbackFrom, revealedAtMs = null }: HeroNumberProps) {
   if (!hero) {
     return (
       <div>
@@ -35,6 +37,7 @@ export function HeroNumber({ hero, cost, pooled, fallbackFrom }: HeroNumberProps
       <p className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
         <CountUp
           value={hero.caughtPct}
+          revealedAtMs={revealedAtMs}
           className="font-mono text-hero font-medium tracking-tight tabular-nums text-fg-1"
         />
         <span className="text-h3 font-medium text-fg-2">caught</span>
