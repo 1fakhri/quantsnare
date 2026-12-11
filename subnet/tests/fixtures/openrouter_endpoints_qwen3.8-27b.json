@@ -1,0 +1,286 @@
+{
+ "_note": "DERIVED fixture: built from the table in research/raw/openrouter-qwen3.8-27b-endpoints-2026-12-10.md (provider, quantization, logprobs, prompt price). tag = lowercased provider name and completion price = 4x prompt are ASSUMED, not fetched. Missing quantization = unknown.",
+ "data": {
+  "id": "qwen/qwen3.8-27b",
+  "endpoints": [
+   {
+    "provider_name": "AkashML",
+    "tag": "akashml",
+    "pricing": {
+     "prompt": "0.000000225",
+     "completion": "0.0000009"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp8"
+   },
+   {
+    "provider_name": "Alibaba",
+    "tag": "alibaba",
+    "pricing": {
+     "prompt": "0.000000425",
+     "completion": "0.0000017"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ]
+   },
+   {
+    "provider_name": "Cerebras",
+    "tag": "cerebras",
+    "pricing": {
+     "prompt": "0.00000099",
+     "completion": "0.00000396"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp16"
+   },
+   {
+    "provider_name": "Chutes",
+    "tag": "chutes",
+    "pricing": {
+     "prompt": "0.000000034",
+     "completion": "0.000000136"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p"
+    ],
+    "quantization": "fp8"
+   },
+   {
+    "provider_name": "Cloudflare",
+    "tag": "cloudflare",
+    "pricing": {
+     "prompt": "0.00000045",
+     "completion": "0.0000018"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ]
+   },
+   {
+    "provider_name": "CoreWeave",
+    "tag": "coreweave",
+    "pricing": {
+     "prompt": "0.0000004",
+     "completion": "0.0000016"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp8"
+   },
+   {
+    "provider_name": "Darkbloom",
+    "tag": "darkbloom",
+    "pricing": {
+     "prompt": "0.000000035",
+     "completion": "0.00000014"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp4"
+   },
+   {
+    "provider_name": "DeepInfra",
+    "tag": "deepinfra",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000006"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p"
+    ],
+    "quantization": "fp8"
+   },
+   {
+    "provider_name": "Ionstream",
+    "tag": "ionstream",
+    "pricing": {
+     "prompt": "0.00000004",
+     "completion": "0.00000016"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp8"
+   },
+   {
+    "provider_name": "Modal",
+    "tag": "modal",
+    "pricing": {
+     "prompt": "0.00000004",
+     "completion": "0.00000016"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ]
+   },
+   {
+    "provider_name": "ModelRun",
+    "tag": "modelrun",
+    "pricing": {
+     "prompt": "0.0000002",
+     "completion": "0.0000008"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p"
+    ],
+    "quantization": "fp4"
+   },
+   {
+    "provider_name": "Near AI",
+    "tag": "near-ai",
+    "pricing": {
+     "prompt": "0.00000004",
+     "completion": "0.00000016"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp8"
+   },
+   {
+    "provider_name": "Nebius",
+    "tag": "nebius",
+    "pricing": {
+     "prompt": "0.00000045",
+     "completion": "0.0000018"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp4"
+   },
+   {
+    "provider_name": "Parasail",
+    "tag": "parasail",
+    "pricing": {
+     "prompt": "0.00000024",
+     "completion": "0.00000096"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp8"
+   },
+   {
+    "provider_name": "Pearl Research",
+    "tag": "pearl-research",
+    "pricing": {
+     "prompt": "0.0000001",
+     "completion": "0.0000004"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp8"
+   },
+   {
+    "provider_name": "PrimeIntellect",
+    "tag": "primeintellect",
+    "pricing": {
+     "prompt": "0.000000057",
+     "completion": "0.000000228"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp8"
+   },
+   {
+    "provider_name": "River",
+    "tag": "river",
+    "pricing": {
+     "prompt": "0.0000001",
+     "completion": "0.0000004"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ]
+   },
+   {
+    "provider_name": "Wafer",
+    "tag": "wafer",
+    "pricing": {
+     "prompt": "0.00000006",
+     "completion": "0.00000024"
+    },
+    "supported_parameters": [
+     "max_tokens",
+     "temperature",
+     "top_p",
+     "logprobs",
+     "top_logprobs"
+    ],
+    "quantization": "fp8"
+   }
+  ]
+ }
+}

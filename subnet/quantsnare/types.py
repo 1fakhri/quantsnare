@@ -16,6 +16,9 @@ class ProviderInfo:
     name: str
     declared_quant: str
     is_reference: bool  # the reference endpoint (Cerebras in production) is always a control
+    supports_logprobs: bool = True
+    price_in: float = 0.0  # USD per token
+    price_out: float = 0.0  # USD per token
 
 
 class MutationFamily(Protocol):
@@ -32,4 +35,6 @@ class ChatResult:
     tokens: list[str]
     logprobs: list[list[tuple[str, float]]]
     cost_usd: float
-    status: Literal["ok", "unavailable"]
+    status: Literal["ok", "unavailable"] = "ok"
+    usage_in: int = 0
+    usage_out: int = 0

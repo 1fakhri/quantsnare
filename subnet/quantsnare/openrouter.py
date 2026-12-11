@@ -1,0 +1,208 @@
+"""Pinned single-provider OpenRouter client, endpoint registry and cost accounting.
+
+This is the only path the validator uses to reach a provider. Every request is pinned to one
+provider (`allow_fallbacks: false`) so a silent re-route can never hide a mutation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+
+import httpx
+
+from quantsnare.types import ChatResult, ProviderInfo
+
+BASE_URL = "https://openrouter.ai/api/v1"
+REFERENCE_PROVIDER = "Cerebras"
+MAX_TOKENS_CAP = 64
+TIMEOUT_S = 30.0
+MAX_RETRY_AFTER_S = 10.0
+
+# Fields the caller's `extra` may never override.
+_PROTECTED = frozenset({"provider", "logprobs", "top_logprobs", "reasoning", "model"})
+
+# (model, slug) -> (price_in, price_out), filled by fetch_registry, used for cost fallback.
+_PRICES: dict[tuple[str, str], tuple[float, float]] = {}
+
+# Tests inject an httpx.MockTransport here.
+_transport: httpx.AsyncBaseTransport | None = None
+
+
+class OpenRouterError(RuntimeError):
+    pass
+
+
+class CreditExhausted(OpenRouterError):
+    """HTTP 402: the account is out of credit. Never retried."""
+
+
+class RateLimited(OpenRouterError):
+    """HTTP 429 that persisted after one retry."""
+
+
+class EndpointUnavailable(OpenRouterError):
+    """5xx, timeout, or the pinned provider refused (no fallback allowed)."""
+
+
+def _headers(api_key: str | None) -> dict[str, str]:
+    key = api_key or os.environ.get("OPENROUTER_API_KEY", "")
+    if not key:
+        raise OpenRouterError("OPENROUTER_API_KEY is not set")
+    return {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+
+def _client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=_transport, timeout=TIMEOUT_S)
+
+
+def _slug_of(endpoint: dict) -> str:
+    return endpoint.get("tag") or endpoint["provider_name"].lower().replace(" ", "-")
+
+
+async def fetch_registry(model: str) -> list[ProviderInfo]:
+    """GET /models/{model}/endpoints (public) -> one ProviderInfo per serving endpoint."""
+    try:
+        async with _client() as client:
+            resp = await client.get(f"{BASE_URL}/models/{model}/endpoints")
+    except httpx.HTTPError as exc:
+        raise EndpointUnavailable(f"registry fetch failed: {type(exc).__name__}") from exc
+    if resp.status_code != 200:
+        raise EndpointUnavailable(f"registry fetch returned HTTP {resp.status_code}")
+    out: list[ProviderInfo] = []
+    for ep in resp.json()["data"]["endpoints"]:
+        pricing = ep.get("pricing") or {}
+        info = ProviderInfo(
+            slug=_slug_of(ep),
+            name=ep["provider_name"],
+            declared_quant=ep.get("quantization") or "unknown",
+            is_reference=ep["provider_name"] == REFERENCE_PROVIDER,
+            supports_logprobs="logprobs" in (ep.get("supported_parameters") or []),
+            price_in=float(pricing.get("prompt") or 0),
+            price_out=float(pricing.get("completion") or 0),
+        )
+        _PRICES[(model, info.slug)] = (info.price_in, info.price_out)
+        out.append(info)
+    return out
+
+
+def _build_body(
+    provider_slug: str,
+    model: str,
+    messages: list[dict],
+    max_tokens: int,
+    temperature: float,
+    top_p: float | None,
+    extra: dict | None,
+) -> dict:
+    if max_tokens > MAX_TOKENS_CAP:
+        raise ValueError(f"max_tokens {max_tokens} exceeds the cap of {MAX_TOKENS_CAP}")
+    if extra:
+        clash = _PROTECTED & extra.keys()
+        if clash:
+            raise ValueError(f"extra may not override {sorted(clash)}")
+    body: dict = {
+        "model": model,
+        "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "provider": {"order": [provider_slug], "allow_fallbacks": False},
+        "logprobs": True,
+        "top_logprobs": 5,
+        "reasoning": {"enabled": False},
+    }
+    if top_p is not None:
+        body["top_p"] = top_p
+    if extra:
+        body.update(extra)
+    return body
+
+
+def _parse_logprobs(choice: dict) -> tuple[list[str], list[list[tuple[str, float]]]]:
+    content = ((choice.get("logprobs") or {}).get("content")) or []
+    tokens: list[str] = []
+    logprobs: list[list[tuple[str, float]]] = []
+    for item in content:
+        tokens.append(item.get("token", ""))
+        top = item.get("top_logprobs") or []
+        if top:
+            logprobs.append([(t["token"], float(t["logprob"])) for t in top])
+        elif "logprob" in item:
+            logprobs.append([(item.get("token", ""), float(item["logprob"]))])
+        else:
+            logprobs.append([])
+    return tokens, logprobs
+
+
+def _parse_result(
+    data: dict, model: str, provider_slug: str, prices: tuple[float, float] | None
+) -> ChatResult:
+    choice = (data.get("choices") or [{}])[0]
+    text = (choice.get("message") or {}).get("content") or ""
+    tokens, logprobs = _parse_logprobs(choice)
+    usage = data.get("usage") or {}
+    usage_in = int(usage.get("prompt_tokens") or 0)
+    usage_out = int(usage.get("completion_tokens") or 0)
+    # Prefer the provider-reported cost; otherwise tokens x registry price.
+    if usage.get("cost") is not None:
+        cost = float(usage["cost"])
+    else:
+        p_in, p_out = prices or _PRICES.get((model, provider_slug), (0.0, 0.0))
+        cost = usage_in * p_in + usage_out * p_out
+    return ChatResult(
+        text=text,
+        tokens=tokens,
+        logprobs=logprobs,
+        cost_usd=cost,
+        status="ok",
+        usage_in=usage_in,
+        usage_out=usage_out,
+    )
+
+
+async def chat(
+    provider_slug: str,
+    model: str,
+    messages: list[dict],
+    *,
+    max_tokens: int,
+    temperature: float = 0,
+    top_p: float | None = None,
+    extra: dict | None = None,
+    prices: tuple[float, float] | None = None,
+    api_key: str | None = None,
+) -> ChatResult:
+    """One pinned chat completion. Raises CreditExhausted, RateLimited or EndpointUnavailable."""
+    body = _build_body(provider_slug, model, messages, max_tokens, temperature, top_p, extra)
+    headers = _headers(api_key)
+    retried = False
+    async with _client() as client:
+        while True:
+            try:
+                resp = await client.post(f"{BASE_URL}/chat/completions", json=body, headers=headers)
+            except httpx.TimeoutException as exc:
+                raise EndpointUnavailable("timeout") from exc
+            except httpx.HTTPError as exc:
+                raise EndpointUnavailable(f"transport error: {type(exc).__name__}") from exc
+            code = resp.status_code
+            if code == 402:
+                raise CreditExhausted("OpenRouter credit exhausted (402)")
+            if code == 429:
+                if retried:
+                    raise RateLimited("rate limited (429) after one retry")
+                retried = True
+                try:
+                    delay = float(resp.headers.get("Retry-After", "1"))
+                except ValueError:
+                    delay = 1.0
+                await asyncio.sleep(min(max(delay, 0.0), MAX_RETRY_AFTER_S))
+                continue
+            if code != 200:
+                raise EndpointUnavailable(f"HTTP {code}: {resp.text[:300]}")
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise EndpointUnavailable("non-JSON response") from exc
+            if data.get("error"):
+                raise EndpointUnavailable(f"provider error: {str(data['error'])[:300]}")
+            return _parse_result(data, model, provider_slug, prices)
