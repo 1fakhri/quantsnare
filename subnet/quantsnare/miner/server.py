@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Callable, Protocol
+from typing import Protocol
 
 from bittensor import timelock
 from fastapi import FastAPI, Request
@@ -81,7 +81,7 @@ class BodyCapMiddleware:
 
     @staticmethod
     async def _reject(send, status: int, text: str):
-        body = ('{"error":"%s"}' % text).encode()
+        body = f'{{"error":"{text}"}}'.encode()
         await send(
             {
                 "type": "http.response.start",
@@ -96,41 +96,93 @@ class BodyCapMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
+class PermitCheck(Protocol):
+    """Who may call this miner. `allowed` is a cheap cache read; `refresh` must never block
+    requests for long (it is awaited before every authentication)."""
+
+    def allowed(self, hotkey: str) -> bool: ...
+
+    async def refresh(self) -> None: ...
+
+
+class StaticPermitCheck:
+    """Fixed hotkey set (tests, single-validator setups)."""
+
+    def __init__(self, hotkeys):
+        self._hotkeys = frozenset(hotkeys)
+
+    def allowed(self, hotkey: str) -> bool:
+        return hotkey in self._hotkeys
+
+    async def refresh(self) -> None:
+        return None
+
+
 class MetagraphPermitCheck:
-    """`(hotkey) -> bool`: True iff the hotkey is a cached neuron with validator_permit and
-    stake >= min_stake. The call itself only reads the cache; `await ensure_fresh()` refreshes it
-    (at most once per `ttl_s`, failed attempts included). A failed refresh keeps the last good
-    cache; with no cache every hotkey is refused (fail closed)."""
+    """True iff the hotkey is a cached neuron with validator_permit and stake >= min_stake.
+
+    With a cache, `refresh()` returns at once: stale caches are refreshed by a single-flight
+    background task bounded by `timeout_s`. Failure, timeout or an empty neuron list keeps the
+    last good cache. With no cache yet, `refresh()` awaits one bounded fetch (at most
+    `timeout_s`), then `allowed` fails closed; failed first fetches are retried at most every
+    `retry_s`.
+    """
 
     def __init__(
-        self, chain, netuid: int, min_stake: float, ttl_s: float = 60.0, clock=time.monotonic
+        self,
+        chain,
+        netuid: int,
+        min_stake: float,
+        ttl_s: float = 60.0,
+        *,
+        timeout_s: float = 5.0,
+        retry_s: float = 5.0,
+        clock=time.monotonic,
     ):
         self._chain = chain
         self._netuid = netuid
         self._min_stake = min_stake
         self._ttl = ttl_s
+        self._timeout = timeout_s
+        self._retry = retry_s
         self._clock = clock
         self._allowed: frozenset[str] | None = None
         self._last_attempt: float | None = None
-        self._lock = asyncio.Lock()
+        self._task: asyncio.Task | None = None
 
-    def __call__(self, hotkey: str) -> bool:
+    def allowed(self, hotkey: str) -> bool:
         return self._allowed is not None and hotkey in self._allowed
 
-    async def ensure_fresh(self) -> None:
-        async with self._lock:
-            now = self._clock()
-            if self._last_attempt is not None and now - self._last_attempt < self._ttl:
-                return
-            self._last_attempt = now
-            try:
-                neurons = await self._chain.miners(self._netuid)
-            except Exception:
-                log.warning("metagraph refresh failed; keeping last good cache", exc_info=True)
-                return
-            self._allowed = frozenset(
-                n.hotkey for n in neurons if n.validator_permit and n.stake >= self._min_stake
-            )
+    async def refresh(self) -> None:
+        if self._task is not None and not self._task.done():
+            if self._allowed is None:
+                await asyncio.shield(self._task)
+            return
+        now = self._clock()
+        wait = self._ttl if self._allowed is not None else self._retry
+        if self._last_attempt is not None and now - self._last_attempt < wait:
+            return
+        self._last_attempt = now
+        self._task = asyncio.create_task(self._fetch())
+        if self._allowed is None:
+            await asyncio.shield(self._task)
+
+    async def settle(self) -> None:
+        """Wait for any in-flight fetch (tests, shutdown)."""
+        if self._task is not None:
+            await asyncio.shield(self._task)
+
+    async def _fetch(self) -> None:
+        try:
+            neurons = await asyncio.wait_for(self._chain.miners(self._netuid), self._timeout)
+            if not neurons:
+                raise ValueError("empty neuron list")
+        except Exception:
+            log.warning("metagraph refresh failed; keeping last good cache", exc_info=True)
+            return
+        self._allowed = frozenset(
+            n.hotkey for n in neurons if n.validator_permit and n.stake >= self._min_stake
+        )
 
 
 def _err(status: int, text: str) -> JSONResponse:
@@ -140,11 +192,10 @@ def _err(status: int, text: str) -> JSONResponse:
 def make_miner_app(
     strategy: MinerStrategy,
     self_ss58: str,
-    permit_check: Callable[[str], bool],
-    *,
-    nonce_store: auth.NonceStore | None = None,
+    permit: PermitCheck,
+    nonce_store: auth.NonceStore,
 ) -> FastAPI:
-    store = nonce_store if nonce_store is not None else auth.SqliteNonceStore(":memory:")
+    store = auth.PermitGatedNonceStore(nonce_store, permit.allowed)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyCapMiddleware, max_bytes=MAX_BODY_BYTES)
 
@@ -154,12 +205,11 @@ def make_miner_app(
         qs = request.scope.get("query_string", b"")
         if qs:
             path += "?" + qs.decode("latin-1")
-        caller = auth.verify_request(request.headers, body, request.method, path, self_ss58, store)
-        refresh = getattr(permit_check, "ensure_fresh", None)
-        if refresh is not None:
-            await refresh()
-        if not permit_check(caller.hotkey_ss58):
-            raise auth.NotPermitted("NotPermitted")
+        await permit.refresh()  # bounded; before verify so the gated store sees a fresh view
+        # Sync SDK verify + SQLite run in a worker thread so they never block the event loop.
+        await asyncio.to_thread(
+            auth.verify_request, request.headers, body, request.method, path, self_ss58, store
+        )
 
     @app.exception_handler(auth.AuthError)
     async def _auth_error(_request: Request, exc: auth.AuthError):

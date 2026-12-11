@@ -11,8 +11,8 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
-from collections.abc import Mapping
-from typing import Callable
+from collections.abc import Callable, Mapping
+
 
 from bittensor import http_auth as _sdk
 from bittensor.wallets import CRYPTO_SR25519
@@ -122,6 +122,8 @@ class SqliteNonceStore:
         self._clock = clock
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS nonces ("
             "hotkey TEXT NOT NULL, nonce TEXT NOT NULL, seen_at REAL NOT NULL, "
@@ -145,3 +147,22 @@ class SqliteNonceStore:
     def count(self) -> int:
         with self._lock:
             return self._db.execute("SELECT COUNT(*) FROM nonces").fetchone()[0]
+
+
+class PermitGatedNonceStore:
+    """Wraps a nonce store so nothing is written for a hotkey that is not permitted.
+
+    The SDK consults the store only after the signature verifies, so a forged request is
+    still 401, while a validly signed request from a stranger raises `NotPermitted` (403)
+    before any SQLite write.
+    """
+
+    def __init__(self, inner: NonceStore, allowed: Callable[[str], bool]):
+        self._inner = inner
+        self._allowed = allowed
+        self.retention = getattr(inner, "retention", None)
+
+    def check_and_store(self, hotkey_ss58: str, nonce_ns: int) -> bool:
+        if not self._allowed(hotkey_ss58):
+            raise NotPermitted("NotPermitted")
+        return self._inner.check_and_store(hotkey_ss58, nonce_ns)

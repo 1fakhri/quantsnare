@@ -13,7 +13,6 @@ from fastapi.testclient import TestClient
 from quantsnare import auth, sealing
 from quantsnare.miner import server as srv
 from quantsnare.protocol import (
-    EndpointResponses,
     Probe,
     ProbeSuite,
     Verdicts,
@@ -61,12 +60,10 @@ class Env:
         self.strategy = DummyStrategy()
         self.miner_ss58 = miner_w.hotkey.ss58_address
         self.validator = validator_w
-        self.permitted = {validator_w.hotkey.ss58_address} if permit else set()
+        self.store = auth.SqliteNonceStore(str(tmp_path / "nonces.db"))
+        permitted = {validator_w.hotkey.ss58_address} if permit else set()
         self.app = srv.make_miner_app(
-            self.strategy,
-            self.miner_ss58,
-            lambda hk: hk in self.permitted,
-            nonce_store=auth.SqliteNonceStore(str(tmp_path / "nonces.db")),
+            self.strategy, self.miner_ss58, srv.StaticPermitCheck(permitted), self.store
         )
         self.client = TestClient(self.app)
 
@@ -113,6 +110,9 @@ def test_rejects_unsigned(env):
 def test_rejects_non_validator(tmp_path, miner_w, validator_w):
     e = Env(tmp_path, miner_w, validator_w, permit=False)
     assert e.post("/probes", PROBES_BODY).status_code == 403
+    assert e.store.count() == 0  # no nonce write for a non-permitted (but validly signed) hotkey
+    assert e.post("/probes", PROBES_BODY, sign=False).status_code == 401
+    assert e.store.count() == 0
 
 
 def test_rejects_replayed_nonce(env):
@@ -231,7 +231,7 @@ async def test_middleware_stops_reading_at_cap():
 
 
 async def test_responses_returns_sealed_verdicts(env, drand):
-    reveal = timelock.current_round() + 1
+    reveal = timelock.current_round() + 2
     body = _responses_body(reveal)
     r = await asyncio.to_thread(env.post, "/responses", body)
     assert r.status_code == 200
@@ -332,9 +332,12 @@ class FakeChain:
         self.neurons = neurons
         self.calls = 0
         self.fail = False
+        self.hang = False
 
     async def miners(self, netuid):
         self.calls += 1
+        if self.hang:
+            await asyncio.Event().wait()
         if self.fail:
             raise ConnectionError("chain down")
         return self.neurons
@@ -344,8 +347,18 @@ async def test_permit_fails_closed_without_cache():
     chain = FakeChain([_n("v")])
     chain.fail = True
     pc = srv.MetagraphPermitCheck(chain, 1, 1000)
-    await pc.ensure_fresh()
-    assert pc("v") is False
+    await pc.refresh()
+    assert pc.allowed("v") is False
+
+
+async def test_permit_first_fetch_bounded_then_fails_closed():
+    chain = FakeChain([_n("v")])
+    chain.hang = True
+    pc = srv.MetagraphPermitCheck(chain, 1, 1000, timeout_s=0.1)
+    t0 = time.monotonic()
+    await pc.refresh()
+    assert time.monotonic() - t0 < 1
+    assert pc.allowed("v") is False
 
 
 async def test_permit_rules():
@@ -353,39 +366,78 @@ async def test_permit_rules():
         [_n("v"), _n("lowstake", stake=5), _n("nopermit", permit=False), _n("m", False, 0)]
     )
     pc = srv.MetagraphPermitCheck(chain, 1, 1000)
-    await pc.ensure_fresh()
-    assert pc("v") is True
-    assert pc("lowstake") is False
-    assert pc("nopermit") is False
-    assert pc("unknown") is False
+    await pc.refresh()
+    assert pc.allowed("v") is True
+    assert pc.allowed("lowstake") is False
+    assert pc.allowed("nopermit") is False
+    assert pc.allowed("unknown") is False
 
 
-async def test_permit_refreshes_at_most_every_ttl_and_keeps_last_good():
+async def test_permit_refreshes_in_background_at_most_every_ttl():
     t = [0.0]
     chain = FakeChain([_n("v")])
     pc = srv.MetagraphPermitCheck(chain, 1, 1000, ttl_s=60, clock=lambda: t[0])
-    await pc.ensure_fresh()
-    await pc.ensure_fresh()
+    await pc.refresh()
+    await pc.refresh()
     assert chain.calls == 1
     t[0] = 61
-    chain.fail = True
-    await pc.ensure_fresh()
-    assert chain.calls == 2
-    assert pc("v") is True  # last good cache survives a failed refresh
-    await pc.ensure_fresh()
-    assert chain.calls == 2  # failed attempt still counts toward the ttl
-    t[0] = 130
-    chain.fail = False
     chain.neurons = [_n("v", stake=1)]
-    await pc.ensure_fresh()
-    assert pc("v") is False
+    await pc.refresh()  # returns at once, stale cache still served
+    assert pc.allowed("v") is True
+    await pc.settle()
+    assert chain.calls == 2
+    assert pc.allowed("v") is False
 
 
-async def test_permit_concurrent_refresh_single_fetch():
+async def test_permit_failed_refresh_keeps_last_good_cache():
+    t = [0.0]
+    chain = FakeChain([_n("v")])
+    pc = srv.MetagraphPermitCheck(chain, 1, 1000, ttl_s=60, clock=lambda: t[0])
+    await pc.refresh()
+    t[0] = 61
+    chain.fail = True
+    await pc.refresh()
+    await pc.settle()
+    assert pc.allowed("v") is True
+    await pc.refresh()
+    assert chain.calls == 2  # the failed attempt still counts toward the ttl
+
+
+async def test_permit_empty_neuron_list_keeps_old_cache():
+    t = [0.0]
+    chain = FakeChain([_n("v")])
+    pc = srv.MetagraphPermitCheck(chain, 1, 1000, ttl_s=60, clock=lambda: t[0])
+    await pc.refresh()
+    t[0] = 61
+    chain.neurons = []
+    await pc.refresh()
+    await pc.settle()
+    assert chain.calls == 2
+    assert pc.allowed("v") is True
+
+
+async def test_permit_hung_chain_does_not_stall_requests():
+    t = [0.0]
+    chain = FakeChain([_n("v")])
+    pc = srv.MetagraphPermitCheck(chain, 1, 1000, ttl_s=60, timeout_s=0.2, clock=lambda: t[0])
+    await pc.refresh()
+    t[0] = 61
+    chain.hang = True
+    t0 = time.monotonic()
+    await asyncio.gather(*(pc.refresh() for _ in range(20)))
+    assert time.monotonic() - t0 < 1
+    assert pc.allowed("v") is True
+    await pc.settle()
+    assert chain.calls == 2  # single flight
+    assert pc.allowed("v") is True  # timeout kept the cache
+
+
+async def test_permit_concurrent_first_fetch_single_flight():
     chain = FakeChain([_n("v")])
     pc = srv.MetagraphPermitCheck(chain, 1, 1000)
-    await asyncio.gather(*(pc.ensure_fresh() for _ in range(10)))
+    await asyncio.gather(*(pc.refresh() for _ in range(10)))
     assert chain.calls == 1
+    assert pc.allowed("v") is True
 
 
 def test_server_uses_metagraph_permit_check(tmp_path, miner_w, validator_w):
@@ -395,7 +447,7 @@ def test_server_uses_metagraph_permit_check(tmp_path, miner_w, validator_w):
         DummyStrategy(),
         miner_w.hotkey.ss58_address,
         pc,
-        nonce_store=auth.SqliteNonceStore(str(tmp_path / "n.db")),
+        auth.SqliteNonceStore(str(tmp_path / "n.db")),
     )
     c = TestClient(app)
     h = auth.sign_request(validator_w, "POST", "/probes", PROBES_BODY, miner_w.hotkey.ss58_address)
