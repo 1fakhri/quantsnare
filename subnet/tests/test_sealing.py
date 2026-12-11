@@ -1,23 +1,10 @@
 """Timelock sealing. Real seal/open tests need the drand quicknet; they skip (loudly) without it."""
 
-import httpx
 import pytest
 from bittensor import timelock
 
 from quantsnare import sealing
 from quantsnare.sealing import NotYetRevealed
-
-QUICKNET_INFO = (
-    "https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/info"
-)
-
-
-@pytest.fixture(scope="module")
-def drand():
-    try:
-        httpx.get(QUICKNET_INFO, timeout=10).raise_for_status()
-    except httpx.HTTPError as exc:  # network down, DNS, 5xx: never pass silently
-        pytest.skip(f"drand quicknet unreachable ({type(exc).__name__}); cannot test decrypt")
 
 
 def test_seal_returns_hex_str():

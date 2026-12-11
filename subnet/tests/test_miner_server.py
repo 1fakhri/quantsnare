@@ -1,0 +1,402 @@
+"""btauth/1 + miner HTTP server. Throwaway wallets live in tmp dirs; nothing touches .wallets/."""
+
+import asyncio
+import json
+import threading
+import time
+
+import bittensor as bt
+import pytest
+from bittensor import timelock
+from fastapi.testclient import TestClient
+
+from quantsnare import auth, sealing
+from quantsnare.miner import server as srv
+from quantsnare.protocol import (
+    EndpointResponses,
+    Probe,
+    ProbeSuite,
+    Verdicts,
+    decode_verdicts,
+)
+from quantsnare.types import Neuron
+
+
+def _wallet(tmp_path, name):
+    w = bt.Wallet(name, "hk", path=str(tmp_path))
+    w.create_new_coldkey(use_password=False, suppress=True, on_mnemonic=lambda _m: None)
+    w.create_new_hotkey(use_password=False, suppress=True, on_mnemonic=lambda _m: None)
+    return w
+
+
+@pytest.fixture
+def miner_w(tmp_path):
+    return _wallet(tmp_path, "miner")
+
+
+@pytest.fixture
+def validator_w(tmp_path):
+    return _wallet(tmp_path, "validator")
+
+
+class DummyStrategy:
+    def __init__(self):
+        self.fail = False
+
+    def probes(self, round_id):
+        return ProbeSuite(
+            probes=[
+                Probe(id=f"p{round_id}", messages=[{"role": "user", "content": "hi"}], max_tokens=8)
+            ]
+        )
+
+    async def verdicts(self, responses):
+        if self.fail:
+            raise RuntimeError("secret internal detail")
+        return Verdicts(round_id=responses.round_id, p={"ep-01": 0.9, "ep-02": 0.1})
+
+
+class Env:
+    def __init__(self, tmp_path, miner_w, validator_w, permit=True):
+        self.strategy = DummyStrategy()
+        self.miner_ss58 = miner_w.hotkey.ss58_address
+        self.validator = validator_w
+        self.permitted = {validator_w.hotkey.ss58_address} if permit else set()
+        self.app = srv.make_miner_app(
+            self.strategy,
+            self.miner_ss58,
+            lambda hk: hk in self.permitted,
+            nonce_store=auth.SqliteNonceStore(str(tmp_path / "nonces.db")),
+        )
+        self.client = TestClient(self.app)
+
+    def post(self, path, body: bytes, *, sign=True, **kw):
+        headers = {"content-type": "application/json"}
+        if sign:
+            headers.update(
+                auth.sign_request(self.validator, "POST", path, body, self.miner_ss58, **kw)
+            )
+        return self.client.post(path, content=body, headers=headers)
+
+
+@pytest.fixture
+def env(tmp_path, miner_w, validator_w):
+    return Env(tmp_path, miner_w, validator_w)
+
+
+PROBES_BODY = json.dumps({"round_id": 3, "reveal_round": 99}).encode()
+
+
+def _responses_body(reveal_round):
+    return json.dumps(
+        {
+            "round_id": 7,
+            "reveal_round": reveal_round,
+            "results": {"ep-01": [{"status": "unavailable"}]},
+        }
+    ).encode()
+
+
+# ---- auth ----------------------------------------------------------------------------------
+
+
+def test_probes_happy_path(env):
+    r = env.post("/probes", PROBES_BODY)
+    assert r.status_code == 200
+    assert ProbeSuite.model_validate(r.json()).probes[0].id == "p3"
+
+
+def test_rejects_unsigned(env):
+    assert env.post("/probes", PROBES_BODY, sign=False).status_code == 401
+
+
+def test_rejects_non_validator(tmp_path, miner_w, validator_w):
+    e = Env(tmp_path, miner_w, validator_w, permit=False)
+    assert e.post("/probes", PROBES_BODY).status_code == 403
+
+
+def test_rejects_replayed_nonce(env):
+    nonce = time.time_ns()
+    assert env.post("/probes", PROBES_BODY, nonce_ns=nonce).status_code == 200
+    assert env.post("/probes", PROBES_BODY, nonce_ns=nonce).status_code == 401
+
+
+def test_rejects_stale(env):
+    r = env.post("/probes", PROBES_BODY, nonce_ns=time.time_ns() - 120 * 10**9)
+    assert r.status_code == 401
+
+
+def test_rejects_tampered_body(env):
+    headers = auth.sign_request(env.validator, "POST", "/probes", PROBES_BODY, env.miner_ss58)
+    r = env.client.post("/probes", content=PROBES_BODY + b" ", headers=headers)
+    assert r.status_code == 401
+
+
+def test_rejects_wrong_receiver(env, tmp_path):
+    other = _wallet(tmp_path, "other").hotkey.ss58_address
+    headers = auth.sign_request(env.validator, "POST", "/probes", PROBES_BODY, other)
+    assert env.client.post("/probes", content=PROBES_BODY, headers=headers).status_code == 401
+
+
+def test_rejects_wrong_path(env):
+    headers = auth.sign_request(env.validator, "POST", "/responses", PROBES_BODY, env.miner_ss58)
+    assert env.client.post("/probes", content=PROBES_BODY, headers=headers).status_code == 401
+
+
+def test_auth_errors_do_not_echo_headers(env):
+    headers = auth.sign_request(env.validator, "POST", "/probes", PROBES_BODY, env.miner_ss58)
+    headers["X-Bittensor-Signature"] = "0xdeadbeefcafe"
+    r = env.client.post("/probes", content=PROBES_BODY, headers=headers)
+    assert r.status_code == 401
+    for v in headers.values():
+        assert v not in r.text
+    assert r.json() == {"error": "unauthorized"}
+
+
+def test_auth_runs_before_parsing(env, monkeypatch):
+    def boom(*_a, **_k):
+        raise AssertionError("parser must not run for unauthenticated requests")
+
+    monkeypatch.setattr(srv.ProbesRequest, "model_validate_json", boom)
+    assert env.post("/probes", b"not json at all", sign=False).status_code == 401
+
+
+# ---- body cap ------------------------------------------------------------------------------
+
+
+def _no_parser(monkeypatch):
+    def boom(*_a, **_k):
+        raise AssertionError("parser called on an oversize body")
+
+    monkeypatch.setattr(srv.ProbesRequest, "model_validate_json", boom)
+    monkeypatch.setattr(srv.EndpointResponses, "model_validate_json", boom)
+    monkeypatch.setattr(json, "loads", boom)
+
+
+def test_rejects_oversize_body_content_length(env, monkeypatch):
+    _no_parser(monkeypatch)
+    big = b"x" * (300 * 1024)
+    assert env.post("/probes", big, sign=False).status_code == 413
+    assert env.post("/responses", big).status_code == 413
+
+
+def test_rejects_oversize_body_chunked(env, monkeypatch):
+    _no_parser(monkeypatch)
+
+    def gen():
+        for _ in range(300):
+            yield b"x" * 1024
+
+    r = env.client.post("/probes", content=gen())
+    assert r.status_code == 413
+
+
+def test_chunked_under_cap_still_works(env):
+    body = PROBES_BODY
+
+    def gen():
+        yield body[:5]
+        yield body[5:]
+
+    headers = auth.sign_request(env.validator, "POST", "/probes", body, env.miner_ss58)
+    r = env.client.post("/probes", content=gen(), headers=headers)
+    assert r.status_code == 200
+
+
+async def test_middleware_stops_reading_at_cap():
+    reads = 0
+    sent = []
+    inner_called = False
+
+    async def app(scope, receive, send):
+        nonlocal inner_called
+        inner_called = True
+
+    async def receive():
+        nonlocal reads
+        reads += 1
+        return {"type": "http.request", "body": b"x" * 100_000, "more_body": True}
+
+    async def send(msg):
+        sent.append(msg)
+
+    mw = srv.BodyCapMiddleware(app, max_bytes=256 * 1024)
+    await mw({"type": "http", "headers": []}, receive, send)
+    assert sent[0]["status"] == 413
+    assert not inner_called
+    assert reads == 3  # 300 KB crossed on the third chunk; nothing more was read
+
+
+# ---- /responses ----------------------------------------------------------------------------
+
+
+async def test_responses_returns_sealed_verdicts(env, drand):
+    reveal = timelock.current_round() + 1
+    body = _responses_body(reveal)
+    r = await asyncio.to_thread(env.post, "/responses", body)
+    assert r.status_code == 200
+    plain = await sealing.open_when_ready(r.json()["sealed"], deadline_s=30, poll_s=1.0)
+    v = decode_verdicts(plain)
+    assert v.round_id == 7
+    assert v.p == {"ep-01": 0.9, "ep-02": 0.1}
+
+
+def test_responses_seals_without_network(env):
+    r = env.post("/responses", _responses_body(timelock.current_round() + 100))
+    assert r.status_code == 200
+    bytes.fromhex(r.json()["sealed"])
+
+
+def test_malformed_responses_422(env):
+    r = env.post("/responses", b'{"round_id": "x"}')
+    assert r.status_code == 422
+    assert r.json() == {"error": "invalid request"}
+    assert env.post("/responses", b"\xff\xfe").status_code == 422
+
+
+def test_probes_extra_key_422(env):
+    body = json.dumps({"round_id": 1, "reveal_round": 2, "evil": 1}).encode()
+    assert env.post("/probes", body).status_code == 422
+
+
+def test_reveal_round_not_in_future_422(env):
+    past = timelock.current_round() - 5
+    assert env.post("/responses", _responses_body(past)).status_code == 422
+
+
+def test_strategy_failure_is_generic_500(env, caplog):
+    env.strategy.fail = True
+    r = env.post("/responses", _responses_body(timelock.current_round() + 100))
+    assert r.status_code == 500
+    assert "secret internal detail" not in r.text
+    assert r.json() == {"error": "internal error"}
+    assert "secret internal detail" in caplog.text
+
+
+# ---- nonce store ---------------------------------------------------------------------------
+
+
+def test_nonce_store_basic(tmp_path):
+    s = auth.SqliteNonceStore(str(tmp_path / "n.db"))
+    assert s.check_and_store("a", 1) is True
+    assert s.check_and_store("a", 1) is False
+    assert s.check_and_store("b", 1) is True
+
+
+def test_nonce_store_persists(tmp_path):
+    p = str(tmp_path / "n.db")
+    assert auth.SqliteNonceStore(p).check_and_store("a", 1) is True
+    assert auth.SqliteNonceStore(p).check_and_store("a", 1) is False
+
+
+def test_nonce_store_concurrent_same_nonce_one_winner(tmp_path):
+    p = str(tmp_path / "n.db")
+    stores = [auth.SqliteNonceStore(p) for _ in range(8)]  # separate connections too
+    results, barrier = [], threading.Barrier(8)
+
+    def go(s):
+        barrier.wait()
+        results.append(s.check_and_store("a", 42))
+
+    ts = [threading.Thread(target=go, args=(s,)) for s in stores]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert results.count(True) == 1
+
+
+def test_nonce_store_prunes_old(tmp_path):
+    now = [1000.0]
+    s = auth.SqliteNonceStore(str(tmp_path / "n.db"), clock=lambda: now[0])
+    assert s.check_and_store("a", 1)
+    now[0] += s.retention + 1
+    assert s.check_and_store("b", 2)
+    assert s.count() == 1  # "a" pruned
+
+
+def test_nonce_store_retention_covers_btauth_window(tmp_path):
+    s = auth.SqliteNonceStore(str(tmp_path / "n.db"))
+    assert s.retention >= auth.MAX_AGE_S + bt.http_auth.DEFAULT_ALLOWED_SKEW
+
+
+# ---- permit check --------------------------------------------------------------------------
+
+
+def _n(hk, permit=True, stake=2000.0):
+    return Neuron(
+        uid=0, hotkey=hk, coldkey="c", ip=None, port=None, validator_permit=permit, stake=stake
+    )
+
+
+class FakeChain:
+    def __init__(self, neurons):
+        self.neurons = neurons
+        self.calls = 0
+        self.fail = False
+
+    async def miners(self, netuid):
+        self.calls += 1
+        if self.fail:
+            raise ConnectionError("chain down")
+        return self.neurons
+
+
+async def test_permit_fails_closed_without_cache():
+    chain = FakeChain([_n("v")])
+    chain.fail = True
+    pc = srv.MetagraphPermitCheck(chain, 1, 1000)
+    await pc.ensure_fresh()
+    assert pc("v") is False
+
+
+async def test_permit_rules():
+    chain = FakeChain(
+        [_n("v"), _n("lowstake", stake=5), _n("nopermit", permit=False), _n("m", False, 0)]
+    )
+    pc = srv.MetagraphPermitCheck(chain, 1, 1000)
+    await pc.ensure_fresh()
+    assert pc("v") is True
+    assert pc("lowstake") is False
+    assert pc("nopermit") is False
+    assert pc("unknown") is False
+
+
+async def test_permit_refreshes_at_most_every_ttl_and_keeps_last_good():
+    t = [0.0]
+    chain = FakeChain([_n("v")])
+    pc = srv.MetagraphPermitCheck(chain, 1, 1000, ttl_s=60, clock=lambda: t[0])
+    await pc.ensure_fresh()
+    await pc.ensure_fresh()
+    assert chain.calls == 1
+    t[0] = 61
+    chain.fail = True
+    await pc.ensure_fresh()
+    assert chain.calls == 2
+    assert pc("v") is True  # last good cache survives a failed refresh
+    await pc.ensure_fresh()
+    assert chain.calls == 2  # failed attempt still counts toward the ttl
+    t[0] = 130
+    chain.fail = False
+    chain.neurons = [_n("v", stake=1)]
+    await pc.ensure_fresh()
+    assert pc("v") is False
+
+
+async def test_permit_concurrent_refresh_single_fetch():
+    chain = FakeChain([_n("v")])
+    pc = srv.MetagraphPermitCheck(chain, 1, 1000)
+    await asyncio.gather(*(pc.ensure_fresh() for _ in range(10)))
+    assert chain.calls == 1
+
+
+def test_server_uses_metagraph_permit_check(tmp_path, miner_w, validator_w):
+    hk = validator_w.hotkey.ss58_address
+    pc = srv.MetagraphPermitCheck(FakeChain([_n(hk)]), 1, 1000)
+    app = srv.make_miner_app(
+        DummyStrategy(),
+        miner_w.hotkey.ss58_address,
+        pc,
+        nonce_store=auth.SqliteNonceStore(str(tmp_path / "n.db")),
+    )
+    c = TestClient(app)
+    h = auth.sign_request(validator_w, "POST", "/probes", PROBES_BODY, miner_w.hotkey.ss58_address)
+    assert c.post("/probes", content=PROBES_BODY, headers=h).status_code == 200
