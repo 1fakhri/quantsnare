@@ -5,6 +5,7 @@ import { MotionConfig, motion } from "framer-motion";
 import { useEffect, useState } from "react";
 import type { StripModel, Tile } from "@/lib/board";
 import { cn } from "@/lib/cn";
+import { formatP } from "@/lib/format";
 import { STATUS_LABEL } from "@/lib/status";
 import { STATUS_LOOK } from "./Chip";
 
@@ -63,7 +64,7 @@ export function EndpointStrip({ strip, className }: { strip: StripModel; classNa
 function ariaLabel(tile: Tile): string {
   if (tile.state === "sealed") return `${tile.label}: sealed`;
   if (tile.state === "unavailable") return `${tile.label}: ${tile.provider}, ${tile.role}, unavailable this round`;
-  const verdict = tile.status && tile.p !== null ? `${STATUS_LABEL[tile.status]} ${tile.p.toFixed(2)}` : "no verdict";
+  const verdict = tile.status && tile.p !== null ? `${STATUS_LABEL[tile.status]} ${formatP(tile.p, tile.status)}` : "no verdict";
   return `${tile.label}: ${tile.provider}, ${tile.role}, ${verdict}${tile.truth ? `, ${tile.truth}` : ""}`;
 }
 
@@ -138,11 +139,11 @@ function RevealedFace({ tile }: { tile: Exclude<Tile, { state: "sealed" }> }) {
 
       {/* full tile */}
       <div className="hidden h-full min-w-0 flex-col @min-[6.5rem]:flex">
-        <div className="flex items-center justify-between gap-1">
-          <span className="font-mono text-label text-fg-2">{tile.label}</span>
+        <div className="flex items-center justify-between gap-1 whitespace-nowrap">
+          <span className="shrink-0 font-mono text-label text-fg-2">{tile.label}</span>
           {tile.state === "revealed" && tile.p !== null && (
-            <span className="flex items-center gap-1 font-mono text-label tabular-nums text-fg-1">
-              {tile.p.toFixed(2)}
+            <span className="flex items-center gap-0.5 font-mono text-label tabular-nums text-fg-1">
+              {tile.status ? formatP(tile.p, tile.status) : tile.p.toFixed(2)}
               {TruthIcon && <TruthIcon weight="bold" className="size-3 shrink-0" />}
             </span>
           )}

@@ -2,6 +2,7 @@ import { CheckCircle, LockSimple, Question, WarningOctagon } from "@phosphor-ico
 import type { VerdictStatus } from "@/lib/schema";
 import { STATUS_LABEL } from "@/lib/status";
 import { cn } from "@/lib/cn";
+import { formatP } from "@/lib/format";
 
 /** Icon and surfaces per status; reused by the endpoint strip tiles. */
 export const STATUS_LOOK = {
@@ -28,14 +29,14 @@ export function Chip({ status, p, className }: ChipProps) {
         surface,
         className,
       )}
-      title={p === undefined ? undefined : `P(degraded) = ${p.toFixed(4)}`}
+      title={p === undefined || status === "sealed" ? undefined : `P(degraded) = ${p.toFixed(4)}`}
     >
       <Icon aria-hidden weight="regular" className={cn("size-3.5 shrink-0", mark)} />
       <span>{status === "sealed" ? "sealed" : STATUS_LABEL[status]}</span>
       {p !== undefined && status !== "sealed" && (
         <span className="font-mono tabular-nums text-fg-1">
           <span className="sr-only">P(degraded) </span>
-          {p.toFixed(2)}
+          {formatP(p, status)}
         </span>
       )}
     </span>

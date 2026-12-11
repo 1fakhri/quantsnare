@@ -41,7 +41,7 @@ describe("EndpointStrip", () => {
     const ep4 = screen.getByRole("listitem", { name: /ep-04/ });
     expect(ep4.textContent).toContain("darkbloom/fp4");
     expect(ep4.textContent).toContain("plant");
-    expect(ep4.getAttribute("aria-label")).toMatch(/darkbloom\/fp4, plant, (Flagged|Uncertain|Clean) 0\.\d\d, (correct|wrong)/);
+    expect(ep4.getAttribute("aria-label")).toMatch(/darkbloom\/fp4, plant, (Flagged|Uncertain|Clean) 0\.\d{2,4}, (correct|wrong)/);
     const ep1 = screen.getByRole("listitem", { name: /ep-01/ });
     expect(ep1.textContent).toContain("unavailable");
   });
@@ -52,5 +52,23 @@ describe("EndpointStrip", () => {
     );
     expect(screen.getAllByRole("listitem")).toHaveLength(20);
     expect(container.textContent).toContain("Waiting for the first round");
+  });
+});
+
+describe("EndpointStrip numbers", () => {
+  it("never shows a p that reads across a threshold from its label (0.5998 is not '0.60')", () => {
+    render(
+      <EndpointStrip
+        strip={{
+          mode: "revealed",
+          roundId: 1,
+          tiles: [{ label: "ep-04", state: "revealed", provider: "darkbloom/fp4", role: "plant", p: 0.59984, status: "uncertain", truth: "wrong" }],
+        }}
+      />,
+    );
+    const tile = screen.getByRole("listitem", { name: /ep-04/ });
+    expect(tile.getAttribute("aria-label")).toContain("Uncertain 0.5998");
+    expect(tile.textContent).toContain("0.5998");
+    expect(tile.textContent).not.toContain("0.60");
   });
 });

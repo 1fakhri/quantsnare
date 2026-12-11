@@ -4,7 +4,7 @@ import { CaretRight } from "@phosphor-icons/react/dist/ssr";
 import { Fragment, useState } from "react";
 import type { MinerP, VerdictRow } from "@/lib/board";
 import { cn } from "@/lib/cn";
-import { relTime, shortKey, utc } from "@/lib/format";
+import { formatP, relTime, shortKey, utc } from "@/lib/format";
 import { KIND_LABEL } from "@/lib/status";
 import { Chip } from "./Chip";
 import { EmptyState } from "./EmptyState";
@@ -208,7 +208,7 @@ function MinerTable({ slug, miners }: { slug: string; miners: MinerP[] }) {
             <td className="py-2 pr-4 font-mono text-fg-2 max-sm:hidden" title={m.hotkey}>
               {shortKey(m.hotkey)}
             </td>
-            <td className="py-2 pr-4 text-right font-mono tabular-nums text-fg-1">{m.p.toFixed(2)}</td>
+            <td className="py-2 pr-4 text-right font-mono tabular-nums text-fg-1">{formatP(m.p)}</td>
             <td className={cn("py-2 text-right font-mono tabular-nums", m.score > 0 ? "text-fg-1" : "text-fg-3")}>
               {m.score.toFixed(3)}
             </td>

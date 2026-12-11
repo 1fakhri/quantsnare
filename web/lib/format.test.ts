@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modelDisplayName, pct, relTime, shortHash, shortKey, usd, utc } from "./format";
+import { formatP, modelDisplayName, pct, relTime, shortHash, shortKey, usd, utc } from "./format";
 
 describe("format", () => {
   it("usd: 4 significant digits under $0.01, trailing zeros dropped", () => {
@@ -9,6 +9,16 @@ describe("format", () => {
     expect(usd(0.024515)).toBe("$0.0245");
     expect(usd(1.5)).toBe("$1.50");
     expect(usd(0)).toBe("$0");
+  });
+
+  it("formatP: two decimals, more only when rounding would cross a status threshold", () => {
+    expect(formatP(0.4084)).toBe("0.41");
+    expect(formatP(0.5998)).toBe("0.5998");
+    expect(formatP(0.59)).toBe("0.59");
+    expect(formatP(0.3004)).toBe("0.3004");
+    expect(formatP(0.6)).toBe("0.60");
+    // the signed status wins over p (the validator classifies before rounding)
+    expect(formatP(0.6, "uncertain")).toBe("0.6000");
   });
 
   it("pct: whole numbers without decimals, else one decimal", () => {

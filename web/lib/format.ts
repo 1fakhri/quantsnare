@@ -1,4 +1,5 @@
 /** Display formatting shared by server and client components (pure, no Date.now()). */
+import { statusOf } from "./status";
 
 /** Whole percentages without decimals, else one decimal. */
 export function pct(n: number): string {
@@ -41,4 +42,17 @@ export const shortHash = (hex: string) => (hex.length > 16 ? `${hex.slice(0, 8)}
 export function modelDisplayName(model: string): string {
   const name = model.split("/").pop() ?? model;
   return name.replace(/^./, (c) => c.toUpperCase()).replace(/-(\d+)b$/i, "-$1B");
+}
+
+/**
+ * P(degraded) for display: two decimals, more only when rounding would land on the other side of
+ * a status threshold (0.5998 is "Uncertain", so it must never read "0.60"). `status` defaults to
+ * the threshold rule; pass the signed status when there is one.
+ */
+export function formatP(p: number, status: "flagged" | "clean" | "uncertain" = statusOf(p)): string {
+  for (const d of [2, 3, 4]) {
+    const s = p.toFixed(d);
+    if (statusOf(Number(s)) === status) return s;
+  }
+  return p.toFixed(4);
 }
