@@ -4,13 +4,19 @@
 #   docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9
 #
 # Local subnet (after the bootstrap; secrets come from .env or the calling shell):
-#   docker compose --profile run up -d miners      # 9 demo miners, one process, ports 8091-8099
+#   docker compose --profile run up -d --build miners   # 9 demo miners, one process, 8091-8099
 #   docker compose --profile run up validator      # round loop (or: run --rm validator ... --once)
 #   docker compose run --rm dev uv run quantsnare verify --round <id>
 #
 # Miners must advertise a non-loopback IP on chain: `quantsnare miners` serves its axons with the
 # container's compose-network IP. The kinds (reference, always_clean, copier, lookup, 5 sybils)
 # come from .wallets/miner_kinds.json, written by the bootstrap.
+#
+# Least privilege for miners: no .env (no OpenRouter key, no Blob token), no source bind (the
+# image excludes quantsnare/_withheld via .dockerignore, so rebuild with --build after code
+# changes), no validator or owner wallet. They mount only the qs-miners wallet (read-only),
+# the kinds file, and their own secrets dir .wallets/miner-secrets (reference.secret,
+# sybil.secret; created on first start). Nonce databases live in the qs-miner-state volume.
 x-subnet: &subnet
   build:
     context: ./subnet
@@ -54,17 +60,33 @@ services:
     depends_on: [chain]
 
   miners:
-    <<: *subnet
+    build:
+      context: ./subnet
+      args:
+        BASE_IMAGE: ${QS_BASE_IMAGE:-python:3.12-slim}
+    image: quantsnare-subnet:dev
+    working_dir: /app/subnet
+    networks: [qs]
     profiles: ["run"]
-    env_file: [{ path: ./.env, required: false }]
+    volumes:
+      - qs-miner-state:/root/.bittensor/wallets
+      - ./.wallets/qs-miners:/root/.bittensor/wallets/qs-miners:ro
+      - ./.wallets/miner_kinds.json:/run/qs/miner_kinds.json:ro
+      - ./.wallets/miner-secrets:/run/qs/secrets
     environment:
       - QS_NETWORK=ws://chain:9944
       - QS_WALLET_NAME=qs-miners
       - QS_PORT=8091
-      - QS_MINER_KINDS_PATH=/root/.bittensor/wallets/miner_kinds.json
-      - BLOB_BASE_URL
-    command: ["uv", "run", "quantsnare", "miners"]
+      - QS_MINER_KINDS_PATH=/run/qs/miner_kinds.json
+      - QS_REFERENCE_SECRET_PATH=/run/qs/secrets/reference.secret
+      - QS_SYBIL_SECRET_PATH=/run/qs/secrets/sybil.secret
+      # public store URL for the copier (interpolated; the token is never passed)
+      - QS_COPIER_SOURCE_URL=${BLOB_BASE_URL:-}
+    command: ["uv", "run", "--no-sync", "quantsnare", "miners"]
     depends_on: [chain]
 
 networks:
   qs: {}
+
+volumes:
+  qs-miner-state: {}
