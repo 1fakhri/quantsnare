@@ -50,7 +50,7 @@ from .protocol import (
     decode_verdicts,
 )
 from .sealing import NotYetRevealed, SealError, open_when_ready, reveal_round_after
-from .store import Store, StoreError, signed_verdict_list
+from .store import BlobBudgetExhausted, Store, StoreError, WriteBudget, signed_verdict_list
 from .types import ChatResult, MutationFamily, Neuron, ProviderInfo
 
 log = logging.getLogger("quantsnare.validator")
@@ -64,6 +64,8 @@ EXTRA_DRAND_ROUNDS = 2
 MAX_REVEAL_AHEAD_S = 30 * 60
 OPEN_GRACE_S = 60.0
 WEIGHTS_RATE_LIMIT_BLOCKS = 100
+WEIGHTS_ATTEMPTS = 3
+STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5
 EXTERNAL = "external"
 
@@ -111,20 +113,23 @@ def probe_keys(suite: ProbeSuite) -> list[ProbeKey]:
     return keys
 
 
-class _State:
-    """EMA, last round id and last weights block, persisted as JSON (survives restarts)."""
+class ValidatorState:
+    """EMA, last round id, last weights block and the Blob write log (rolling 30-day budget),
+    persisted as JSON (survives restarts)."""
 
     def __init__(self, path: Path | None):
         self.path = path
         self.ema: dict[str, float] = {}
         self.last_round_id = 0
         self.last_weights_block: int | None = None
+        self.blob_writes: list[float] = []  # unix times of Blob API calls (WriteBudget)
         if path and path.exists():
             try:
                 data = json.loads(path.read_text("utf-8"))
                 self.ema = {str(k): float(v) for k, v in data.get("ema", {}).items()}
                 self.last_round_id = int(data.get("last_round_id", 0))
                 self.last_weights_block = data.get("last_weights_block")
+                self.blob_writes = [float(t) for t in data.get("blob_writes", [])]
             except (ValueError, TypeError, AttributeError):
                 log.warning("validator state file unreadable; starting fresh")
 
@@ -134,7 +139,8 @@ class _State:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"ema": self.ema, "last_round_id": self.last_round_id,
-                                   "last_weights_block": self.last_weights_block}), "utf-8")
+                                   "last_weights_block": self.last_weights_block,
+                                   "blob_writes": self.blob_writes}), "utf-8")
         os.replace(tmp, self.path)
 
 
@@ -155,6 +161,7 @@ class Validator:
         miner_timeout_s: float = MINER_TIMEOUT_S,
         probe_budget_s: float = PROBE_BUDGET_S,
         margin_s: float = MARGIN_S,
+        weights_retry_s: float = 2.0,
     ):
         self.settings = settings
         self.chain = chain
@@ -168,7 +175,11 @@ class Validator:
         self.miner_timeout_s = miner_timeout_s
         self.probe_budget_s = probe_budget_s
         self.margin_s = margin_s
-        self.state = _State(Path(state_path) if state_path else None)
+        self.weights_retry_s = weights_retry_s
+        self.state = ValidatorState(Path(state_path) if state_path else None)
+        self.budget = WriteBudget(settings.blob_max_writes_30d, self.state.blob_writes,
+                                  on_change=self.state.save)
+        store.attach_budget(self.budget)
         self.wallet = chain.wallet
         self.self_ss58 = chain.wallet.hotkey.ss58_address
         self.paused = False
@@ -181,6 +192,9 @@ class Validator:
         """Blob writes are best effort: a failed write is logged, the round goes on."""
         try:
             await coro
+        except BlobBudgetExhausted as exc:
+            log.error("BLOB WRITE BUDGET EXHAUSTED, %s NOT PUBLISHED: %s. The round loop keeps "
+                      "running; raise QS_BLOB_MAX_WRITES_30D only if the plan allows it.", what, exc)
         except StoreError as exc:
             log.error("store: %s failed: %s", what, exc)
 
@@ -192,14 +206,9 @@ class Validator:
             return {}
 
     def _select_miners(self, neurons: list[Neuron]) -> list[Neuron]:
-        out = []
-        for n in neurons:
-            if n.hotkey == self.self_ss58 or n.stake >= self.settings.min_validator_stake:
-                continue
-            if n.uid == 0 and not has_axon(n):
-                continue  # subnet owner hotkey
-            out.append(n)
-        return out
+        """Every neuron serving an axon, except ourselves. Stake does not decide: on a fast local
+        chain miners earn alpha stake quickly."""
+        return [n for n in neurons if has_axon(n) and n.hotkey != self.self_ss58]
 
     def _reveal_round(self) -> int:
         seconds = self.miner_timeout_s + self.probe_budget_s + self.miner_timeout_s + self.margin_s
@@ -363,7 +372,7 @@ class Validator:
         reveal_round = self._reveal_round()
         labels = [e.label for e in plan.endpoints]
         self.store.start_round(round_id, labels, reveal_round)
-        await self._publish("plan commit", self.store.record_plan_commit(digest, block))
+        self.store.record_plan_commit(digest, block)  # published with the sealed hashes
         log.info("round %d: plan %s committed at block %d, reveal drand round %d",
                  round_id, digest[:12], block, reveal_round)
         try:
@@ -383,10 +392,9 @@ class Validator:
         kinds = self._kinds()
         meta = {n.hotkey: (n.uid, kinds.get(n.hotkey, EXTERNAL)) for n in miners}
 
-        reachable = [n for n in miners if has_axon(n)]
         suites = await asyncio.gather(*(self._get_suite(n, round_id, reveal_round)
-                                        for n in reachable))
-        asked = {n.hotkey: (n, s) for n, s in zip(reachable, suites, strict=True) if s is not None}
+                                        for n in miners))
+        asked = {n.hotkey: (n, s) for n, s in zip(miners, suites, strict=True) if s is not None}
         unique: dict[ProbeKey, tuple] = {}
         keys_of: dict[str, list[ProbeKey]] = {}
         for hk, (_n, suite) in asked.items():
@@ -464,7 +472,16 @@ class Validator:
                 log.info("weights rate limit: %d blocks since the last set; skipping",
                          head - last)
                 return False
-            await self.chain.set_weights(self.settings.netuid, weights)
+            for attempt in range(WEIGHTS_ATTEMPTS):
+                try:
+                    await self.chain.set_weights(self.settings.netuid, weights)
+                    break
+                except Exception as exc:
+                    # Commit-reveal weights carry a drand reveal round the SDK estimates from
+                    # block time; on 0.25 s blocks it can land on an already stored round.
+                    if STALE_DRAND not in str(exc) or attempt == WEIGHTS_ATTEMPTS - 1:
+                        raise
+                    await asyncio.sleep(self.weights_retry_s)
         except Exception as exc:
             log.warning("set_weights failed (%s); continuing", _brief(exc))
             return False

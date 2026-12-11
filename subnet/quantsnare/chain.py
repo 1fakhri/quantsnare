@@ -69,13 +69,21 @@ class Chain:
         `block` reads the state at that block (each round overwrites the commitment, so an
         older round is verified at its commit block; needs a node that still has that state).
         """
+        return (await self.plan_commitment(netuid, hotkey, block))[0]
+
+    async def plan_commitment(
+        self, netuid: int, hotkey: str, block: int | None = None
+    ) -> tuple[str | None, int | None]:
+        """(hex, block it was committed at) of the channel-0 commitment, or (None, None).
+        Raises when the node no longer has the state at `block` (pruned)."""
         view = self.client if block is None else await self.client.at(block)
         record = await view.read(
             "channel_commitment", netuid=netuid, channel=CHANNEL, hotkey_ss58=hotkey
         )
         if record is None or not record.data:
-            return None
-        return _normalize_hex(record.data)
+            return None, None
+        committed = getattr(record, "block", None)
+        return _normalize_hex(record.data), int(committed) if committed is not None else None
 
     async def serve_axon(self, netuid: int, ip: str, port: int, wallet=None) -> tuple[bool, str]:
         """Publish ip:port for `wallet`'s hotkey (default: this wallet). The chain rejects

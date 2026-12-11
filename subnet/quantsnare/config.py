@@ -46,11 +46,15 @@ class Settings(BaseSettings):
     openrouter_api_key: str | None = Field(None, validation_alias=_env("OPENROUTER_API_KEY"))
     blob_rw_token: str | None = Field(None, validation_alias=_env("BLOB_READ_WRITE_TOKEN"))
     blob_base_url: str | None = Field(None, validation_alias=_env("BLOB_BASE_URL"))
-    round_seconds: int = Field(300, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
+    round_seconds: int = Field(3600, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
-    # validator: neurons with at least this much stake (alpha) are validators, the rest miners
+    # miners: callers need validator_permit and at least this much stake (alpha)
     min_validator_stake: float = Field(1000, validation_alias=_env("QS_MIN_VALIDATOR_STAKE"))
+    # validator: hard cap on Blob API calls per rolling 30 days (Hobby plan: 2,000 advanced ops)
+    blob_max_writes_30d: int = Field(
+        1500, ge=0, validation_alias=_env("QS_BLOB_MAX_WRITES_30D")
+    )
     # validator: JSON {hotkey_ss58: kind} written by scripts/localnet_bootstrap.py
     miner_kinds_path: str = Field(
         f"{WALLETS_DIR}/miner_kinds.json", validation_alias=_env("QS_MINER_KINDS_PATH")

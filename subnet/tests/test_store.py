@@ -85,7 +85,7 @@ PRE_KEYS = {"id", "network", "netuid", "validator_ss58", "started_at", "plan_has
 
 async def run_pre_reveal(store, plan):
     store.start_round(plan.round_id, [e.label for e in plan.endpoints], 123456)
-    await store.record_plan_commit(plan_hash(plan), 42)
+    store.record_plan_commit(plan_hash(plan), 42)
     await store.record_sealed({"5MinerA": "ab" * 32, "5MinerB": "cd" * 32})
 
 
@@ -127,9 +127,17 @@ async def test_pre_reveal_doc_has_no_secrets(blob):
     assert doc["labels"] == [f"ep-{i:02d}" for i in range(1, 21)]
     assert doc["sealed_sha256"] == {"5MinerA": "ab" * 32, "5MinerB": "cd" * 32}
     assert doc["validator_ss58"] == "5Validator" and doc["netuid"] == 2
-    index = blob.doc("index.json")
-    assert index["rounds"][0] == {"id": 7, "status": "sealed",
-                                  "started_at": doc["started_at"]}
+    # exactly one pre-reveal write; the index is only written at reveal
+    assert [r.url.params["pathname"] for r, _ in blob.puts] == ["rounds/7.json"]
+
+
+async def test_a_round_makes_four_puts(blob, wallet):
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    await reveal(store, plan, wallet)
+    assert [r.url.params["pathname"] for r, _ in blob.puts] == [
+        "rounds/7.json", "rounds/7.json", "index.json", "verdicts/latest.json"]
 
 
 async def reveal(store, plan, wallet):
@@ -190,12 +198,21 @@ async def test_index_schema_and_local_chain_status(blob, wallet):
                                   "sybil": [{"round_id": 7, "value": 0.4}]}
 
 
-async def test_index_running_on_public_network_and_paused_credit(blob):
+async def test_index_running_on_public_network(blob, wallet):
     store = make_store(blob, network="test")
     plan = a_plan()
     await run_pre_reveal(store, plan)
+    await reveal(store, plan, wallet)
     assert blob.doc("index.json")["status"] == "running"
+
+
+async def test_paused_credit_writes_round_and_index_only(blob):
+    store = make_store(blob)
+    plan = a_plan()
+    store.start_round(plan.round_id, [e.label for e in plan.endpoints], 123456)
+    store.record_plan_commit(plan_hash(plan), 42)
     await store.set_status("paused_credit")
+    assert len(blob.puts) == 2
     index = blob.doc("index.json")
     assert index["status"] == "paused_credit"
     assert index["rounds"][0]["status"] == "paused_credit"
@@ -206,15 +223,19 @@ async def test_index_running_on_public_network_and_paused_credit(blob):
 async def test_index_keeps_last_50_newest_first_and_survives_restart(blob, wallet):
     store = make_store(blob)
     for rid in range(1, 53):
-        store.start_round(rid, ["ep-01"], 1)
-        await store.record_plan_commit("00" * 32, rid)
+        plan = a_plan(rid)
+        store.start_round(rid, [e.label for e in plan.endpoints], 1)
+        store.record_plan_commit("00" * 32, rid)
+        await reveal(store, plan, wallet)
     rounds = blob.doc("index.json")["rounds"]
     assert len(rounds) == 50 and rounds[0]["id"] == 52 and rounds[-1]["id"] == 3
     again = make_store(blob)
     await again.load()
     assert again.last_round_id == 52
-    again.start_round(53, ["ep-01"], 1)
-    await again.record_plan_commit("00" * 32, 53)
+    plan = a_plan(53)
+    again.start_round(53, [e.label for e in plan.endpoints], 1)
+    again.record_plan_commit("00" * 32, 53)
+    await reveal(again, plan, wallet)
     assert [r["id"] for r in blob.doc("index.json")["rounds"][:2]] == [53, 52]
 
 
@@ -258,7 +279,7 @@ async def test_store_error_never_carries_token(caplog):
     caplog.set_level(logging.DEBUG)
     store.start_round(1, ["ep-01"], 1)
     with pytest.raises(st.StoreError) as e:
-        await store.record_plan_commit("00" * 32, 1)
+        await store.record_sealed({"5MinerA": "ab" * 32})
     assert "secretpart" not in str(e.value) and "secretpart" not in caplog.text
     assert "403" in str(e.value)
 
@@ -290,3 +311,28 @@ async def test_delete_uses_sdk_shape():
     await client.delete([f"{BASE}/_selftest/x.json"])
     assert seen == {"method": "POST", "url": "https://vercel.com/api/blob/delete",
                     "body": {"urls": [f"{BASE}/_selftest/x.json"]}, "auth": f"Bearer {TOKEN}"}
+
+
+async def test_write_budget_caps_calls_and_rolls_over():
+    now = [1_000_000.0]
+    budget = st.WriteBudget(2, [], clock=lambda: now[0])
+    sent = []
+    client = st.BlobClient(TOKEN, budget=budget, http=httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: sent.append(r) or httpx.Response(200, json={}))))
+    await client.put_json("a.json", {})
+    await client.put_json("b.json", {})
+    with pytest.raises(st.BlobBudgetExhausted):
+        await client.put_json("c.json", {})
+    assert len(sent) == 2
+    now[0] += st.BUDGET_WINDOW_S + 1  # the first two writes age out of the window
+    await client.put_json("c.json", {})
+    assert len(sent) == 3 and budget.used() == 1
+
+
+async def test_retries_are_charged_to_the_budget():
+    budget = st.WriteBudget(10)
+    client = st.BlobClient(TOKEN, budget=budget, backoff_s=0, http=httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(503, json={}))))
+    with pytest.raises(st.StoreError):
+        await client.put_json("a.json", {})
+    assert budget.used() == st.MAX_ATTEMPTS

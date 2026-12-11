@@ -86,15 +86,28 @@ class FakeChain:
         self.commitment = None
         self.weights: list[dict] = []
         self.head = 1000
+        self.history: dict[int, str] = {}
+        self.pruned: set[int] = set()
         self.weights_error: Exception | None = None
+        self.stale_drand_errors = 0
 
     async def commit_plan_hash(self, netuid, hex_hash):
         self.events.append(("commit", hex_hash))
         self.commitment = hex_hash
+        self.history[self.head] = hex_hash
         return self.head
 
+    async def plan_commitment(self, netuid, hotkey, block=None):
+        if block is None:
+            last = max(self.history, default=None)
+            return (self.history[last], last) if last is not None else (None, None)
+        if block in self.pruned:
+            raise RuntimeError("State already discarded")
+        older = [b for b in self.history if b <= block]
+        return (self.history[max(older)], max(older)) if older else (None, None)
+
     async def read_plan_commitment(self, netuid, hotkey, block=None):
-        return self.commitment
+        return (await self.plan_commitment(netuid, hotkey, block))[0]
 
     async def miners(self, netuid):
         return self.neurons
@@ -103,6 +116,9 @@ class FakeChain:
         return self.head
 
     async def set_weights(self, netuid, weights):
+        if self.stale_drand_errors:
+            self.stale_drand_errors -= 1
+            raise RuntimeError("Reveal round is older than the most recently stored DRAND round.")
         if self.weights_error:
             raise self.weights_error
         self.events.append(("weights", weights))
@@ -171,7 +187,7 @@ def wallet(tmp_path):
 
 class Env:
     def __init__(self, tmp_path, wallet, miners, *, fail_slugs=(), credit_after=None,
-                 kinds=None, extra_neurons=(), round_seconds=300, seed=3):
+                 kinds=None, extra_neurons=(), round_seconds=300, seed=3, blob_cap=1500):
         self.events: list = []
         self.tmp = tmp_path
         tmp_path.mkdir(parents=True, exist_ok=True)
@@ -191,6 +207,7 @@ class Env:
             openrouter_api_key="sk-or-test", blob_rw_token=TOKEN, blob_base_url=BASE,
             network="ws://chain:9944", netuid=2, round_seconds=round_seconds,
             miner_kinds_path=str(kinds_path), min_validator_stake=1000,
+            blob_max_writes_30d=blob_cap,
         )
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self.route))
         self.state_path = tmp_path / "state.json"
@@ -208,6 +225,7 @@ class Env:
             self.settings, self.chain, self.router, load_families(include_withheld=False),
             store, self.http, opener=self.opener, state_path=self.state_path,
             rng=random.Random(self.seed), miner_timeout_s=0.5, probe_budget_s=5, margin_s=1,
+            weights_retry_s=0,
         )
 
     async def opener(self, sealed_hex, deadline_s):
@@ -336,19 +354,22 @@ async def test_repeated_probe_within_one_suite_runs_twice(tmp_path, wallet):
     assert len(env.router.calls) == 20 * 2
 
 
-async def test_miner_selection_by_stake_and_axon(tmp_path, wallet):
-    other_validator = Neuron(9, "5OtherVal", "c", "10.0.0.99", 8091, True, 5000.0)
+async def test_miner_set_is_every_axon_serving_neuron(tmp_path, wallet):
+    """Stake does not decide: a heavily staked neuron with an axon is a miner; neurons without
+    an axon (the subnet owner, idle hotkeys) and our own hotkey are not."""
+    staked = Neuron(9, hk(9), "c", "10.0.0.99", 8091, True, 50_000.0)
     no_axon = Neuron(10, "5NoAxon", "c", "0.0.0.0", 0, True, 1.0)
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")],
-              extra_neurons=[other_validator, no_axon], kinds={hk(1): "reference"})
+              extra_neurons=[staked, no_axon], kinds={hk(1): "reference"})
     out = await env.validator.run_round()
     contacted = {e[2] for e in env.events if e[0] == "miner"}
-    assert contacted == {hk(1)}
-    assert set(out.scores) == {hk(1), "5NoAxon"}
-    assert out.scores["5NoAxon"] == 0.0
+    assert contacted == {hk(1)}  # hk(9) was tried too, but its host refuses connections
+    assert set(out.scores) == {hk(1), hk(9)}
+    assert out.scores[hk(9)] == 0.0
+    assert wallet.hotkey.ss58_address not in out.scores and "5Owner" not in out.scores
     doc = env.blob.doc(f"rounds/{out.round_id}.json")
     kinds = {m["hotkey"]: (m["uid"], m["kind"]) for m in doc["miners"]}
-    assert kinds == {hk(1): (2, "reference"), "5NoAxon": (10, "external")}
+    assert kinds == {hk(1): (2, "reference"), hk(9): (9, "external")}
     index = env.blob.doc("index.json")
     assert set(index["incentive"]) == {"reference", "external"}
 
@@ -359,7 +380,7 @@ async def test_sealed_hashes_published_before_opening(tmp_path, wallet):
     rid = out.round_id
     first_open = next(i for i, e in enumerate(env.events) if e[0] == "open")
     sealed_puts = [i for i, e in enumerate(env.events) if e == ("put", f"rounds/{rid}.json")]
-    assert len(sealed_puts) >= 3 and sealed_puts[1] < first_open
+    assert len(sealed_puts) == 2 and sealed_puts[0] < first_open < sealed_puts[1]
     doc = env.blob.doc(f"rounds/{rid}.json")
     opened = {e[1] for e in env.events if e[0] == "open"}
     assert set(doc["sealed_sha256"]) == {hk(1), hk(2)}
@@ -416,21 +437,133 @@ async def test_signed_buyer_list_written(tmp_path, wallet):
     assert signed["validator_ss58"] == wallet.hotkey.ss58_address
 
 
-async def test_verify_cli_matches(tmp_path, wallet, capsys):
+def blob_puts(env):
+    return [r.url.params["pathname"] for r, _ in env.blob.puts]
+
+
+async def test_a_round_makes_at_most_four_puts(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))])
+    out = await env.validator.run_round()
+    rid = out.round_id
+    assert blob_puts(env) == [f"rounds/{rid}.json", f"rounds/{rid}.json", "index.json",
+                              "verdicts/latest.json"]
+    env2 = Env(tmp_path / "credit", wallet, [FakeMiner(hk(1))], credit_after=2)
+    await env2.validator.run_round()
+    assert len(blob_puts(env2)) <= 4
+
+
+async def test_blob_cap_skips_writes_and_round_completes(tmp_path, wallet, caplog):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], blob_cap=2)
+    out = await env.validator.run_round()
+    assert out.status == "revealed" and out.weights_set
+    assert len(env.blob.puts) == 2  # sealed doc and revealed doc; index and verdicts skipped
+    assert "BLOB WRITE BUDGET EXHAUSTED" in caplog.text
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+    out2 = await env.validator.run_round()  # the loop keeps running with zero budget left
+    assert out2.status == "revealed" and len(env.blob.puts) == 2
+
+
+async def test_blob_write_counter_survives_restart(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    await env.validator.run_round()
+    assert env.validator.budget.used() == 4
+    saved = json.loads(env.state_path.read_text())
+    assert len(saved["blob_writes"]) == 4
+    saved["blob_writes"].append(time.time() - 31 * 86400)  # aged out of the window
+    env.state_path.write_text(json.dumps(saved))
+    env.validator = env.new_validator()
+    assert env.validator.budget.used() == 4
+    env.chain.head += 500
+    await env.validator.run_round()
+    assert env.validator.budget.used() == 8
+
+
+async def verify(env, rid, **kw):
+    kw.setdefault("wait_s", 0)
+    return await cli.verify_round(rid, base_url=BASE, chain=env.chain, http=env.http, **kw)
+
+
+async def test_verify_latest_round_matches_current_commitment(tmp_path, wallet, capsys):
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
     out = await env.validator.run_round()
-    code = await cli.verify_round(out.round_id, base_url=BASE, chain=env.chain, http=env.http)
-    assert code == 0 and "MATCH" in capsys.readouterr().out
+    env.chain.pruned.add(env.chain.head)  # the latest round needs no historical state
+    assert await verify(env, out.round_id) == 0
+    assert capsys.readouterr().out.strip().endswith("MATCH")
 
-    doc = env.blob.doc(f"rounds/{out.round_id}.json")
-    doc["plan"]["endpoints"][0]["role"] = "control" if doc["plan"]["endpoints"][0]["role"] != "control" else "plant"
-    env.blob.docs[f"rounds/{out.round_id}.json"] = json.dumps(doc).encode()
-    code = await cli.verify_round(out.round_id, base_url=BASE, chain=env.chain, http=env.http)
-    assert code == 1 and "MISMATCH" in capsys.readouterr().out
+
+async def test_verify_tampered_plan_mismatches(tmp_path, wallet, capsys):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    out = await env.validator.run_round()
+    path = f"rounds/{out.round_id}.json"
+    doc = env.blob.doc(path)
+    ep = doc["plan"]["endpoints"][0]
+    ep["role"] = "plant" if ep["role"] == "control" else "control"
+    env.blob.docs[path] = json.dumps(doc).encode()
+    assert await verify(env, out.round_id) == 1
+    assert capsys.readouterr().out.strip().endswith("MISMATCH")
+
+
+async def test_verify_older_round_uses_state_at_commit_block_or_is_unverifiable(
+        tmp_path, wallet, capsys):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    first = await env.validator.run_round()
+    first_block = env.chain.head
+    env.chain.head += 500
+    await env.validator.run_round()
+    assert await verify(env, first.round_id) == 0  # state at its commit block still there
+    assert capsys.readouterr().out.strip().endswith("MATCH")
+    env.chain.pruned.add(first_block)
+    assert await verify(env, first.round_id) == 2
+    out = capsys.readouterr().out
+    assert "UNVERIFIABLE (chain state pruned; verify the latest round)" in out
+    assert "MISMATCH" not in out
+
+
+async def test_verify_latest_replaced_by_newer_commit_is_never_mismatch(tmp_path, wallet, capsys):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    out = await env.validator.run_round()
+    env.chain.pruned.add(env.chain.head)
+    env.chain.head += 500
+    await env.chain.commit_plan_hash(2, "ff" * 32)  # next round committed, not revealed yet
+    assert await verify(env, out.round_id) == 2
+    assert "MISMATCH" not in capsys.readouterr().out
+
+
+async def test_verify_waits_for_reveal_then_gives_up(tmp_path, wallet, capsys):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    out = await env.validator.run_round()
+    path = f"rounds/{out.round_id}.json"
+    revealed = env.blob.docs[path]
+    sealed = {**json.loads(revealed), "status": "sealed"}
+    del sealed["plan"]
+    env.blob.docs[path] = json.dumps(sealed).encode()
+
+    async def reveal_later():
+        await asyncio.sleep(0.3)  # the CDN serves the fresh copy a little later
+        env.blob.docs[path] = revealed
+
+    task = asyncio.create_task(reveal_later())
+    assert await verify(env, out.round_id, wait_s=3, poll_s=0.1) == 0
+    await task
+    capsys.readouterr()
+    env.blob.docs[path] = json.dumps(sealed).encode()
+    assert await verify(env, out.round_id, wait_s=0.3, poll_s=0.1) == 2
+    assert "not revealed yet" in capsys.readouterr().out
 
 
 async def test_verify_cli_refuses_unrevealed(tmp_path, wallet, capsys):
     env = Env(tmp_path, wallet, [FakeMiner(hk(1))], credit_after=0)
     out = await env.validator.run_round()
-    code = await cli.verify_round(out.round_id, base_url=BASE, chain=env.chain, http=env.http)
-    assert code == 2 and "not revealed" in capsys.readouterr().out
+    assert await verify(env, out.round_id) == 2
+    assert "not revealed" in capsys.readouterr().out
+
+
+async def test_stale_drand_weights_commit_is_retried(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    env.chain.stale_drand_errors = 2
+    out = await env.validator.run_round()
+    assert out.weights_set and len(env.chain.weights) == 1
+    env2 = Env(tmp_path / "b", wallet, [FakeMiner(hk(1), "oracle")])
+    env2.chain.stale_drand_errors = 5
+    out2 = await env2.validator.run_round()
+    assert out2.status == "revealed" and not out2.weights_set

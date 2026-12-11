@@ -7,8 +7,19 @@ Raw HTTP, matching what the official `@vercel/blob` SDK (2.9.0) sends:
        authorization: Bearer <rw token>, x-api-version, x-vercel-blob-store-id (token part 4),
        x-vercel-blob-access, x-add-random-suffix, x-allow-overwrite, x-content-type,
        x-cache-control-max-age (60 s is the minimum the API accepts)
-  del(urls) -> POST https://vercel.com/api/blob/delete  {"urls": [...]}
+  del(urls) -> POST https://vercel.com/api/blob/delete  {"urls": [...]}  (self-test only)
 Reads go to the public store URL (BLOB_BASE_URL/<pathname>), no token.
+
+Write budget (hard requirement: the Hobby plan allows 2,000 advanced operations per 30 days and
+locks the store for 30 days past that). A normal round makes exactly 4 PUTs:
+  1. rounds/<id>.json   pre-reveal, once the sealed hashes are in (status "sealed")
+  2. rounds/<id>.json   the full reveal
+  3. index.json
+  4. verdicts/latest.json
+start_round / record_plan_commit / record_incentive only accumulate in memory. A round aborted
+for credit writes 2 (its round doc marked paused_credit, and index.json). Every HTTP attempt
+(retries included) is charged to a rolling 30-day WriteBudget; past its cap, writes raise
+BlobBudgetExhausted and nothing is sent. No list or delete calls are made by the round loop.
 
 Documents (see build/spec.md "Data model" and the Task 10 rulings):
   rounds/<id>.json      before reveal: exactly PRE_REVEAL_KEYS (writer invariant: no provider,
@@ -23,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -40,7 +52,8 @@ API_URL = "https://vercel.com/api/blob"
 API_VERSION = "13"  # BLOB_API_VERSION in @vercel/blob 2.9.0
 CACHE_MAX_AGE_S = 60  # the API's minimum
 MAX_ROUNDS = 50
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 3
+BUDGET_WINDOW_S = 30 * 86400
 FLAG_P, CLEAN_P = 0.6, 0.3
 
 PRE_REVEAL_KEYS = ("id", "network", "netuid", "validator_ss58", "started_at", "plan_hash",
@@ -50,6 +63,37 @@ LOCAL_HOSTS = {"chain", "localhost", "127.0.0.1", "0.0.0.0", "host.docker.intern
 
 class StoreError(RuntimeError):
     """A Blob API call failed. The message carries the status, never the token."""
+
+
+class BlobBudgetExhausted(StoreError):
+    """The rolling 30-day write cap is reached: the write was skipped, nothing was sent."""
+
+
+class WriteBudget:
+    """Rolling 30-day count of Blob API calls. `timestamps` is mutated in place so the owner
+    (the validator state file) persists it; `on_change` is called after every charge."""
+
+    def __init__(self, max_writes: int, timestamps: list[float] | None = None, *,
+                 on_change: Callable[[], None] | None = None,
+                 clock: Callable[[], float] = time.time):
+        self.max_writes = max_writes
+        self.timestamps = timestamps if timestamps is not None else []
+        self._on_change = on_change
+        self._clock = clock
+
+    def used(self) -> int:
+        cutoff = self._clock() - BUDGET_WINDOW_S
+        keep = [t for t in self.timestamps if t >= cutoff]
+        self.timestamps[:] = keep
+        return len(keep)
+
+    def take(self) -> bool:
+        if self.used() >= self.max_writes:
+            return False
+        self.timestamps.append(self._clock())
+        if self._on_change:
+            self._on_change()
+        return True
 
 
 def canonical(obj) -> str:
@@ -98,7 +142,8 @@ def signed_verdict_list(wallet, *, model: str, round_id: int,
 
 class BlobClient:
     def __init__(self, token: str, *, http: httpx.AsyncClient | None = None,
-                 api_url: str = API_URL, backoff_s: float = 0.5):
+                 api_url: str = API_URL, backoff_s: float = 0.5,
+                 budget: WriteBudget | None = None):
         if not token:
             raise StoreError("blob read-write token is empty")
         self._token = token
@@ -107,6 +152,7 @@ class BlobClient:
         self._http = http or httpx.AsyncClient(timeout=20.0)
         self._api = api_url.rstrip("/")
         self._backoff = backoff_s
+        self.budget = budget
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -116,11 +162,16 @@ class BlobClient:
         }
 
     async def _request(self, what: str, method: str, url: str, **kw) -> httpx.Response:
-        """Retries network errors and 5xx (as the SDK does); 4xx fails at once."""
+        """Retries network errors, 5xx and 429; other 4xx fail at once. Every attempt is
+        charged to the write budget first."""
         last = ""
         for attempt in range(MAX_ATTEMPTS):
             if attempt:
                 await asyncio.sleep(self._backoff * 2 ** (attempt - 1))
+            if self.budget is not None and not self.budget.take():
+                raise BlobBudgetExhausted(
+                    f"blob {what} skipped: {self.budget.used()} writes in the last 30 days "
+                    f"reached the cap of {self.budget.max_writes}")
             try:
                 resp = await self._http.request(method, url, **kw)
             except httpx.HTTPError as exc:
@@ -152,6 +203,7 @@ class BlobClient:
         return resp.json().get("url", "")
 
     async def delete(self, urls: list[str]) -> None:
+        """Only for `quantsnare blob-selftest`; the round loop never deletes."""
         headers = self._headers() | {"content-type": "application/json"}
         await self._request("delete", "POST", f"{self._api}/delete",
                             content=json.dumps({"urls": urls}).encode(), headers=headers)
@@ -175,6 +227,9 @@ class Store:
         self._rounds: list[dict] = []
         self._incentive: dict[str, list[dict]] = {}
         self._doc: dict | None = None
+
+    def attach_budget(self, budget: WriteBudget) -> None:
+        self._blob.budget = budget
 
     @property
     def last_round_id(self) -> int:
@@ -227,7 +282,7 @@ class Store:
         del self._rounds[MAX_ROUNDS:]
 
     def start_round(self, round_id: int, labels: list[str], reveal_drand_round: int) -> None:
-        """Stage a new pre-reveal document (written by record_plan_commit)."""
+        """Stage a new pre-reveal document in memory (no write)."""
         self._doc = {
             "id": round_id,
             "network": self._network,
@@ -242,17 +297,16 @@ class Store:
             "sealed_sha256": {},
         }
 
-    async def record_plan_commit(self, plan_hash_hex: str, block: int) -> None:
+    def record_plan_commit(self, plan_hash_hex: str, block: int) -> None:
+        """In memory only; published with the sealed hashes."""
         assert self._doc is not None, "start_round first"
         self._doc["plan_hash"] = plan_hash_hex
         self._doc["plan_commit_block"] = block
         self._set_entry({"id": self._doc["id"], "status": "sealed",
                          "started_at": self._doc["started_at"]})
-        await self._put_round()
-        await self._put_index()
 
     async def record_sealed(self, sealed: Mapping[str, str]) -> None:
-        """sha256 of each miner's ciphertext, published before the reveal round (one write)."""
+        """sha256 of each miner's ciphertext: the one pre-reveal write (before the reveal round)."""
         assert self._doc is not None, "start_round first"
         self._doc["sealed_sha256"].update(sealed)
         await self._put_round()
@@ -299,11 +353,11 @@ class Store:
             headline=head,
             cost_usd=cost,
         )
-        await self._put_round()
         self._headline = head
         self._set_entry({"id": plan.round_id, "status": "revealed",
                          "started_at": self._doc["started_at"], "headline": head,
                          "cost_usd": cost})
+        await self._put_round()
         await self._put_index()
         await self._blob.put_json("verdicts/latest.json", signed_list)
 
