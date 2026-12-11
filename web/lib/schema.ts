@@ -1,0 +1,177 @@
+/**
+ * Runtime schemas and types for the public Blob documents the validator writes
+ * (subnet/quantsnare/store.py is the source of truth for every field name).
+ *
+ * Types are inferred from the zod schemas so the two never drift. Every fetched document is
+ * parsed with these; anything that does not match becomes null in lib/data.ts.
+ */
+import { z } from "zod";
+
+const RoundId = z.number().int().nonnegative();
+const Probability = z.number().min(0).max(1);
+const Hex64 = z.string().regex(/^[0-9a-f]{64}$/);
+const Timestamp = z.string().min(1);
+
+export const HeadlineSchema = z.object({
+  caught_pct: z.number(),
+  false_accusation_pct: z.number(),
+  n_plants: z.number().int().nonnegative(),
+  n_controls: z.number().int().nonnegative(),
+});
+
+/* ---------------------------------------------------------------- index.json */
+
+export const IndexStatusSchema = z.enum(["running", "paused_credit", "local_chain"]);
+export const EntryStatusSchema = z.enum(["sealed", "revealed", "paused_credit", "failed"]);
+
+const IndexEntrySchema = z.object({
+  id: RoundId,
+  status: EntryStatusSchema,
+  started_at: Timestamp,
+  headline: HeadlineSchema.nullable().optional(),
+  cost_usd: z.number().nonnegative().optional(),
+  no_valid_verdicts: z.literal(true).optional(),
+});
+
+const IncentivePointSchema = z.object({ round_id: RoundId, value: z.number() });
+
+export const IndexSchema = z.object({
+  status: IndexStatusSchema,
+  network: z.string(),
+  netuid: z.number().int().nonnegative(),
+  /** Latest round with valid verdicts; a round with no opened verdict leaves it unchanged. */
+  headline: HeadlineSchema.nullable(),
+  updated_at: Timestamp,
+  /** Last 50 rounds, newest first. */
+  rounds: z.array(IndexEntrySchema),
+  /** incentive[kind]: chain incentive summed per miner kind, read one round late. */
+  incentive: z.record(z.string(), z.array(IncentivePointSchema)),
+});
+
+/* ---------------------------------------------------------------- rounds/<id>.json */
+
+/** The pre-reveal keys, exactly. Strict: a sealed document carrying `plan` (or anything else) is rejected. */
+const preRevealShape = {
+  id: RoundId,
+  network: z.string(),
+  netuid: z.number().int().nonnegative(),
+  validator_ss58: z.string(),
+  started_at: Timestamp,
+  plan_hash: Hex64.nullable(),
+  plan_commit_block: z.number().int().nonnegative().nullable(),
+  reveal_drand_round: z.number().int().nonnegative(),
+  labels: z.array(z.string()),
+  sealed_sha256: z.record(z.string(), Hex64),
+};
+
+const SealedRoundSchema = z.strictObject({ ...preRevealShape, status: z.literal("sealed") });
+const PausedRoundSchema = z.strictObject({ ...preRevealShape, status: z.literal("paused_credit") });
+
+// Loose objects keep unknown keys, so the plan stays byte-for-byte what was hashed
+// (Task 13 recomputes the plan hash in the browser).
+const EndpointSchema = z.looseObject({
+  label: z.string(),
+  provider_slug: z.string(),
+  declared_quant: z.string(),
+  role: z.enum(["target", "control", "plant"]),
+  family: z.string().nullable(),
+  params: z.record(z.string(), z.union([z.number().int(), z.string()])).nullable(),
+});
+
+const PlanSchema = z.looseObject({
+  round_id: RoundId,
+  model: z.string(),
+  endpoints: z.array(EndpointSchema),
+  nonce_hex: z.string(),
+});
+
+const MinerSchema = z.object({
+  hotkey: z.string(),
+  uid: z.number().int().nonnegative(),
+  kind: z.string(),
+  verdicts: z.record(z.string(), Probability),
+  score: z.number(),
+});
+
+const RevealedRoundSchema = z.object({
+  ...preRevealShape,
+  status: z.literal("revealed"),
+  plan: PlanSchema,
+  unavailable: z.array(z.string()),
+  miners: z.array(MinerSchema),
+  real_target_verdicts: z.record(z.string(), Probability),
+  /** null together with no_valid_verdicts: true when no sealed verdict opened. Never "caught 0%". */
+  headline: HeadlineSchema.nullable(),
+  no_valid_verdicts: z.literal(true).optional(),
+  cost_usd: z.number().nonnegative(),
+});
+
+export const RoundSchema = z.discriminatedUnion("status", [
+  SealedRoundSchema,
+  PausedRoundSchema,
+  RevealedRoundSchema,
+]);
+
+/* ---------------------------------------------------------------- verdicts/latest.json */
+
+export const VerdictStatusSchema = z.enum(["flagged", "clean", "uncertain"]);
+
+export const SignedEnvelopeSchema = z.object({
+  payload_json: z.string(),
+  signature_hex: z.string().regex(/^[0-9a-f]+$/),
+  validator_ss58: z.string(),
+});
+
+export const VerdictPayloadSchema = z.object({
+  model: z.string(),
+  round_id: RoundId,
+  generated_at: Timestamp,
+  verdicts: z.array(
+    z.object({ provider_slug: z.string(), p: Probability, status: VerdictStatusSchema }),
+  ),
+});
+
+/* ---------------------------------------------------------------- types */
+
+export type Headline = z.infer<typeof HeadlineSchema>;
+export type IndexStatus = z.infer<typeof IndexStatusSchema>;
+export type EntryStatus = z.infer<typeof EntryStatusSchema>;
+export type IndexEntry = z.infer<typeof IndexEntrySchema>;
+export type PublicIndex = z.infer<typeof IndexSchema>;
+export type SealedRound = z.infer<typeof SealedRoundSchema>;
+export type PausedRound = z.infer<typeof PausedRoundSchema>;
+export type RevealedRound = z.infer<typeof RevealedRoundSchema>;
+export type RoundPlan = z.infer<typeof PlanSchema>;
+/** Discriminated on `status`; only the revealed variant has a `plan`. */
+export type PublicRound = z.infer<typeof RoundSchema>;
+export type VerdictStatus = z.infer<typeof VerdictStatusSchema>;
+export type VerdictPayload = z.infer<typeof VerdictPayloadSchema>;
+
+/** verdicts/latest.json, with the signed payload parsed. `payloadJson` is kept verbatim for signature checks. */
+export type SignedVerdictList = {
+  payloadJson: string;
+  signatureHex: string;
+  validatorSs58: string;
+  payload: VerdictPayload;
+};
+
+export type Scoreboard = {
+  index: PublicIndex;
+  status: IndexStatus;
+  /** True when the validator runs on a local chain: the UI must show the disclosure badge. */
+  localChain: boolean;
+  /** Headline of the latest round with valid verdicts (null before the first one). */
+  headline: Headline | null;
+  /** Newest revealed round (never a failed one), or null before the first reveal. */
+  latestRevealed: RevealedRound | null;
+  /** The newest revealed round opened no verdict (its headline is null). */
+  noValidVerdicts: boolean;
+  /** The signed buyer list, or null when missing or malformed. */
+  verdicts: SignedVerdictList | null;
+};
+
+/**
+ * Chain incentive per miner kind. Lagged: point {round_id: N} is read at the START of round
+ * N + 1, because round N's commit-reveal weights need a reveal and an epoch to show up.
+ */
+export type Series = { kind: string; points: { round_id: number; value: number }[] };

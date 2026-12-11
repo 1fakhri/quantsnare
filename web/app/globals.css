@@ -1,0 +1,180 @@
+@import "tailwindcss";
+
+/*
+ * Quantsnare tokens: build/design-direction.md, "Tokens". Dark only.
+ * Tailwind's default palette is removed (--color-*: initial) so only these colours exist.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* UI chrome */
+  --bg: #0d0e10;
+  --surface-1: #141517;
+  --surface-2: #1b1d20;
+  --border: #26292e;
+  --border-strong: #33373d;
+  --text-1: #ecedee; /* 15.6:1 on surface-1 */
+  --text-2: #a3a7ae; /* 7.6:1 */
+  --text-3: #858b95; /* 5.3:1 on surface-1, 4.9:1 on surface-2: never on anything lighter */
+  --accent: #c3e35a; /* the single accent: primary CTA, focus ring, live dot, active tab */
+  --accent-hover: #cfea76;
+  --accent-ink: #0d0e10; /* text on accent, 13.3:1 */
+  --accent-soft: rgba(195, 227, 90, 0.12);
+
+  /* verdict status: fixed, never used for series, always icon + label + number */
+  --flagged: #ef6b6c;
+  --flagged-tint: #2a1617;
+  --clean: #3ccf55;
+  --clean-tint: #12241a;
+  --uncertain: #a3a7ae;
+  --uncertain-tint: #1b1d20;
+
+  /* data palette (dataviz dark steps, validated on #141517), by miner kind in fixed order */
+  --data-reference: #338ced;
+  --data-always-clean: #e76624;
+  --data-copier: #00a888;
+  --data-sybil: #d28e05;
+  --data-lookup: #e24d8b;
+  --data-external: #0aac23;
+}
+
+@theme {
+  --color-*: initial;
+  --font-*: initial;
+  --text-*: initial;
+  --radius-*: initial;
+  --shadow-*: initial;
+  --animate-*: initial;
+
+  /* type scale (rem): 0.75 label, 0.875 meta, 1 body, 1.125 lead, 1.5 h3, 2 h2, 2.75 h1 */
+  --text-label: 0.75rem;
+  --text-label--line-height: 1rem;
+  --text-meta: 0.875rem;
+  --text-meta--line-height: 1.25rem;
+  --text-body: 1rem;
+  --text-body--line-height: 1.5rem;
+  --text-lead: 1.125rem;
+  --text-lead--line-height: 1.65rem;
+  --text-h3: 1.5rem;
+  --text-h3--line-height: 1.2;
+  --text-h2: 2rem;
+  --text-h2--line-height: 1.1;
+  --text-h1: 2.75rem;
+  --text-h1--line-height: 1.05;
+  --text-hero: clamp(3rem, 7vw, 5.5rem);
+  --text-hero--line-height: 1;
+
+  /* spacing: Tailwind's 4 px step (--spacing: 0.25rem) is the 4-pt scale; use 1,2,3,4,6,8,12,16,24 */
+
+  --radius-control: 8px;
+  --radius-panel: 14px;
+  --radius-pill: 999px;
+
+  /* panels have no shadow: borders and space carry hierarchy */
+  --shadow-popover: 0 12px 32px -12px rgba(0, 0, 0, 0.6);
+
+  --animate-live: live-pulse 2s ease-in-out infinite;
+  --animate-shimmer: shimmer 1.6s linear infinite;
+
+  @keyframes live-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+  @keyframes shimmer {
+    from {
+      background-position: 200% 0;
+    }
+    to {
+      background-position: -200% 0;
+    }
+  }
+}
+
+@theme inline {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+
+  --color-bg: var(--bg);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--border);
+  --color-line-strong: var(--border-strong);
+  --color-fg-1: var(--text-1);
+  --color-fg-2: var(--text-2);
+  --color-fg-3: var(--text-3);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-soft: var(--accent-soft);
+  --color-flagged: var(--flagged);
+  --color-flagged-tint: var(--flagged-tint);
+  --color-clean: var(--clean);
+  --color-clean-tint: var(--clean-tint);
+  --color-uncertain: var(--uncertain);
+  --color-uncertain-tint: var(--uncertain-tint);
+  --color-data-reference: var(--data-reference);
+  --color-data-always-clean: var(--data-always-clean);
+  --color-data-copier: var(--data-copier);
+  --color-data-sybil: var(--data-sybil);
+  --color-data-lookup: var(--data-lookup);
+  --color-data-external: var(--data-external);
+  --color-transparent: transparent;
+  --color-current: currentColor;
+}
+
+/* sealed (pre-reveal): 45° hatch in --border-strong on surface-2 */
+@utility hatch {
+  background-color: var(--surface-2);
+  background-image: repeating-linear-gradient(
+    45deg,
+    var(--border-strong) 0 1px,
+    transparent 1px 7px
+  );
+}
+
+/* mono meta label: the only uppercase text */
+@utility eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  line-height: var(--text-label--line-height);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+@layer base {
+  html {
+    background: var(--bg);
+    color: var(--text-1);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    min-height: 100dvh;
+  }
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--text-1);
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
