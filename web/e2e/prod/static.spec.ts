@@ -1,11 +1,22 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test, type APIRequestContext } from "@playwright/test";
 import { relTime } from "../../lib/format";
 
 /*
- * The static production page with real data (the live round revealed hours ago). Fixtures are off.
+ * The static production page with real data. Fixtures are off. These checks assume the live
+ * latest round revealed more than 15 min ago and has an ep-04 tile; otherwise they skip.
  */
+
+/** Skips (with the reason) when the live data can't exercise an old reveal. */
+async function requireOldReveal(request: APIRequestContext): Promise<string> {
+  const html = await (await request.get("/?fixture=empty")).text();
+  test.skip(!html.includes('data-tile="ep-04"'), "the live latest round has no ep-04 tile (no revealed round?)");
+  const at = Number(/revealedAtMs\\?":(\d+)/.exec(html)?.[1]);
+  test.skip(!Number.isFinite(at), "no reveal time in the page payload");
+  test.skip(Date.now() - at < 15 * 60_000, "the live latest reveal is under 15 min old, so a flip is expected");
+  return html;
+}
 
 test("/ is prerendered as static, re-rendered at most every 5 min", () => {
   const manifest = JSON.parse(readFileSync(join(process.cwd(), ".next", "prerender-manifest.json"), "utf8"));
@@ -14,7 +25,7 @@ test("/ is prerendered as static, re-rendered at most every 5 min", () => {
 });
 
 test("server HTML: revealed faces for an old reveal, absolute times only, fixtures ignored", async ({ request }) => {
-  const html = await (await request.get("/?fixture=empty")).text();
+  const html = await requireOldReveal(request);
   expect(html).not.toContain("No verdicts yet");
   // the ep-04 tile's flip container is already at 180deg in the HTML (not sealed until hydration)
   expect(html).toMatch(/data-tile="ep-04"[\s\S]{0,400}?data-flip="true"[^>]*style="transform:rotateX\(180deg\)/);
@@ -23,7 +34,8 @@ test("server HTML: revealed faces for an old reveal, absolute times only, fixtur
   expect(html).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC/);
 });
 
-test("browser: no flip on the old reveal, and relative times from the visitor's clock", async ({ page }) => {
+test("browser: no flip on the old reveal, and relative times from the visitor's clock", async ({ page, request }) => {
+  await requireOldReveal(request);
   await page.addInitScript(() => {
     const w = window as unknown as { __cos: number[] };
     w.__cos = [];
@@ -31,7 +43,8 @@ test("browser: no flip on the old reveal, and relative times from the visitor's 
       const t0 = performance.now();
       const tick = () => {
         const el = document.querySelector('[data-tile="ep-04"] [data-flip]');
-        if (el) {
+        // only frames where the tile is actually rendered (not a streamed hidden segment or pre-CSS)
+        if (el && el.getClientRects().length > 0 && getComputedStyle(el).display !== "none") {
           const m = getComputedStyle(el).transform;
           w.__cos.push(m === "none" ? 1 : Number(m.replace(/^matrix3d\(|\)$/g, "").split(",")[5]));
         }

@@ -39,7 +39,7 @@ describe("EndpointStrip", () => {
   it("shows a 'sealed' label on every unrevealed tile and no provider", () => {
     const { container } = render(
       <EndpointStrip
-        nowMs={HOURS_LATER}
+       
         strip={{ mode: "sealed", roundId: 2, tiles: labels.map((label) => ({ label, state: "sealed" })) }}
       />,
     );
@@ -50,7 +50,7 @@ describe("EndpointStrip", () => {
   });
 
   it("shows provider, role and the network verdict on revealed tiles, named by an sr-only sentence", () => {
-    render(<EndpointStrip nowMs={HOURS_LATER} strip={revealedStrip()} />);
+    render(<EndpointStrip strip={revealedStrip()} />);
     const ep4 = tile("ep-04");
     expect(ep4.hasAttribute("aria-label")).toBe(false);
     expect(ep4.textContent).toContain("darkbloom/fp4");
@@ -62,19 +62,20 @@ describe("EndpointStrip", () => {
   });
 
   it("an old reveal is server-rendered revealed (rotateX 180), never sealed", () => {
-    const html = renderToString(<EndpointStrip nowMs={HOURS_LATER} strip={revealedStrip()} />);
+    const html = renderToString(<EndpointStrip strip={revealedStrip()} />);
     expect(flipTransform(html, "ep-04")).toContain("rotateX(180deg)");
   });
 
-  it("a reveal under 15 min old is server-rendered sealed, to flip on hydration", () => {
-    const html = renderToString(<EndpointStrip nowMs={REVEALED_AT + 2 * 60_000} strip={revealedStrip()} />);
-    expect(flipTransform(html, "ep-04")).not.toContain("rotateX(180deg)");
+  it("a fresh reveal is server-rendered revealed too (no-JS, bots, first paint); only the client resets and flips", () => {
+    const fresh = { ...revealedStrip(), revealedAtMs: Date.now() - 2 * 60_000 };
+    const html = renderToString(<EndpointStrip strip={fresh} />);
+    expect(flipTransform(html, "ep-04")).toContain("rotateX(180deg)");
   });
 
   it("a label the plan doesn't list reads 'no data', not sealed", () => {
     render(
       <EndpointStrip
-        nowMs={HOURS_LATER}
+       
         strip={{ mode: "revealed", roundId: 1, revealedAtMs: REVEALED_AT, tiles: [{ label: "ep-07", state: "nodata" }] }}
       />,
     );
@@ -84,7 +85,7 @@ describe("EndpointStrip", () => {
 
   it("the empty strip is 20 hatched tiles with a first-round note", () => {
     const { container } = render(
-      <EndpointStrip nowMs={HOURS_LATER} strip={{ mode: "empty", roundId: null, tiles: labels.map((label) => ({ label, state: "sealed" })) }} />,
+      <EndpointStrip strip={{ mode: "empty", roundId: null, tiles: labels.map((label) => ({ label, state: "sealed" })) }} />,
     );
     expect(screen.getAllByRole("listitem")).toHaveLength(20);
     expect(container.textContent).toContain("Waiting for the first round");
@@ -92,7 +93,7 @@ describe("EndpointStrip", () => {
 
   it("a listed revealed round whose document can't be read says so (not 'first round')", () => {
     const { container } = render(
-      <EndpointStrip nowMs={HOURS_LATER} strip={{ mode: "missing", roundId: 3, tiles: labels.map((label) => ({ label, state: "sealed" })) }} />,
+      <EndpointStrip strip={{ mode: "missing", roundId: 3, tiles: labels.map((label) => ({ label, state: "sealed" })) }} />,
     );
     expect(container.textContent).toContain("Round 3's document is unavailable right now");
     expect(container.textContent).not.toContain("first round");
@@ -103,7 +104,7 @@ describe("EndpointStrip numbers", () => {
   it("never shows a p that reads across a threshold from its label (0.5998 is not '0.60')", () => {
     render(
       <EndpointStrip
-        nowMs={HOURS_LATER}
+       
         strip={{
           mode: "revealed",
           roundId: 1,

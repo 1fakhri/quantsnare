@@ -35,6 +35,8 @@ describe("format", () => {
     expect(relTime("2026-12-11T09:55:00Z", now)).toBe("5 min ago");
     expect(relTime("2026-12-11T07:00:00Z", now)).toBe("3 h ago");
     expect(relTime("2026-12-08T10:00:00Z", now)).toBe("3 d ago");
+    expect(relTime("not-a-date", now)).toBe("—");
+    expect(relTime("", now)).toBe("—");
   });
 
   it("utc, shortKey, shortHash, modelDisplayName", () => {

@@ -17,7 +17,8 @@ async function recordFlip(page: Page) {
       const t0 = performance.now();
       const tick = () => {
         const el = document.querySelector('[data-tile="ep-04"] [data-flip]');
-        if (el) {
+        // only frames where the tile is actually rendered (not a streamed hidden segment or pre-CSS)
+        if (el && el.getClientRects().length > 0 && getComputedStyle(el).display !== "none") {
           const m = getComputedStyle(el).transform;
           w.__cos.push(m === "none" ? 1 : Number(m.replace(/^matrix3d\(|\)$/g, "").split(",")[5]));
         }
@@ -96,20 +97,21 @@ test.describe("scoreboard", () => {
     await ctx.close();
   });
 
-  test("a fresh reveal flips once (animated, staggered); a second visit and reduced motion swap instantly", async ({ browser }) => {
+  test("a fresh reveal flips once (animated); a second visit and reduced motion never reset or move", async ({ browser }) => {
     const ctx = await browser.newContext({ reducedMotion: "no-preference" });
     const page = await ctx.newPage();
     await recordFlip(page);
     await page.goto(at("just-revealed")); // round 3 revealed 2 min before the fixture's now
     let cos = await flipSamples(page);
-    expect(cos[0]).toBeGreaterThan(0.99); // server rendered sealed faces
-    expect(cos.some((c) => c > -0.95 && c < 0.95)).toBe(true); // mid-flip frames: animated
+    // the server rendered revealed faces; the client reset them to sealed, then flipped
+    const sealedAt = cos.findIndex((c) => c > 0.99);
+    expect(sealedAt).toBeGreaterThanOrEqual(0);
+    expect(cos.slice(sealedAt).some((c) => c > -0.95 && c < 0.95)).toBe(true); // mid-flip frames: animated
     expect(cos.at(-1)!).toBeLessThan(-0.99);
 
     await page.reload(); // same browser: the reveal was seen
     cos = await flipSamples(page);
-    expect(cos.some((c) => c > -0.95 && c < 0.95)).toBe(false);
-    expect(cos.at(-1)!).toBeLessThan(-0.99);
+    expect(cos.every((c) => c < -0.99)).toBe(true); // no reset, no flip
     await ctx.close();
 
     const reduced = await browser.newContext({ reducedMotion: "reduce" });
@@ -117,8 +119,7 @@ test.describe("scoreboard", () => {
     await recordFlip(rp);
     await rp.goto(at("just-revealed"));
     cos = await flipSamples(rp);
-    expect(cos.some((c) => c > -0.95 && c < 0.95)).toBe(false);
-    expect(cos.at(-1)!).toBeLessThan(-0.99);
+    expect(cos.every((c) => c < -0.99)).toBe(true); // reduced motion: revealed faces, no reset
     await reduced.close();
   });
 

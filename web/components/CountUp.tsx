@@ -22,9 +22,8 @@ export function CountUp({ value, revealedAtMs = null, className }: { value: numb
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     try {
       if (localStorage.getItem(SEEN_KEY) === String(revealedAtMs)) return;
-      localStorage.setItem(SEEN_KEY, String(revealedAtMs));
     } catch {
-      /* storage blocked: count once per page view */
+      /* storage blocked: count on every view of a fresh reveal */
     }
     const controls = animate(0, value, {
       duration: 0.6,
@@ -34,9 +33,18 @@ export function CountUp({ value, revealedAtMs = null, className }: { value: numb
       },
       onComplete: () => {
         el.textContent = pct(value);
+        // marked seen only once it finished: StrictMode's mount-unmount-mount never freezes it
+        try {
+          localStorage.setItem(SEEN_KEY, String(revealedAtMs));
+        } catch {
+          /* ignore */
+        }
       },
     });
-    return () => controls.stop();
+    return () => {
+      controls.stop();
+      el.textContent = pct(value);
+    };
   }, [value, revealedAtMs]);
 
   return (

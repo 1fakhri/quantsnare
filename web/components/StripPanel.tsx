@@ -53,7 +53,7 @@ export function StripPanel({ clock, strip, fallbackStrip, renderedAtMs, startedA
         )}
       </div>
       {note && <p className="mt-3 rounded-control border border-line-strong bg-surface-2 px-3 py-2 text-meta text-fg-1">{note}</p>}
-      <EndpointStrip strip={shown} nowMs={renderedAtMs} className="mt-4" />
+      <EndpointStrip strip={shown} className="mt-4" />
       {shown.mode === "sealed" || shown.mode === "revealed" ? <StripLegend /> : null}
     </>
   );

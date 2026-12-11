@@ -17,9 +17,11 @@ export function usd(n: number): string {
   return `$${n.toFixed(2)}`;
 }
 
-/** Compact relative time: "just now", "5 min ago", "3 h ago", "3 d ago". */
+/** Compact relative time: "just now", "5 min ago", "3 h ago", "3 d ago"; "—" for an unparseable time. */
 export function relTime(iso: string, nowMs: number): string {
-  const s = Math.max(0, Math.round((nowMs - Date.parse(iso)) / 1000));
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "—";
+  const s = Math.max(0, Math.round((nowMs - t) / 1000));
   if (s < 60) return "just now";
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;

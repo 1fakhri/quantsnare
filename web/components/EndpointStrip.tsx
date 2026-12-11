@@ -2,11 +2,11 @@
 
 import { Check, LockSimple, MinusCircle, X } from "@phosphor-icons/react/dist/ssr";
 import { MotionConfig, motion } from "framer-motion";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import type { StripModel, Tile } from "@/lib/board";
 import { cn } from "@/lib/cn";
 import { formatP } from "@/lib/format";
-import { flipPlan, serverShowsSealed } from "@/lib/reveal";
+import { shouldFlip } from "@/lib/reveal";
 import { STATUS_LABEL } from "@/lib/status";
 import { STATUS_LOOK } from "./Chip";
 
@@ -17,37 +17,45 @@ const STAGGER_S = 0.035;
  * The signature: 20 anonymized endpoints. Sealed during a round; on reveal each tile flips
  * (rotateX, 35 ms stagger, spring 120/20) to provider + role + the network's verdict.
  *
- * The flip runs once per reveal, not once per visitor (lib/reveal.ts): the server renders the
- * revealed faces unless the reveal is under 15 min old. Only then does the client flip on
- * hydration, once per browser, re-checking the reveal time because ISR may serve an old render.
- * Reduced motion swaps instantly. Tiles under 6.5 rem (the 390 px grid) show label + status icon.
+ * The flip runs once per reveal, not once per visitor (lib/reveal.ts): the server always renders
+ * the revealed faces. For a fresh reveal (under 15 min) that this browser hasn't seen, with motion
+ * allowed, a layout effect resets the tiles to sealed before the first post-hydration paint and the
+ * next frame plays the flip. Old, seen or reduced-motion: nothing moves.
+ * Tiles under 6.5 rem (the 390 px grid) show label + status icon.
  */
-export function EndpointStrip({ strip, nowMs, className }: { strip: StripModel; nowMs: number; className?: string }) {
+export function EndpointStrip({ strip, className }: { strip: StripModel; className?: string }) {
   const revealed = strip.mode === "revealed";
-  const sealedFirst = revealed && serverShowsSealed(strip.revealedAtMs, nowMs);
-  const [flipped, setFlipped] = useState(!sealedFirst);
-  const [instant, setInstant] = useState(true);
+  // static: revealed faces as rendered; reset: sealed (instant); flip: animate to revealed
+  const [phase, setPhase] = useState<"static" | "reset" | "flip">("static");
 
-  useEffect(() => {
-    if (!sealedFirst) return;
+  useLayoutEffect(() => {
+    if (!revealed) return;
     const key = String(strip.roundId);
     let seen = false;
     try {
       seen = localStorage.getItem(SEEN_KEY) === key;
-      localStorage.setItem(SEEN_KEY, key);
     } catch {
       /* storage blocked: treat as unseen */
     }
-    const plan = flipPlan({
-      revealedAtMs: strip.revealedAtMs,
-      serverNowMs: nowMs,
-      clientNowMs: Date.now(),
-      seen,
-      reduce: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
-    });
-    setInstant(plan !== "animate");
-    setFlipped(true);
-  }, [sealedFirst, strip.roundId, strip.revealedAtMs, nowMs]);
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!shouldFlip({ revealedAtMs: strip.revealedAtMs, nowMs: Date.now(), seen, reduce })) return;
+    try {
+      localStorage.setItem(SEEN_KEY, key);
+    } catch {
+      /* ignore */
+    }
+    setPhase("reset");
+  }, [revealed, strip.roundId, strip.revealedAtMs]);
+
+  useEffect(() => {
+    if (phase !== "reset") return;
+    // let the sealed faces paint once, then flip
+    const id = requestAnimationFrame(() => requestAnimationFrame(() => setPhase("flip")));
+    return () => cancelAnimationFrame(id);
+  }, [phase]);
+
+  const flipped = phase !== "reset";
+  const instant = phase !== "flip";
 
   return (
     <div className={className}>

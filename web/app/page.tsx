@@ -141,7 +141,7 @@ function NoRoundsYet({ nowMs }: { nowMs: number }) {
           </div>
           <div className="flex flex-col gap-4 xl:col-span-5">
             <RoundClock clock={{ kind: "none" }} stale={false} paused={false} />
-            <EndpointStrip strip={strip} nowMs={nowMs} />
+            <EndpointStrip strip={strip} />
           </div>
         </section>
         <section aria-labelledby="how" className="border-t border-line py-16 md:py-24">

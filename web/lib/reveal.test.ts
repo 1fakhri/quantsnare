@@ -1,31 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { flipPlan, serverShowsSealed } from "./reveal";
+import { shouldFlip } from "./reveal";
 
 const AT = Date.parse("2026-12-11T07:18:15Z");
 const MIN = 60_000;
 
-describe("reveal flip gating", () => {
-  it("the server renders revealed faces unless the reveal is under 15 min old", () => {
-    expect(serverShowsSealed(AT, AT + 3 * MIN)).toBe(true);
-    expect(serverShowsSealed(AT, AT + 16 * MIN)).toBe(false);
-    expect(serverShowsSealed(undefined, AT)).toBe(false);
+describe("reveal flip gating (the server always renders revealed faces)", () => {
+  it("a fresh reveal not seen in this browser, motion allowed: reset to sealed and flip", () => {
+    expect(shouldFlip({ revealedAtMs: AT, nowMs: AT + 3 * MIN, seen: false, reduce: false })).toBe(true);
   });
 
-  it("an old reveal never animates: static revealed faces", () => {
-    expect(flipPlan({ revealedAtMs: AT, serverNowMs: AT + 4 * 60 * MIN, clientNowMs: AT + 4 * 60 * MIN, seen: false, reduce: false })).toBe("static");
+  it("an old reveal never flips", () => {
+    expect(shouldFlip({ revealedAtMs: AT, nowMs: AT + 4 * 60 * MIN, seen: false, reduce: false })).toBe(false);
+    expect(shouldFlip({ revealedAtMs: AT, nowMs: AT + 15 * MIN + 1, seen: false, reduce: false })).toBe(false);
   });
 
-  it("a fresh reveal flips once per browser", () => {
-    const base = { revealedAtMs: AT, serverNowMs: AT + 2 * MIN, clientNowMs: AT + 3 * MIN, reduce: false };
-    expect(flipPlan({ ...base, seen: false })).toBe("animate");
-    expect(flipPlan({ ...base, seen: true })).toBe("instant");
+  it("seen in this browser, or reduced motion: no reset", () => {
+    expect(shouldFlip({ revealedAtMs: AT, nowMs: AT + MIN, seen: true, reduce: false })).toBe(false);
+    expect(shouldFlip({ revealedAtMs: AT, nowMs: AT + MIN, seen: false, reduce: true })).toBe(false);
   });
 
-  it("reduced motion swaps instantly", () => {
-    expect(flipPlan({ revealedAtMs: AT, serverNowMs: AT + MIN, clientNowMs: AT + MIN, seen: false, reduce: true })).toBe("instant");
-  });
-
-  it("a cached render from inside the window, served later: the client re-checks and swaps instantly", () => {
-    expect(flipPlan({ revealedAtMs: AT, serverNowMs: AT + 2 * MIN, clientNowMs: AT + 90 * MIN, seen: false, reduce: false })).toBe("instant");
+  it("no reveal time: no flip", () => {
+    expect(shouldFlip({ revealedAtMs: undefined, nowMs: AT, seen: false, reduce: false })).toBe(false);
   });
 });
