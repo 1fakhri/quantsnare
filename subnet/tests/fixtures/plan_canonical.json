@@ -1,0 +1,187 @@
+{
+  "round_id": 7,
+  "model": "qwen/qwen3.8-27b",
+  "endpoints": [
+    {
+      "label": "ep-01",
+      "provider_slug": "deepinfra",
+      "declared_quant": "fp4",
+      "role": "plant",
+      "family": "system_prompt",
+      "params": {
+        "k": 5
+      }
+    },
+    {
+      "label": "ep-02",
+      "provider_slug": "fireworks",
+      "declared_quant": "fp8",
+      "role": "target",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-03",
+      "provider_slug": "cerebras",
+      "declared_quant": "fp16",
+      "role": "control",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-04",
+      "provider_slug": "together",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "system_prompt",
+      "params": {
+        "k": 0
+      }
+    },
+    {
+      "label": "ep-05",
+      "provider_slug": "deepinfra",
+      "declared_quant": "fp4",
+      "role": "plant",
+      "family": "system_prompt",
+      "params": {
+        "k": 4
+      }
+    },
+    {
+      "label": "ep-06",
+      "provider_slug": "deepinfra",
+      "declared_quant": "fp4",
+      "role": "target",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-07",
+      "provider_slug": "novita",
+      "declared_quant": "fp8",
+      "role": "target",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-08",
+      "provider_slug": "novita",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "sampling",
+      "params": {
+        "k": 5
+      }
+    },
+    {
+      "label": "ep-09",
+      "provider_slug": "deepinfra",
+      "declared_quant": "fp4",
+      "role": "plant",
+      "family": "sampling",
+      "params": {
+        "k": 4
+      }
+    },
+    {
+      "label": "ep-10",
+      "provider_slug": "fireworks",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "system_prompt",
+      "params": {
+        "k": 5
+      }
+    },
+    {
+      "label": "ep-11",
+      "provider_slug": "together",
+      "declared_quant": "fp8",
+      "role": "control",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-12",
+      "provider_slug": "novita",
+      "declared_quant": "fp8",
+      "role": "control",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-13",
+      "provider_slug": "deepinfra",
+      "declared_quant": "fp4",
+      "role": "plant",
+      "family": "system_prompt",
+      "params": {
+        "k": 6
+      }
+    },
+    {
+      "label": "ep-14",
+      "provider_slug": "together",
+      "declared_quant": "fp8",
+      "role": "control",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-15",
+      "provider_slug": "fireworks",
+      "declared_quant": "fp8",
+      "role": "target",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-16",
+      "provider_slug": "deepinfra",
+      "declared_quant": "fp4",
+      "role": "plant",
+      "family": "system_prompt",
+      "params": {
+        "k": 4
+      }
+    },
+    {
+      "label": "ep-17",
+      "provider_slug": "deepinfra",
+      "declared_quant": "fp4",
+      "role": "plant",
+      "family": "sampling",
+      "params": {
+        "k": 8
+      }
+    },
+    {
+      "label": "ep-18",
+      "provider_slug": "novita",
+      "declared_quant": "fp8",
+      "role": "target",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-19",
+      "provider_slug": "together",
+      "declared_quant": "fp8",
+      "role": "control",
+      "family": null,
+      "params": null
+    },
+    {
+      "label": "ep-20",
+      "provider_slug": "novita",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "sampling",
+      "params": {
+        "k": 2
+      }
+    }
+  ],
+  "nonce_hex": "55b8d63a27deb4372b500909b63cb81d100a8f4d824ac29630dd56a1ba92f4c1"
+}

@@ -1,0 +1,35 @@
+"""Shared types the validator, miners and scoring all build against.
+
+Tasks 3 and 4 implement ProviderInfo registries and MutationFamily against these.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+from typing import Literal, Protocol
+
+
+@dataclass(frozen=True)
+class ProviderInfo:
+    slug: str
+    name: str
+    declared_quant: str
+    is_reference: bool  # the reference endpoint (Cerebras in production) is always a control
+
+
+class MutationFamily(Protocol):
+    name: str
+
+    def sample_params(self, rng: random.Random) -> dict: ...
+
+    def apply(self, request: dict, params: dict) -> dict: ...
+
+
+@dataclass
+class ChatResult:
+    text: str
+    tokens: list[str]
+    logprobs: list[list[tuple[str, float]]]
+    cost_usd: float
+    status: Literal["ok", "unavailable"]
