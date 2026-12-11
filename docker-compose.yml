@@ -1,0 +1,56 @@
+# Local dev stack. Python never runs on the Windows host: use the `dev` service.
+#   docker compose up -d chain
+#   docker compose run --rm dev uv run pytest -q
+#   docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9
+#
+# Miners must advertise a non-loopback IP on chain: use the container's compose-network IP.
+x-subnet: &subnet
+  build:
+    context: ./subnet
+    args:
+      BASE_IMAGE: ${QS_BASE_IMAGE:-python:3.12-slim}
+  image: quantsnare-subnet:dev
+  working_dir: /app/subnet
+  volumes:
+    - ./subnet:/app/subnet
+    - ./.wallets:/root/.bittensor/wallets
+  networks: [qs]
+
+services:
+  chain:
+    image: ghcr.io/raofoundation/subtensor-localnet:testnet
+    ports:
+      - "9944:9944"
+      - "9945:9945"
+    networks: [qs]
+
+  dev:
+    <<: *subnet
+    profiles: ["dev"]
+    environment:
+      QS_NETWORK: ws://chain:9944
+    depends_on: [chain]
+    command: ["bash"]
+
+  validator:
+    <<: *subnet
+    profiles: ["run"]
+    env_file: [{ path: ./.env, required: false }]
+    environment:
+      QS_NETWORK: ws://chain:9944
+    command: ["uv", "run", "python", "-m", "quantsnare.cli", "validator"]
+    depends_on: [chain]
+
+  miner-1:
+    <<: *subnet
+    profiles: ["run"]
+    env_file: [{ path: ./.env, required: false }]
+    environment:
+      QS_NETWORK: ws://chain:9944
+      QS_WALLET_NAME: qs-miner-1
+      QS_PORT: "8091"
+    command: ["uv", "run", "python", "-m", "quantsnare.cli", "miner"]
+    depends_on: [chain]
+
+networks:
+  qs: {}

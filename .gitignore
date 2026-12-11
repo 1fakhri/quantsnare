@@ -1,0 +1,20 @@
+# secrets / local state
+.env*
+!.env.example
+.wallets/
+.superpowers/
+subnet/quantsnare/_withheld/
+
+# node
+node_modules/
+.next/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+*.sqlite
+*.sqlite3

@@ -1,0 +1,162 @@
+"""Bootstrap a local subtensor chain for Quantsnare development.
+
+Creates wallets under `.wallets/` (mounted at /root/.bittensor/wallets in the dev image),
+registers a subnet with Alice's funds, runs start-call, burned-registers 1 validator + N
+miner hotkeys and stakes the validator. Prints JSON:
+    {"netuid": ..., "validator_hotkey": ..., "miner_hotkeys": [...]}
+
+    docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import bittensor as bt
+from bittensor.sp_core import Keypair
+
+WALLET_PATH = os.environ.get("QS_WALLET_PATH", "/root/.bittensor/wallets")
+OWNER = "qs-owner"
+VALIDATOR = "qs-validator"
+MINERS = "qs-miners"  # one coldkey, hotkeys miner-1 .. miner-N
+FUND_OWNER_TAO = 10_000
+FUND_VALIDATOR_TAO = 20_000
+FUND_MINERS_TAO = 100
+STAKE_TAO = 10_000
+
+
+@dataclass
+class _DevWallet:
+    """KeyedWallet test double: every key is the dev account //Alice."""
+
+    coldkey: Keypair
+    hotkey: Keypair
+
+    @property
+    def coldkeypub(self) -> Keypair:
+        return self.coldkey
+
+
+def _log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def _ensure_wallet(name: str, hotkeys: list[str]) -> bt.Wallet:
+    """Create (or reuse) an unencrypted dev wallet; mnemonics are never printed."""
+    wallet = bt.Wallet(name, hotkeys[0], path=WALLET_PATH)
+    if not wallet.coldkeypub_file.exists_on_device():
+        wallet.create_new_coldkey(use_password=False, suppress=True, on_mnemonic=lambda _m: None)
+    for hk in hotkeys:
+        w = bt.Wallet(name, hk, path=WALLET_PATH)
+        if not w.hotkeypub_file.exists_on_device():
+            w.create_new_hotkey(use_password=False, suppress=True, on_mnemonic=lambda _m: None)
+    return wallet
+
+
+def _hotkey_ss58(name: str, hotkey: str) -> str:
+    return bt.Wallet(name, hotkey, path=WALLET_PATH).hotkeypub.ss58_address
+
+
+def _coldkey_ss58(name: str) -> str:
+    return bt.Wallet(name, "default", path=WALLET_PATH).coldkeypub.ss58_address
+
+
+async def _run(client: bt.Client, intent, wallet, what: str):
+    result = await client.execute(intent, wallet)
+    result.raise_for_failure()
+    _log(f"ok: {what}")
+    return result
+
+
+async def _burned_register(client: bt.Client, netuid: int, wallet: bt.Wallet, what: str) -> None:
+    """BurnedRegister via the raw call: the BurnedRegister intent forces the MEV Shield, whose
+    inner extrinsic the local chain never includes ("shielded inner expiration is not yet
+    finalized"). The plain call works (hour-1 finding)."""
+    call = bt.calls.SubtensorModule.burned_register(
+        netuid=netuid, hotkey=wallet.hotkeypub.ss58_address
+    )
+    result = await client.submit_call(call, wallet, shielded=False)
+    result.raise_for_failure()
+    _log(f"ok: {what}")
+
+
+async def bootstrap(miners: int, network: str) -> dict:
+    miner_hks = [f"miner-{i}" for i in range(1, miners + 1)]
+    owner = _ensure_wallet(OWNER, ["default"])
+    validator = _ensure_wallet(VALIDATOR, ["default"])
+    miner_wallet0 = _ensure_wallet(MINERS, miner_hks)
+    alice_key = Keypair.create_from_uri("//Alice")
+    alice = _DevWallet(coldkey=alice_key, hotkey=alice_key)
+
+    state_file = Path(WALLET_PATH) / "localnet.json"
+    async with bt.Client(network, fallback_endpoints=[], archive_endpoints=[]) as client:
+        # Idempotent: if a previous run's subnet is still on this chain, reuse it.
+        if state_file.exists():
+            prev = json.loads(state_file.read_text())
+            mg = await client.subnets.metagraph(prev["netuid"])
+            if mg is not None and prev["validator_hotkey"] in mg.hotkeys:
+                _log(f"reusing netuid={prev['netuid']}")
+                return prev
+
+        # Fund coldkeys from Alice.
+        for name, amount in ((OWNER, FUND_OWNER_TAO), (VALIDATOR, FUND_VALIDATOR_TAO),
+                             (MINERS, FUND_MINERS_TAO * miners)):
+            await _run(client, bt.Transfer(dest_ss58=_coldkey_ss58(name), amount_tao=amount),
+                       alice, f"fund {name} with {amount} TAO")
+
+        # Register the subnet (owner coldkey + hotkey).
+        res = await _run(client, bt.RegisterSubnet(), owner, "register subnet")
+        netuid = res.data.get("netuid")
+        if netuid is None:
+            raise RuntimeError(f"register_subnet returned no netuid: {res.data}")
+        _log(f"netuid={netuid}")
+
+        # start-call: only allowed after the chain's activation delay; retry.
+        for attempt in range(120):
+            res = await client.execute(bt.StartCall(netuid=netuid), owner)
+            if res.success:
+                _log("ok: start_call")
+                break
+            await asyncio.sleep(1.0)
+        else:
+            raise RuntimeError(f"start_call never succeeded: {res.message}")
+
+        # Burned-register the validator hotkey and the miner hotkeys.
+        await _burned_register(client, netuid, validator, "register validator")
+        for hk in miner_hks:
+            w = bt.Wallet(MINERS, hk, path=WALLET_PATH)
+            await _burned_register(client, netuid, w, f"register {hk}")
+
+        # Stake the validator so it ends up as the highest-stake (permit) uid.
+        vhot = _hotkey_ss58(VALIDATOR, "default")
+        await _run(client, bt.AddStake(hotkey_ss58=vhot, netuid=netuid, amount_tao=STAKE_TAO,
+                                slippage_protection=False),
+                   validator, f"stake {STAKE_TAO} TAO on validator")
+
+    out = {
+        "netuid": netuid,
+        "validator_hotkey": vhot,
+        "miner_hotkeys": [_hotkey_ss58(MINERS, hk) for hk in miner_hks],
+    }
+    state_file.write_text(json.dumps(out))
+    return out
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--miners", type=int, default=9)
+    p.add_argument("--network", default=os.environ.get("QS_NETWORK", "ws://chain:9944"))
+    args = p.parse_args()
+    Path(WALLET_PATH).mkdir(parents=True, exist_ok=True)
+    out = asyncio.run(bootstrap(args.miners, args.network))
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()
