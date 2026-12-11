@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     openrouter_api_key: str | None = Field(None, validation_alias=_env("OPENROUTER_API_KEY"))
     blob_rw_token: str | None = Field(None, validation_alias=_env("BLOB_READ_WRITE_TOKEN"))
     blob_base_url: str | None = Field(None, validation_alias=_env("BLOB_BASE_URL"))
-    round_seconds: int = Field(3600, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
+    round_seconds: int = Field(7200, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
     # miners: callers need validator_permit and at least this much stake (alpha)
@@ -66,6 +66,10 @@ class Settings(BaseSettings):
     # miner: file holding the persistent reference-suite secret (created on first start, 0600)
     reference_secret_path: str = Field(
         f"{WALLETS_DIR}/reference.secret", validation_alias=_env("QS_REFERENCE_SECRET_PATH")
+    )
+    # miner (sybil): the one secret every Sybil shares; must differ from the reference's
+    sybil_secret_path: str = Field(
+        f"{WALLETS_DIR}/sybil.secret", validation_alias=_env("QS_SYBIL_SECRET_PATH")
     )
 
     @model_validator(mode="after")

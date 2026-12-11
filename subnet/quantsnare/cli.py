@@ -6,7 +6,8 @@
   quantsnare miners                      local demo: every hotkey of QS_WALLET_NAME that the
                                          kinds file labels, one uvicorn app each on
                                          QS_PORT, QS_PORT+1, ... in this one process
-  quantsnare verify --round N            recompute the revealed plan's sha256 and compare it
+  quantsnare verify --round N [--validator SS58]
+                                         recompute the revealed plan's sha256 and compare it
                                          with the validator's on-chain commitment
   quantsnare blob-selftest               one PUT, public GET and delete of _selftest/<random>.json
                                          (manual only; charged to the 30-day write budget)
@@ -19,6 +20,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import socket
 import sys
@@ -40,76 +42,100 @@ VERIFY_POLL_S = 10.0
 
 # ---- verify -----------------------------------------------------------------------------
 
-async def _fetch_json(http: httpx.AsyncClient, url: str):
-    """(status code, parsed JSON or None); network errors count as status 0."""
+async def _fetch_json(http: httpx.AsyncClient, url: str) -> tuple[int, object, str]:
+    """(status code, parsed JSON or None, note). Network errors count as status 0. The size cap
+    is enforced while streaming, so an oversized document is never held in memory."""
     try:
-        resp = await http.get(url, timeout=15.0)
-    except httpx.HTTPError:
-        return 0, None
-    if resp.status_code != 200 or len(resp.content) > MAX_DOC_BYTES:
-        return resp.status_code, None
+        async with http.stream("GET", url, timeout=15.0) as resp:
+            if resp.status_code != 200:
+                return resp.status_code, None, f"HTTP {resp.status_code}"
+            body = bytearray()
+            async for chunk in resp.aiter_bytes():
+                body += chunk
+                if len(body) > MAX_DOC_BYTES:
+                    return 200, None, f"larger than {MAX_DOC_BYTES} bytes"
+    except httpx.HTTPError as exc:
+        return 0, None, f"unreachable ({type(exc).__name__})"
     try:
-        return 200, resp.json()
+        return 200, json.loads(body), ""
     except ValueError:
-        return 200, None
+        return 200, None, "not JSON"
+
+
+def _revealed_fields(doc: dict) -> tuple[dict, int, str, int]:
+    """(plan, netuid, validator_ss58, plan_commit_block); TypeError if any is missing or mistyped."""
+    plan, netuid = doc.get("plan"), doc.get("netuid")
+    validator, block = doc.get("validator_ss58"), doc.get("plan_commit_block")
+    if not isinstance(plan, dict):
+        raise TypeError("plan is not an object")
+    if type(netuid) is not int or type(block) is not int:
+        raise TypeError("netuid / plan_commit_block is not an integer")
+    if not isinstance(validator, str) or not validator:
+        raise TypeError("validator_ss58 is missing")
+    return plan, netuid, validator, block
 
 
 async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.AsyncClient,
-                       wait_s: float = VERIFY_WAIT_S, poll_s: float = VERIFY_POLL_S) -> int:
-    """MATCH (exit 0), MISMATCH (1), or 2: not revealed, unreachable, or UNVERIFIABLE.
+                       validator: str | None = None, wait_s: float = VERIFY_WAIT_S,
+                       poll_s: float = VERIFY_POLL_S) -> int:
+    """MATCH (exit 0), MISMATCH (1), or 2: not revealed, unreachable, malformed, or UNVERIFIABLE.
 
-    The latest revealed round is compared with the current on-chain commitment. Any other round
-    (or the latest, once a newer round has replaced its commitment) is read from chain state at
-    its commit block; a node that pruned that state gives UNVERIFIABLE, never MISMATCH.
-    "Not revealed yet" is retried for up to `wait_s` (the Blob CDN caches documents for 60 s).
+    The current on-chain commitment is read first: it decides (MATCH only if its commit block
+    equals the document's plan_commit_block and the hashes are equal) when it is from that
+    block. Otherwise (a newer round replaced it) the chain state at plan_commit_block is read;
+    a node that pruned that state gives UNVERIFIABLE, never MISMATCH. `validator`, if given,
+    must equal the document's validator_ss58. "Not revealed yet" is retried for up to `wait_s`
+    (the Blob CDN caches documents for 60 s).
     """
     base = base_url.rstrip("/")
     url = f"{base}/rounds/{round_id}.json"
     loop = asyncio.get_running_loop()
     end = loop.time() + wait_s
     while True:
-        status, doc = await _fetch_json(http, url)
+        _status, doc, note = await _fetch_json(http, url)
         if isinstance(doc, dict) and doc.get("status") == "revealed" and "plan" in doc:
             break
         if loop.time() >= end:
-            what = f"status {doc.get('status')!r}" if isinstance(doc, dict) else f"HTTP {status}"
+            what = f"status {doc.get('status')!r}" if isinstance(doc, dict) else note
             print(f"round {round_id}: not revealed yet ({what}) at {url}")
             return 2
         await asyncio.sleep(min(poll_s, max(0.0, end - loop.time())))
 
-    canon = json.dumps(doc["plan"], sort_keys=True, separators=(",", ":")).encode()
+    try:
+        plan, netuid, doc_validator, block = _revealed_fields(doc)
+        canon = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    except (ValueError, TypeError) as exc:
+        print(f"round {round_id}: malformed round document at {url} ({exc})")
+        return 2
     recomputed = hashlib.sha256(canon).hexdigest()
-    netuid, validator, block = doc["netuid"], doc["validator_ss58"], doc.get("plan_commit_block")
     print(f"round      {round_id}")
-    print(f"validator  {validator} (netuid {netuid}), plan committed at block {block}")
+    print(f"validator  {doc_validator} (netuid {netuid}), plan committed at block {block}")
+    if validator is not None and validator != doc_validator:
+        print(f"expected validator {validator}, but the document is signed off by "
+              f"{doc_validator}")
+        print("MISMATCH")
+        return 1
     print(f"plan sha256 (recomputed) {recomputed}")
-    if doc["plan"].get("round_id") != round_id:
-        print(f"the stored plan is for round {doc['plan'].get('round_id')!r}")
+    if plan.get("round_id") != round_id:
+        print(f"the stored plan is for round {plan.get('round_id')!r}")
         print("MISMATCH")
         return 1
 
-    _s, index = await _fetch_json(http, f"{base}/index.json")
-    revealed = [r.get("id") for r in (index or {}).get("rounds", [])
-                if isinstance(r, dict) and r.get("status") == "revealed"
-                and type(r.get("id")) is int]
-    if revealed and max(revealed) == round_id:
-        try:
-            current, current_block = await chain.plan_commitment(netuid, validator)
-        except Exception as exc:
-            current, current_block = None, None
-            print(f"note: could not read the current commitment ({type(exc).__name__})")
-        if current is not None:
-            print(f"on-chain commitment (current, committed at block {current_block}) {current}")
-            if current == recomputed:
-                print("MATCH")
-                return 0
-            if current_block == block:
-                print("MISMATCH")
-                return 1
-            print("note: a newer round has replaced the commitment; reading state at "
-                  f"block {block}")
     try:
-        at_block, _committed = await chain.plan_commitment(netuid, validator, block=block)
+        current, current_block = await chain.plan_commitment(netuid, doc_validator)
+    except Exception as exc:
+        current, current_block = None, None
+        print(f"note: could not read the current commitment ({type(exc).__name__})")
+    if current is not None:
+        print(f"on-chain commitment (current, committed at block {current_block}) {current}")
+        if current_block == block:
+            ok = current == recomputed
+            print("MATCH" if ok else "MISMATCH")
+            return 0 if ok else 1
+        print(f"note: the current commitment is from another block; reading state at block "
+              f"{block}")
+    try:
+        at_block, _committed = await chain.plan_commitment(netuid, doc_validator, block=block)
     except Exception:
         at_block = None
     if at_block is None:
@@ -133,11 +159,15 @@ class MinerSpec:
 def build_strategy(kind: str, settings: Settings):
     from .miner.adversaries import strategy_for
 
-    if kind in ("reference", "sybil"):
-        path = settings.reference_secret_path
-        if kind == "sybil" and path == Settings.model_fields["reference_secret_path"].default:
-            path = f"{WALLETS_DIR}/sybil.secret"  # sybils share one secret, never the reference's
-        return strategy_for(kind, secret_path=path)
+    if kind == "reference":
+        return strategy_for(kind, secret_path=settings.reference_secret_path)
+    if kind == "sybil":
+        same = (os.path.realpath(settings.sybil_secret_path)
+                == os.path.realpath(settings.reference_secret_path))
+        if same:
+            raise SystemExit("QS_SYBIL_SECRET_PATH must differ from QS_REFERENCE_SECRET_PATH: "
+                             "a Sybil holding the reference secret would copy its suite")
+        return strategy_for(kind, secret_path=settings.sybil_secret_path)
     if kind == "copier":
         if not settings.copier_source_url:
             raise SystemExit("copier needs QS_COPIER_SOURCE_URL or BLOB_BASE_URL")
@@ -302,7 +332,7 @@ async def run_blob_selftest() -> int:
     return 0
 
 
-async def run_verify(round_id: int) -> int:
+async def run_verify(round_id: int, validator: str | None = None) -> int:
     from .chain import Chain
 
     settings = Settings()
@@ -313,7 +343,7 @@ async def run_verify(round_id: int) -> int:
     try:
         async with httpx.AsyncClient() as http:
             return await verify_round(round_id, base_url=settings.blob_base_url, chain=chain,
-                                      http=http)
+                                      http=http, validator=validator)
     finally:
         await chain.close()
 
@@ -332,6 +362,8 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("miners", help="local demo: serve every labelled hotkey in one process")
     pf = sub.add_parser("verify", help="check a revealed round against the chain")
     pf.add_argument("--round", type=int, required=True, dest="round_id")
+    pf.add_argument("--validator", metavar="SS58",
+                    help="expected validator hotkey; any other signer is a MISMATCH")
     sub.add_parser("blob-selftest", help="manual Blob API check (PUT, GET, delete)")
     args = p.parse_args(argv)
 
@@ -350,7 +382,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "blob-selftest":
         sys.exit(asyncio.run(run_blob_selftest()))
     elif args.cmd == "verify":
-        sys.exit(asyncio.run(run_verify(args.round_id)))
+        sys.exit(asyncio.run(run_verify(args.round_id, args.validator)))
 
 
 if __name__ == "__main__":
