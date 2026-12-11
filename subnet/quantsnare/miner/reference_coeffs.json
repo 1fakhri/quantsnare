@@ -1,0 +1,91 @@
+{
+  "features": [
+    "lp_div",
+    "lp_div_max",
+    "text_div",
+    "off_argmax",
+    "repeat_div",
+    "needle_miss",
+    "canary_miss"
+  ],
+  "mean": [
+    -1.2682744999192017,
+    -0.8368665050345777,
+    0.432910240534343,
+    0.026175462449260736,
+    0.3349830308965879,
+    0.15447154471544716,
+    0.012195121951219513
+  ],
+  "scale": [
+    1.135196549023548,
+    1.2791062902371113,
+    0.23144867398892546,
+    0.05457155662899012,
+    0.4231551597139851,
+    0.36140017513646944,
+    0.07712872341874095
+  ],
+  "weights": [
+    1.2906671942323278,
+    1.1745195147903704,
+    0.296649661809004,
+    1.3072111470702508,
+    0.8143587696737261,
+    0.2750327911599199,
+    0.38360548592422095
+  ],
+  "bias": 1.1115724684139392,
+  "neutral": {
+    "lp_div": -2.2774608919145094,
+    "lp_div_max": -2.031932958060726,
+    "text_div": 0.18644714085661368,
+    "off_argmax": 0.0,
+    "repeat_div": 0.0,
+    "needle_miss": 0.0,
+    "canary_miss": 0.0
+  },
+  "fit": {
+    "rounds": 10,
+    "lambda": 0.01,
+    "cv_weighted_brier_by_lambda": {
+      "0.003": 0.0988,
+      "0.01": 0.0983,
+      "0.03": 0.1022,
+      "0.1": 0.1181,
+      "0.3": 0.1548,
+      "1.0": 0.2312
+    },
+    "in_sample": {
+      "n": 123,
+      "detection_at_0.6": {
+        "sampling": "17/18",
+        "sibling_dilution": "9/16",
+        "sibling_swap": "17/17",
+        "system_prompt": "10/14",
+        "truncate_context": "19/19"
+      },
+      "false_accusation_at_0.6": "0/39",
+      "controls_clean_at_0.3": "36/39",
+      "brier": 0.0666,
+      "weighted_brier": 0.0843,
+      "round_score": 0.9157
+    },
+    "leave_one_round_out": {
+      "n": 123,
+      "detection_at_0.6": {
+        "sampling": "17/18",
+        "sibling_dilution": "9/16",
+        "sibling_swap": "17/17",
+        "system_prompt": "10/14",
+        "truncate_context": "19/19"
+      },
+      "false_accusation_at_0.6": "0/39",
+      "controls_clean_at_0.3": "33/39",
+      "brier": 0.0756,
+      "weighted_brier": 0.0983,
+      "round_score": 0.9017
+    },
+    "cost_usd": 0.1062
+  }
+}
