@@ -279,7 +279,8 @@ async def run_validator(once: bool) -> None:
     async with httpx.AsyncClient() as http:
         store = Store(settings.blob_rw_token, network=settings.network, netuid=settings.netuid,
                       validator_ss58=wallet.hotkey.ss58_address, base_url=settings.blob_base_url,
-                      http=http)
+                      http=http, revalidate_url=settings.web_revalidate_url,
+                      revalidate_secret=settings.revalidate_secret)
         v = Validator(settings, chain, openrouter, load_families(include_withheld=True), store,
                       http, state_path=state_path(settings))
         try:

@@ -88,3 +88,22 @@ def test_validator_needs_blob_base_url(monkeypatch):
     monkeypatch.setenv("BLOB_BASE_URL", "https://REPLACE-ME.public.blob.vercel-storage.com")
     with pytest.raises(ConfigError, match="BLOB_BASE_URL"):
         load_settings("validator")
+
+
+def test_revalidate_ping_settings(monkeypatch):
+    for k, v in GOOD.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("QS_WEB_REVALIDATE_URL", raising=False)
+    monkeypatch.delenv("QS_REVALIDATE_SECRET", raising=False)
+    s = load_settings("validator")
+    assert s.web_revalidate_url is None and s.revalidate_secret is None
+    monkeypatch.setenv("QS_WEB_REVALIDATE_URL", "https://qs.example/api/revalidate")
+    with pytest.raises(ConfigError, match="QS_REVALIDATE_SECRET"):
+        load_settings("validator")  # a ping URL without its secret refuses to start
+    monkeypatch.setenv("QS_REVALIDATE_SECRET", "REPLACE-ME")
+    with pytest.raises(ConfigError, match="QS_REVALIDATE_SECRET"):
+        load_settings("validator")
+    monkeypatch.setenv("QS_REVALIDATE_SECRET", "x" * 64)
+    s = load_settings("validator")
+    assert s.web_revalidate_url == "https://qs.example/api/revalidate"
+    assert s.revalidate_secret == "x" * 64

@@ -410,3 +410,84 @@ async def test_incentive_rerecorded_for_a_round_replaces_it(blob, wallet):
     store.record_incentive(5, {"reference": 0.8})
     assert store._incentive == {"reference": [{"round_id": 4, "value": 0.7},
                                               {"round_id": 5, "value": 0.8}]}
+
+
+# ---- web revalidate ping (Task 11) ------------------------------------------------------
+
+WEB = "https://quantsnare.example/api/revalidate"
+PING_SECRET = "s" * 48
+
+
+class PingBlob(FakeBlob):
+    """FakeBlob that also answers (or fails) the web revalidate POST."""
+
+    def __init__(self, ping_status: int = 204, ping_error: Exception | None = None):
+        super().__init__()
+        self.pings: list[httpx.Request] = []
+        self.order: list[str] = []
+        self.ping_status = ping_status
+        self.ping_error = ping_error
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        if req.url.host == "quantsnare.example":
+            self.pings.append(req)
+            self.order.append("ping")
+            if self.ping_error:
+                raise self.ping_error
+            return httpx.Response(self.ping_status)
+        if req.method == "PUT":
+            self.order.append(req.url.params["pathname"])
+        return super().handler(req)
+
+
+async def test_reveal_pings_web_revalidate_after_its_puts(wallet):
+    blob = PingBlob()
+    store = make_store(blob, revalidate_url=WEB, revalidate_secret=PING_SECRET)
+    budget = st.WriteBudget(100)
+    store.attach_budget(budget)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    await reveal(store, plan, wallet)
+    assert blob.order == ["rounds/7.json", "rounds/7.json", "index.json",
+                          "verdicts/latest.json", "ping"]
+    (req,) = blob.pings
+    assert req.method == "POST" and str(req.url) == WEB
+    assert req.headers["x-revalidate-secret"] == PING_SECRET
+    assert json.loads(req.content) == {"round_id": 7}
+    assert req.extensions["timeout"]["read"] == 5.0
+    assert budget.used() == 4  # the ping is never charged as a Blob write
+
+
+async def test_paused_status_pings_web_revalidate():
+    blob = PingBlob()
+    store = make_store(blob, revalidate_url=WEB, revalidate_secret=PING_SECRET)
+    plan = a_plan(3)
+    store.start_round(3, [e.label for e in plan.endpoints], 1)
+    store.record_plan_commit("00" * 32, 9)
+    await store.set_status("paused_credit")
+    assert blob.order == ["rounds/3.json", "index.json", "ping"]
+    assert json.loads(blob.pings[0].content) == {"round_id": 3}
+
+
+@pytest.mark.parametrize("blob_kw", [{"ping_status": 500},
+                                     {"ping_error": httpx.ConnectTimeout("slow")}])
+async def test_failed_ping_is_a_warning_never_raised_or_retried(wallet, caplog, blob_kw):
+    blob = PingBlob(**blob_kw)
+    store = make_store(blob, revalidate_url=WEB, revalidate_secret=PING_SECRET)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    with caplog.at_level(logging.WARNING, logger="quantsnare.store"):
+        await reveal(store, plan, wallet)  # does not raise
+    assert len(blob.pings) == 1  # no retry
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("revalidate" in r.getMessage() for r in warnings)
+    assert all(PING_SECRET not in r.getMessage() for r in caplog.records)
+
+
+async def test_no_ping_when_url_unset(wallet):
+    blob = PingBlob()
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    await reveal(store, plan, wallet)
+    assert blob.pings == []

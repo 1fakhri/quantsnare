@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     blob_max_writes_30d: int = Field(
         1500, ge=0, validation_alias=_env("QS_BLOB_MAX_WRITES_30D")
     )
+    # validator: best-effort POST here after a round's Blob writes (unset = no ping)
+    web_revalidate_url: str | None = Field(None, validation_alias=_env("QS_WEB_REVALIDATE_URL"))
+    # validator: sent as x-revalidate-secret; required once QS_WEB_REVALIDATE_URL is set
+    revalidate_secret: str | None = Field(None, validation_alias=_env("QS_REVALIDATE_SECRET"))
     # validator: JSON {hotkey_ss58: kind} written by scripts/localnet_bootstrap.py
     miner_kinds_path: str = Field(
         f"{WALLETS_DIR}/miner_kinds.json", validation_alias=_env("QS_MINER_KINDS_PATH")
@@ -101,7 +105,10 @@ def load_settings(role: Role) -> Settings:
         raise ConfigError(f"unknown role {role!r}")
     settings = Settings()
     examples = _example_values()
-    for field, env_name in REQUIRED_SECRETS[role].items():
+    required = dict(REQUIRED_SECRETS[role])
+    if role == "validator" and settings.web_revalidate_url:
+        required["revalidate_secret"] = "QS_REVALIDATE_SECRET"
+    for field, env_name in required.items():
         value = getattr(settings, field)
         if value is None or not value.strip():
             raise ConfigError(f"{env_name} is required for the {role} role but is missing or empty")

@@ -40,6 +40,11 @@ Documents (see build/spec.md "Data model" and the Task 10 rulings):
                         commit-reveal weights need a reveal and an epoch to show up)
   verdicts/latest.json  {payload_json, signature_hex, validator_ss58}: the signed buyer list
 The read-write token is never logged and never appears in an exception message.
+
+Web revalidate ping: after a round's PUTs (reveal_round, or set_status), when a revalidate URL is
+configured, one best-effort POST {revalidate_url} {"round_id": id} with header
+x-revalidate-secret, a 5 s timeout and no retry. A failure is a WARNING, never raised, and the
+ping is never charged to the Blob write budget (it is not a Blob call).
 """
 
 from __future__ import annotations
@@ -66,6 +71,7 @@ API_VERSION = "13"  # BLOB_API_VERSION in @vercel/blob 2.9.0
 CACHE_MAX_AGE_S = 60  # the API's minimum
 MAX_ROUNDS = 50
 MAX_ATTEMPTS = 3
+PING_TIMEOUT_S = 5.0
 BUDGET_WINDOW_S = 30 * 86400
 FLAG_P, CLEAN_P = 0.6, 0.3
 
@@ -227,8 +233,11 @@ class Store:
 
     def __init__(self, rw_token: str, *, network: str, netuid: int, validator_ss58: str,
                  base_url: str | None = None, http: httpx.AsyncClient | None = None,
-                 api_url: str = API_URL, clock: Callable[[], str] = utc_now):
+                 api_url: str = API_URL, clock: Callable[[], str] = utc_now,
+                 revalidate_url: str | None = None, revalidate_secret: str | None = None):
         self._http = http or httpx.AsyncClient(timeout=20.0)
+        self._revalidate_url = revalidate_url or None
+        self._revalidate_secret = revalidate_secret or ""
         self._blob = BlobClient(rw_token, http=self._http, api_url=api_url)
         self._base = base_url.rstrip("/") if base_url else None
         self._network = network
@@ -271,6 +280,20 @@ class Store:
             log.warning("index.json is malformed; starting a fresh index")
 
     # ---- writes -------------------------------------------------------------------------
+
+    async def _ping_web(self, round_id: int | None) -> None:
+        """Best effort: ask the website to revalidate its cached documents. Never raises."""
+        if not self._revalidate_url:
+            return
+        body = {} if round_id is None else {"round_id": round_id}
+        try:
+            resp = await self._http.post(self._revalidate_url, json=body, timeout=PING_TIMEOUT_S,
+                                         headers={"x-revalidate-secret": self._revalidate_secret})
+        except httpx.HTTPError as exc:
+            log.warning("web revalidate ping failed: %s", type(exc).__name__)
+            return
+        if resp.status_code >= 300:
+            log.warning("web revalidate ping failed: HTTP %s", resp.status_code)
 
     async def _put_round(self) -> None:
         assert self._doc is not None
@@ -398,6 +421,7 @@ class Store:
         self._set_entry(entry)
         await self._put_index()
         await self._blob.put_json("verdicts/latest.json", signed_list)
+        await self._ping_web(plan.round_id)
 
     async def set_status(self, status: str) -> None:
         """`paused_credit` also marks the current unrevealed round (same pre-reveal keys)."""
@@ -409,3 +433,4 @@ class Store:
             if self._doc["plan_hash"] is not None:
                 await self._put_round()
         await self._put_index()
+        await self._ping_web(self._doc["id"] if self._doc else None)
