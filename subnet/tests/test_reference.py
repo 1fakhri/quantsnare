@@ -1,9 +1,14 @@
 """Reference detector. Detection tests replay a real recorded round (tests/fixtures/
-responses_round.json, captured by scripts/calibrate_reference.py): no network anywhere."""
+responses_round.json, captured by scripts/calibrate_reference.py): no network anywhere.
+
+That round is one of the 10 calibration rounds the coefficients were fitted on, so the fixture
+detection tests are in-sample regression tests (they pin behaviour), not evidence of
+generalisation; the leave-one-round-out numbers live in reference_coeffs.json."""
 
 import asyncio
 import json
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -15,6 +20,8 @@ from quantsnare.miner.reference import (
     SuiteSpec,
     build_suite,
     load_coeffs,
+    load_reference_secret,
+    p_mutated,
     score_round,
 )
 from quantsnare.protocol import (
@@ -26,6 +33,7 @@ from quantsnare.protocol import (
 )
 
 FIX = Path(__file__).parent / "fixtures" / "responses_round.json"
+K = b"k" * 32
 
 
 @pytest.fixture(scope="module")
@@ -85,7 +93,7 @@ def test_suite_randomized_per_round_and_stable_per_round():
 
 
 def test_strategy_remembers_bounded_suites():
-    s = ReferenceStrategy(seed=b"k")
+    s = ReferenceStrategy(K)
     first = s.probes(1)
     for r in range(2, 200):
         s.probes(r)
@@ -205,9 +213,143 @@ def test_missing_logprobs_fall_back_to_neutral(rnd):
 
 def test_strategy_verdicts_pure_and_mapped_by_round(rnd):
     spec, resp, _ = rnd
-    s = ReferenceStrategy(seed=b"k")
+    s = ReferenceStrategy(K)
     s._remember(resp.round_id, spec)
     v1 = asyncio.run(s.verdicts(resp))
     v2 = asyncio.run(s.verdicts(resp))
     assert v1 == v2 and v1.round_id == resp.round_id
     assert v1.p == score_round(spec, resp, load_coeffs()).p
+
+
+# --- malformed logprobs (fix round 1, I1) --------------------------------------------------------
+
+BAD = [1000.0, math.inf, -math.inf, math.nan]
+
+
+@pytest.mark.parametrize("bad", BAD, ids=["positive", "+inf", "-inf", "nan"])
+def test_bad_logprob_values_are_clamped_or_dropped(bad):
+    cleaned = F._lp([("a", bad), ("b", -1.0)])
+    if math.isfinite(bad):
+        assert cleaned == {"a": 0.0, "b": -1.0}  # clamped to [LP_FLOOR, 0]
+    else:
+        assert cleaned == {"b": -1.0}  # non-finite entries are dropped
+    d = F.jeffreys([("a", bad), ("b", -1.0)], [("a", -0.1), ("b", -2.4)])
+    assert math.isfinite(d) and d >= 0
+    assert F.jeffreys([("a", bad)], [("a", -0.1)]) >= 0
+    # a token whose only entry is non-finite makes the position invalid (not evidence)
+    r = _res(["a", "a"], [[("a", -0.1), ("b", -2.0)], [("a", bad), ("b", -2.0)]])
+    off = F.off_argmax([r])
+    assert off == 0.0
+
+
+@pytest.mark.parametrize("bad", BAD, ids=["positive", "+inf", "-inf", "nan"])
+def test_one_malformed_endpoint_leaves_other_verdicts_intact(rnd, bad):
+    spec, resp, meta = rnd
+    before = _p(spec, resp)
+    ok = F.usable(spec, resp.results)
+    ref = F.choose_reference(spec, ok)
+    lb = next(x for x in _labels(meta, role="control") if x in ok and x != ref)
+    poisoned = [r.model_copy(update={"logprobs": [[(t, bad) for t, _ in pos] for pos in r.logprobs]})
+                for r in resp.results[lb]]
+    results = dict(resp.results)
+    results[lb] = poisoned
+    after = score_round(spec, resp.model_copy(update={"results": results}), load_coeffs()).p
+    assert set(after) == set(before)
+    assert all(math.isfinite(x) and 0.0 <= x <= 1.0 for x in after.values())
+    assert {k: v for k, v in after.items() if k != lb} == {k: v for k, v in before.items() if k != lb}
+
+
+# --- persistent secret and suite-mismatch safety net (fix round 1, I2) ---------------------------
+
+def test_reference_secret_created_once_private_and_reused(tmp_path):
+    path = tmp_path / ".wallets" / "qs-miner-1" / "reference.secret"
+    s1 = load_reference_secret(path)
+    assert len(s1) == 32 and path.read_bytes() == s1
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert load_reference_secret(path) == s1
+
+
+@pytest.mark.parametrize("content", [b"", b"x" * 31])
+def test_empty_or_short_secret_refused(tmp_path, content):
+    path = tmp_path / "reference.secret"
+    path.write_bytes(content)
+    with pytest.raises(ValueError):
+        load_reference_secret(path)
+    with pytest.raises(ValueError):
+        ReferenceStrategy(content)
+
+
+def _clean_answers(spec, n=5):
+    """n identical, well-behaved endpoints that answer every canary/needle correctly."""
+    lp = [[("x", -0.01), ("y", -5.0)], [("y", -0.02), ("x", -4.0)]]
+    out = {}
+    for k in range(1, n + 1):
+        out[f"ep-{k:02d}"] = [
+            _res(["x", "y"], lp, text=spec.expect.get(p.id, "xy")) for p in spec.probes.probes
+        ]
+    return out
+
+
+def test_restart_with_same_secret_file_reproduces_suite_and_verdicts(tmp_path):
+    path = tmp_path / "reference.secret"
+    before_restart = ReferenceStrategy(load_reference_secret(path))
+    suite = before_restart.probes(77)
+    responses = EndpointResponses(round_id=77, reveal_round=1,
+                                  results=_clean_answers(before_restart.spec(77)))
+    v1 = asyncio.run(before_restart.verdicts(responses))
+    after_restart = ReferenceStrategy(load_reference_secret(path))  # new process, same file
+    assert after_restart.probes(77) == suite
+    v2 = asyncio.run(after_restart.verdicts(responses))
+    assert v1 == v2 and len(v1.p) == 5 and all(p <= 0.3 for p in v1.p.values())
+
+
+def test_mismatched_secret_returns_no_verdicts_not_mass_accusation(rnd, caplog):
+    good = ReferenceStrategy(K)
+    responses = EndpointResponses(round_id=77, reveal_round=1, results=_clean_answers(good.spec(77)))
+    assert len(asyncio.run(good.verdicts(responses)).p) == 5
+    rotated = ReferenceStrategy(b"z" * 32)  # restarted with a different secret
+    with caplog.at_level("WARNING"):
+        assert asyncio.run(rotated.verdicts(responses)).p == {}
+    assert "suite mismatch" in caplog.text
+    _, resp, _ = rnd  # real recorded round answered a different suite: no verdicts either
+    assert asyncio.run(rotated.verdicts(resp)).p == {}
+
+
+# --- too few labels for a reference (fix round 1, M3) ---------------------------------------------
+
+def _subset(resp, labels):
+    return resp.model_copy(update={"results": {lb: resp.results[lb] for lb in labels}})
+
+
+def test_two_disagreeing_labels_use_neutral_reference_features(rnd):
+    spec, resp, meta = rnd
+    ok = F.usable(spec, resp.results)
+    ctl = next(lb for lb in _labels(meta, role="control") if lb in ok)
+    swap = next(lb for lb in _labels(meta, family="sibling_swap") if lb in ok)
+    trunc = next(lb for lb in _labels(meta, family="truncate_context") if lb in ok)
+    c = load_coeffs()
+    ps = []
+    for partner in (swap, trunc):
+        sub = _subset(resp, [ctl, partner])
+        feats = F.round_features(spec, sub.results)
+        for lb in (ctl, partner):
+            for name in F.REFERENCE_FEATURES:
+                assert feats[lb][name] is None
+        v = score_round(spec, sub, c)
+        assert set(v.p) == {ctl, partner}
+        assert v.p[ctl] == p_mutated(feats[ctl], c)
+        ps.append(v.p[ctl])
+    # the control's verdict does not depend on which disagreeing peer it was paired with
+    assert ps[0] == ps[1] and ps[0] <= 0.3
+
+
+def test_single_label_gets_neutral_reference_features(rnd):
+    spec, resp, meta = rnd
+    ok = F.usable(spec, resp.results)
+    ctl = next(lb for lb in _labels(meta, role="control") if lb in ok)
+    sub = _subset(resp, [ctl])
+    feats = F.round_features(spec, sub.results)
+    assert all(feats[ctl][n] is None for n in F.REFERENCE_FEATURES)
+    v = score_round(spec, sub, load_coeffs())
+    assert set(v.p) == {ctl} and math.isfinite(v.p[ctl])

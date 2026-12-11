@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     round_seconds: int = Field(300, gt=0, validation_alias=AliasChoices("QS_ROUND_SECONDS"))
     public_ip: Optional[str] = Field(None, validation_alias=AliasChoices("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=AliasChoices("QS_PORT"))
+    # miner: file holding the persistent reference-suite secret (created on first start, 0600)
+    reference_secret_path: Optional[str] = Field(
+        None, validation_alias=AliasChoices("QS_REFERENCE_SECRET_PATH")
+    )
 
 
 def _example_values() -> set[str]:

@@ -2,9 +2,15 @@
 
 Every feature is "bigger = more suspicious". Logprob features return None when the data they
 need is missing (no logprobs, or no position where the logprobs are trustworthy); the combiner
-then substitutes a neutral value (see reference.py).
+then substitutes a neutral value (see reference.py). With fewer than MIN_LABELS usable labels
+the reference choice is meaningless (2 disagreeing labels: who is the reference?), so the
+reference-relative features (lp_div, lp_div_max, text_div) are None, i.e. neutral, for all.
 
-A logprob position is *valid* when the generated token appears in its own returned top-5 list
+Returned logprobs are untrusted input. Finite values are clamped to [LP_FLOOR, 0] (a logprob
+above 0 is impossible; clamping keeps exp() bounded); non-finite entries (nan, +-inf) are
+dropped from their list, and a list left empty makes the position invalid.
+
+A logprob position is *valid* when the generated token appears in its own (cleaned) top-5 list
 and that list is not an exact copy of the previous position's list. Some providers return stale
 lists (one fp8 provider repeats the previous list for speculatively accepted tokens); those
 positions say nothing about the distribution and are skipped everywhere.
@@ -34,6 +40,8 @@ FEATURES = (
     "canary_miss",  # share of canary probes whose answer lacks the canary code
 )
 LP_FEATURES = frozenset({"lp_div", "lp_div_max", "off_argmax"})
+REFERENCE_FEATURES = ("lp_div", "lp_div_max", "text_div")  # relative to the chosen reference
+MIN_LABELS = 3
 KINDS = ("canary_echo", "needle_first", "det_repeat", "ref_lp")
 LP_FLOOR = -30.0
 LOG_EPS = 1e-3
@@ -49,9 +57,13 @@ def kind(probe_id: str) -> str:
 
 
 def _lp(entries: list[tuple[str, float]]) -> dict[str, float]:
+    """Cleaned top-k list: finite values clamped to [LP_FLOOR, 0], non-finite entries dropped."""
     out: dict[str, float] = {}
     for tok, lp in entries:
-        lp = max(float(lp), LP_FLOOR) if math.isfinite(lp) else LP_FLOOR
+        lp = float(lp)
+        if not math.isfinite(lp):
+            continue
+        lp = min(0.0, max(lp, LP_FLOOR))
         out[tok] = max(out.get(tok, LP_FLOOR), lp)
     return out
 
@@ -61,16 +73,19 @@ def _valid(r: ProbeResult, j: int) -> bool:
         return False
     if j > 0 and r.logprobs[j] == r.logprobs[j - 1]:  # stale copy of the previous list
         return False
-    return any(t == r.tokens[j] for t, _ in r.logprobs[j])
+    return r.tokens[j] in _lp(r.logprobs[j])
 
 
 def jeffreys(a: list[tuple[str, float]], b: list[tuple[str, float]]) -> float:
     """Symmetric KL over the union of two top-k lists. A token missing from one list gets that
-    list's smallest logprob (an upper bound on its true value), so the estimate is conservative."""
+    list's smallest logprob (an upper bound on its true value), so the estimate is conservative.
+    A list with no usable entry carries no evidence: 0."""
     da, db = _lp(a), _lp(b)
+    if not da or not db:
+        return 0.0
     fa, fb = min(da.values()), min(db.values())
     total = 0.0
-    for t in da.keys() | db.keys():
+    for t in sorted(da.keys() | db.keys()):  # fixed order: bit-identical across processes
         la, lb = da.get(t, fa), db.get(t, fb)
         total += (math.exp(la) - math.exp(lb)) * (la - lb)
     return total
@@ -177,4 +192,8 @@ def round_features(spec: SuiteSpec, results: dict[str, list]) -> dict[str, dict[
     if not ok:
         return {}
     ref = ok[choose_reference(spec, ok)]
-    return {lb: label_features(spec, rs, ref) for lb, rs in ok.items()}
+    feats = {lb: label_features(spec, rs, ref) for lb, rs in ok.items()}
+    if len(ok) < MIN_LABELS:
+        for f in feats.values():
+            f.update(dict.fromkeys(REFERENCE_FEATURES))
+    return feats

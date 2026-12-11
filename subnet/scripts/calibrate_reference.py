@@ -8,11 +8,14 @@ make_plan with the 5 documented families only (the withheld family stays a blind
 reference suite against all 20 endpoints. Plants go through family.call, targets and controls
 through plain chat. Cumulative cost_usd is checked before every call: at >= --budget (default
 $1.00) no new call starts and the unfinished round is discarded; CreditExhausted stops the same
-way. Endpoint errors and persistent 429s are recorded as Unavailable.
+way. The check does not count calls already in flight (at most CONCURRENCY = 8, each well under
+$0.001 here), so the final total can pass the budget by that much. Endpoint errors and persistent 429s are recorded as Unavailable.
 
 Fit: plants = 1, controls = 0 (targets excluded), sample weight 3 on controls to mirror the
 scoring rule's false-accusation weight, standardized features, L2-penalized logistic regression
-(Newton steps, pure Python). The L2 strength is picked by leave-one-round-out weighted Brier.
+(Newton steps, pure Python). The L2 strength is picked by leave-one-round-out weighted Brier,
+and the reported LORO metrics come from that same LORO run, so they are slightly optimistic
+(no nested CV).
 Writes quantsnare/miner/reference_coeffs.json and tests/fixtures/responses_round.json.
 """
 

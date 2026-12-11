@@ -13,15 +13,24 @@ instance secret and the round id; ids are stable so results map back by position
 
 P(mutated) = logistic(bias + sum_k w_k * (x_k - mean_k) / scale_k) over features.FEATURES, with
 coefficients fitted by scripts/calibrate_reference.py into reference_coeffs.json. A logprob
-feature that cannot be computed (no logprobs) takes its `neutral` value: the median of that
-feature over clean calibration controls, i.e. the check reads as "a typical clean endpoint" and
-never accuses on its own. verdicts() is a pure function of the stored suite and the responses.
+feature that cannot be computed (no logprobs; or, for the reference-relative features, fewer than
+3 usable labels) takes its `neutral` value: the median of that feature over clean calibration
+controls, i.e. the check reads as "a typical clean endpoint" and never accuses on its own.
+verdicts() is a pure function of the stored suite and the responses.
+
+The suite secret must survive restarts and be shared by every worker answering /responses: a
+different secret rebuilds a different suite and every canary/needle code would mismatch. Load
+it with load_reference_secret(path) (created once, 0600). Safety net: when at least
+MISMATCH_SHARE of the usable labels miss every canary and needle code, the responses cannot
+belong to this suite, so score_round returns no verdicts (and logs a warning) instead of
+accusing everyone.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import random
@@ -37,6 +46,10 @@ from . import features as F
 FLAG_P = 0.6
 COEFFS_PATH = Path(__file__).with_name("reference_coeffs.json")
 MAX_REMEMBERED = 64
+SECRET_BYTES = 32
+MISMATCH_SHARE = 0.8
+
+log = logging.getLogger("quantsnare.miner.reference")
 
 _WORDS = ("velvet", "harbor", "cobalt", "lantern", "meadow", "quartz", "falcon", "ember", "tundra",
           "orchid", "saffron", "glacier", "willow", "copper", "nimbus", "juniper", "basalt", "marble",
@@ -156,15 +169,42 @@ def p_mutated(feats: dict[str, float | None], c: Coeffs) -> float:
 
 def score_round(spec: SuiteSpec, responses: EndpointResponses, c: Coeffs) -> Verdicts:
     feats = F.round_features(spec, responses.results)
+    missed_all = sum(f["needle_miss"] == 1.0 and f["canary_miss"] == 1.0 for f in feats.values())
+    if feats and missed_all >= MISMATCH_SHARE * len(feats):
+        log.warning("round %s: %d/%d labels miss every canary and needle code; suite mismatch "
+                    "(lost or rotated secret?), returning no verdicts", responses.round_id,
+                    missed_all, len(feats))
+        return Verdicts(round_id=responses.round_id, p={})
     return Verdicts(round_id=responses.round_id, p={lb: p_mutated(f, c) for lb, f in sorted(feats.items())})
 
 
-class ReferenceStrategy:
-    """MinerStrategy. `seed` is the instance secret (random by default) that makes each round's
-    probes unpredictable to anyone else."""
+def load_reference_secret(path: str | os.PathLike) -> bytes:
+    """The miner's persistent suite secret. Created once (os.urandom, mode 0600 where the OS
+    supports it) when the file is missing; refuses an empty or short file. Never logged."""
+    p = Path(path)
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        except FileExistsError:
+            pass  # another process created it first: use theirs
+        else:
+            with os.fdopen(fd, "wb") as f:
+                f.write(os.urandom(SECRET_BYTES))
+    data = p.read_bytes()
+    if len(data) < SECRET_BYTES:
+        raise ValueError(f"reference secret at {p} has {len(data)} bytes; need at least {SECRET_BYTES}")
+    return data
 
-    def __init__(self, seed: bytes | None = None, coeffs: Coeffs | None = None):
-        self._seed = seed if seed is not None else os.urandom(32)
+
+class ReferenceStrategy:
+    """MinerStrategy. `secret` (>= 32 bytes, from load_reference_secret) makes each round's probes
+    unpredictable to anyone else; it must be the same across restarts and workers."""
+
+    def __init__(self, secret: bytes, coeffs: Coeffs | None = None):
+        if len(secret) < SECRET_BYTES:
+            raise ValueError(f"reference secret must be at least {SECRET_BYTES} bytes")
+        self._seed = secret
         self._coeffs = coeffs  # None: the committed reference_coeffs.json, loaded on first use
         self._suites: OrderedDict[int, SuiteSpec] = OrderedDict()
 
