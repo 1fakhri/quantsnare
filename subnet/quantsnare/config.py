@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -99,6 +100,19 @@ def _example_values() -> set[str]:
     return values
 
 
+_LOCAL_HTTP_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _check_revalidate_url(url: str) -> None:
+    """https only; plain http only for a local web dev server."""
+    parsed = urlparse(url.strip())
+    ok = bool(parsed.hostname) and (
+        parsed.scheme == "https"
+        or (parsed.scheme == "http" and parsed.hostname in _LOCAL_HTTP_HOSTS))
+    if not ok:
+        raise ConfigError("QS_WEB_REVALIDATE_URL must be an https URL (http only for localhost)")
+
+
 def load_settings(role: Role) -> Settings:
     """Load settings and validate the secrets `role` needs. Never echoes secret values."""
     if role not in REQUIRED_SECRETS:
@@ -107,6 +121,7 @@ def load_settings(role: Role) -> Settings:
     examples = _example_values()
     required = dict(REQUIRED_SECRETS[role])
     if role == "validator" and settings.web_revalidate_url:
+        _check_revalidate_url(settings.web_revalidate_url)
         required["revalidate_secret"] = "QS_REVALIDATE_SECRET"
     for field, env_name in required.items():
         value = getattr(settings, field)

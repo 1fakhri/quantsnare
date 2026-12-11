@@ -11,28 +11,33 @@ Raw HTTP, matching what the official `@vercel/blob` SDK (2.9.0) sends:
 Reads go to the public store URL (BLOB_BASE_URL/<pathname>), no token.
 
 Write budget (hard requirement: the Hobby plan allows 2,000 advanced operations per 30 days and
-locks the store for 30 days past that). A normal round makes exactly 4 PUTs:
-  1. rounds/<id>.json   pre-reveal, once the sealed hashes are in (status "sealed")
-  2. rounds/<id>.json   the full reveal
-  3. index.json
+locks the store for 30 days past that). A normal round makes exactly 4 PUTs (Task 11 ruling B):
+  1. index.json         at seal time, once the sealed hashes are in: the round's entry is
+                        "sealed" and embeds its sealed details (SEALED_ENTRY_KEYS)
+  2. rounds/<id>.json   the full reveal (the only write of a round document)
+  3. index.json         the round's entry becomes "revealed" (sealed details dropped)
   4. verdicts/latest.json
 start_round / record_plan_commit / record_incentive / abort_round only change memory. A round
-aborted for credit writes 2 (its round doc marked paused_credit, and index.json). Every HTTP attempt
-(retries included) is charged to a rolling 30-day WriteBudget; past its cap, writes raise
-BlobBudgetExhausted and nothing is sent. No list or delete calls are made by the round loop.
+aborted for credit writes 1 (index.json). Every HTTP attempt (retries included) is charged to a
+rolling 30-day WriteBudget; past its cap, writes raise BlobBudgetExhausted and nothing is sent.
+No list or delete calls are made by the round loop.
 
-Documents (see build/spec.md "Data model" and the Task 10 rulings):
-  rounds/<id>.json      before reveal: exactly PRE_REVEAL_KEYS (writer invariant: no provider,
-                        role, family or params); at reveal overwritten with the full reveal
+Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
+  rounds/<id>.json      written only at reveal: PRE_REVEAL_KEYS + the full reveal
   index.json            status, headline (latest round with valid verdicts), last 50 rounds
                         (newest first), incentive per kind
                         rounds[].status is one of:
-                          sealed         plan committed, verdicts not yet revealed (in progress)
+                          sealed         plan committed and verdicts sealed, not yet revealed
+                                         (in progress). The entry embeds plan_hash,
+                                         plan_commit_block, reveal_drand_round, validator_ss58,
+                                         labels and sealed_sha256. Writer invariant: never a
+                                         provider, role, family or params.
                           revealed       the full reveal document was written
                           paused_credit  aborted unscored: OpenRouter credit ran out
                           failed         aborted by any other error, or its reveal document
-                                         could not be written; rounds/<id>.json, if present,
-                                         still holds the pre-reveal ("sealed") version
+                                         could not be written; no round document exists. A
+                                         sealed entry left by a previous process is marked
+                                         failed on load (rounds are never resumed).
                         A round whose sealed verdicts all failed to open has headline null and
                         "no_valid_verdicts": true (doc and entry), never a "caught 0%".
                         incentive[kind] = [{round_id, value}]: chain incentive summed per kind,
@@ -41,10 +46,10 @@ Documents (see build/spec.md "Data model" and the Task 10 rulings):
   verdicts/latest.json  {payload_json, signature_hex, validator_ss58}: the signed buyer list
 The read-write token is never logged and never appears in an exception message.
 
-Web revalidate ping: after a round's PUTs (reveal_round, or set_status), when a revalidate URL is
-configured, one best-effort POST {revalidate_url} {"round_id": id} with header
-x-revalidate-secret, a 5 s timeout and no retry. A failure is a WARNING, never raised, and the
-ping is never charged to the Blob write budget (it is not a Blob call).
+Web revalidate ping: after each publishing step (the seal-time index, the reveal, set_status), when
+a revalidate URL is configured, one best-effort POST {revalidate_url} {"round_id": id} with header
+x-revalidate-secret, a hard 5 s cap (asyncio.timeout) and no retry. Any failure is a WARNING, never
+raised, and the ping is never charged to the Blob write budget (it is not a Blob call).
 """
 
 from __future__ import annotations
@@ -77,6 +82,9 @@ FLAG_P, CLEAN_P = 0.6, 0.3
 
 PRE_REVEAL_KEYS = ("id", "network", "netuid", "validator_ss58", "started_at", "plan_hash",
                    "plan_commit_block", "reveal_drand_round", "status", "labels", "sealed_sha256")
+# What a "sealed" index entry embeds beyond {id, status, started_at}.
+SEALED_ENTRY_KEYS = ("plan_hash", "plan_commit_block", "reveal_drand_round", "validator_ss58",
+                     "labels", "sealed_sha256")
 LOCAL_HOSTS = {"chain", "localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"}
 
 
@@ -271,8 +279,11 @@ class Store:
             return
         try:
             index = resp.json()
-            self._rounds = [r for r in index.get("rounds", [])
-                            if isinstance(r, dict) and type(r.get("id")) is int][:MAX_ROUNDS]
+            self._rounds = [
+                {"id": r["id"], "status": "failed", "started_at": r.get("started_at")}
+                if r.get("status") == "sealed" else r  # a previous run's round: never resumed
+                for r in index.get("rounds", [])
+                if isinstance(r, dict) and type(r.get("id")) is int][:MAX_ROUNDS]
             self._incentive = {k: list(v) for k, v in (index.get("incentive") or {}).items()
                                if isinstance(v, list)}
             self._headline = index.get("headline")
@@ -287,17 +298,15 @@ class Store:
             return
         body = {} if round_id is None else {"round_id": round_id}
         try:
-            resp = await self._http.post(self._revalidate_url, json=body, timeout=PING_TIMEOUT_S,
-                                         headers={"x-revalidate-secret": self._revalidate_secret})
-        except httpx.HTTPError as exc:
+            async with asyncio.timeout(PING_TIMEOUT_S):
+                resp = await self._http.post(
+                    self._revalidate_url, json=body, timeout=PING_TIMEOUT_S,
+                    headers={"x-revalidate-secret": self._revalidate_secret})
+        except Exception as exc:  # best effort; CancelledError (BaseException) still propagates
             log.warning("web revalidate ping failed: %s", type(exc).__name__)
             return
         if resp.status_code >= 300:
             log.warning("web revalidate ping failed: HTTP %s", resp.status_code)
-
-    async def _put_round(self) -> None:
-        assert self._doc is not None
-        await self._blob.put_json(f"rounds/{self._doc['id']}.json", self._doc)
 
     async def _put_index(self) -> None:
         index = {
@@ -342,10 +351,16 @@ class Store:
                          "started_at": self._doc["started_at"]})
 
     async def record_sealed(self, sealed: Mapping[str, str]) -> None:
-        """sha256 of each miner's ciphertext: the one pre-reveal write (before the reveal round)."""
+        """sha256 of each miner's ciphertext: the one pre-reveal write (before the reveal round).
+        It is an index.json write whose round entry embeds the sealed details; the round
+        document itself is written only at reveal."""
         assert self._doc is not None, "start_round first"
         self._doc["sealed_sha256"].update(sealed)
-        await self._put_round()
+        doc = self._doc
+        self._set_entry({"id": doc["id"], "status": "sealed", "started_at": doc["started_at"],
+                         **{k: doc[k] for k in SEALED_ENTRY_KEYS}})
+        await self._put_index()
+        await self._ping_web(doc["id"])
 
     def record_incentive(self, round_id: int, by_kind: Mapping[str, float]) -> None:
         """Stage chain incentive per miner kind for `round_id` (read lagged, at the start of the
@@ -424,13 +439,12 @@ class Store:
         await self._ping_web(plan.round_id)
 
     async def set_status(self, status: str) -> None:
-        """`paused_credit` also marks the current unrevealed round (same pre-reveal keys)."""
+        """`paused_credit` also marks the current unrevealed round's index entry (one index write;
+        no round document is written for it)."""
         self._status = status
         if status == "paused_credit" and self._doc and self._doc["status"] == "sealed":
             self._doc["status"] = "paused_credit"
             self._set_entry({"id": self._doc["id"], "status": "paused_credit",
                              "started_at": self._doc["started_at"]})
-            if self._doc["plan_hash"] is not None:
-                await self._put_round()
         await self._put_index()
         await self._ping_web(self._doc["id"] if self._doc else None)

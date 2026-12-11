@@ -107,3 +107,24 @@ def test_revalidate_ping_settings(monkeypatch):
     s = load_settings("validator")
     assert s.web_revalidate_url == "https://qs.example/api/revalidate"
     assert s.revalidate_secret == "x" * 64
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("https://quantsnare.vercel.app/api/revalidate", True),
+    ("http://localhost:3000/api/revalidate", True),
+    ("http://127.0.0.1:3000/api/revalidate", True),
+    ("http://quantsnare.vercel.app/api/revalidate", False),
+    ("ftp://quantsnare.vercel.app/api/revalidate", False),
+    ("https://", False),
+    ("not a url", False),
+])
+def test_revalidate_url_must_be_https_except_localhost(monkeypatch, url, ok):
+    for k, v in GOOD.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("QS_REVALIDATE_SECRET", "x" * 64)
+    monkeypatch.setenv("QS_WEB_REVALIDATE_URL", url)
+    if ok:
+        assert load_settings("validator").web_revalidate_url == url
+    else:
+        with pytest.raises(ConfigError, match="QS_WEB_REVALIDATE_URL"):
+            load_settings("validator")

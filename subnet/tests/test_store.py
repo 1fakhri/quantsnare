@@ -1,10 +1,12 @@
 """Vercel Blob writer: request shape (as @vercel/blob sends it), document schemas, writer
 invariant, signed buyer list. Every HTTP call goes to an httpx.MockTransport."""
 
+import asyncio
 import hashlib
 import json
 import logging
 import random
+import re
 
 import bittensor as bt
 import httpx
@@ -81,6 +83,24 @@ def wallet(tmp_path):
 
 PRE_KEYS = {"id", "network", "netuid", "validator_ss58", "started_at", "plan_hash",
             "plan_commit_block", "reveal_drand_round", "status", "labels", "sealed_sha256"}
+SEALED_ENTRY_KEYS = {"id", "status", "started_at", "plan_hash", "plan_commit_block",
+                     "reveal_drand_round", "validator_ss58", "labels", "sealed_sha256"}
+
+
+def forbidden_words():
+    words = {p.slug for p in REGISTRY} | {p.name for p in REGISTRY}
+    words |= {"target", "control", "plant", "params", "family", "role", "provider"}
+    words |= {f.name for f in load_families(include_withheld=True)}
+    return words
+
+
+def assert_no_plan_secrets(body):
+    """Whole-token match: a slug, name, role or family word may not appear anywhere. Key names
+    like the headline's "n_controls" are not the word "control"."""
+    text = json.dumps(body)
+    for word in forbidden_words():
+        pattern = rf"(?<![A-Za-z0-9_]){re.escape(word)}(?![A-Za-z0-9_])"
+        assert not re.search(pattern, text), f"{word!r} leaked into a pre-reveal write"
 
 
 async def run_pre_reveal(store, plan):
@@ -95,7 +115,7 @@ async def test_put_matches_vercel_blob_sdk(blob):
     await run_pre_reveal(store, plan)
     req, _ = blob.puts[0]
     assert req.method == "PUT"
-    assert str(req.url) == "https://vercel.com/api/blob/?pathname=rounds%2F7.json"
+    assert str(req.url) == "https://vercel.com/api/blob/?pathname=index.json"
     h = req.headers
     assert h["authorization"] == f"Bearer {TOKEN}"
     assert h["x-api-version"] == st.API_VERSION
@@ -107,28 +127,48 @@ async def test_put_matches_vercel_blob_sdk(blob):
     assert h["x-vercel-blob-store-id"] == "STOREID123"
 
 
-async def test_pre_reveal_doc_has_no_secrets(blob):
+async def test_seal_time_write_is_the_index_and_carries_no_secrets(blob):
+    """Ruling B: the one pre-reveal write is index.json; the round's sealed details live in its
+    index entry; rounds/<id>.json does not exist before the reveal."""
     store = make_store(blob)
     plan = a_plan()
     await run_pre_reveal(store, plan)
-    assert blob.puts, "nothing was written"
-    forbidden = {p.slug for p in REGISTRY} | {p.name for p in REGISTRY}
-    forbidden |= {"target", "control", "plant", "params", "family", "role", "provider"}
-    forbidden |= {f.name for f in load_families(include_withheld=True)}
+    assert [r.url.params["pathname"] for r, _ in blob.puts] == ["index.json"]
+    assert "rounds/7.json" not in blob.docs
     for _req, body in blob.puts:
-        text = json.dumps(body)
-        for word in forbidden:
-            assert word not in text, f"{word!r} leaked into a pre-reveal write"
-    doc = blob.doc("rounds/7.json")
-    assert set(doc) == PRE_KEYS
-    assert doc["status"] == "sealed"
-    assert doc["plan_hash"] == plan_hash(plan) and doc["plan_commit_block"] == 42
-    assert doc["reveal_drand_round"] == 123456
-    assert doc["labels"] == [f"ep-{i:02d}" for i in range(1, 21)]
-    assert doc["sealed_sha256"] == {"5MinerA": "ab" * 32, "5MinerB": "cd" * 32}
-    assert doc["validator_ss58"] == "5Validator" and doc["netuid"] == 2
-    # exactly one pre-reveal write; the index is only written at reveal
-    assert [r.url.params["pathname"] for r, _ in blob.puts] == ["rounds/7.json"]
+        assert_no_plan_secrets(body)
+    index = blob.doc("index.json")
+    entry = index["rounds"][0]
+    assert set(entry) == SEALED_ENTRY_KEYS
+    assert entry["status"] == "sealed" and entry["id"] == 7
+    assert entry["plan_hash"] == plan_hash(plan) and entry["plan_commit_block"] == 42
+    assert entry["reveal_drand_round"] == 123456
+    assert entry["labels"] == [f"ep-{i:02d}" for i in range(1, 21)]
+    assert entry["sealed_sha256"] == {"5MinerA": "ab" * 32, "5MinerB": "cd" * 32}
+    assert entry["validator_ss58"] == "5Validator" and index["netuid"] == 2
+
+
+async def test_seal_time_index_after_a_revealed_round_carries_no_secrets(blob, wallet):
+    """The seal-time index also holds earlier revealed entries (headline numbers only)."""
+    store = make_store(blob)
+    first = a_plan(1)
+    await run_pre_reveal(store, first)
+    await reveal(store, first, wallet)
+    second = a_plan(2)
+    await run_pre_reveal(store, second)
+    req, body = blob.puts[-1]
+    assert req.url.params["pathname"] == "index.json"
+    assert_no_plan_secrets(body)
+    assert [(r["id"], r["status"]) for r in body["rounds"]] == [(2, "sealed"), (1, "revealed")]
+    assert set(body["rounds"][1]) == {"id", "status", "started_at", "headline", "cost_usd"}
+
+
+def test_word_check_catches_a_real_leak():
+    with pytest.raises(AssertionError):
+        assert_no_plan_secrets({"rounds": [{"labels": ["together/fp8"]}]})
+    with pytest.raises(AssertionError):
+        assert_no_plan_secrets({"x": "control"})
+    assert_no_plan_secrets({"headline": {"n_controls": 5}})
 
 
 async def test_a_round_makes_four_puts(blob, wallet):
@@ -137,7 +177,7 @@ async def test_a_round_makes_four_puts(blob, wallet):
     await run_pre_reveal(store, plan)
     await reveal(store, plan, wallet)
     assert [r.url.params["pathname"] for r, _ in blob.puts] == [
-        "rounds/7.json", "rounds/7.json", "index.json", "verdicts/latest.json"]
+        "index.json", "rounds/7.json", "index.json", "verdicts/latest.json"]
 
 
 async def reveal(store, plan, wallet):
@@ -206,18 +246,34 @@ async def test_index_running_on_public_network(blob, wallet):
     assert blob.doc("index.json")["status"] == "running"
 
 
-async def test_paused_credit_writes_round_and_index_only(blob):
+async def test_paused_credit_writes_the_index_only(blob):
     store = make_store(blob)
     plan = a_plan()
     store.start_round(plan.round_id, [e.label for e in plan.endpoints], 123456)
     store.record_plan_commit(plan_hash(plan), 42)
     await store.set_status("paused_credit")
-    assert len(blob.puts) == 2
+    assert [r.url.params["pathname"] for r, _ in blob.puts] == ["index.json"]
     index = blob.doc("index.json")
     assert index["status"] == "paused_credit"
-    assert index["rounds"][0]["status"] == "paused_credit"
-    assert blob.doc("rounds/7.json")["status"] == "paused_credit"
-    assert set(blob.doc("rounds/7.json")) == PRE_KEYS
+    assert index["rounds"][0] == {"id": 7, "status": "paused_credit",
+                                  "started_at": index["rounds"][0]["started_at"]}
+    assert "rounds/7.json" not in blob.docs  # round documents are written only at reveal
+
+
+async def test_load_marks_a_previous_runs_sealed_round_failed(blob, wallet):
+    """A restart never resumes a round: a sealed entry left by the previous process becomes
+    "failed" (its sealed details dropped), published with the next index write."""
+    store = make_store(blob)
+    plan = a_plan(5)
+    await run_pre_reveal(store, plan)
+    again = make_store(blob)
+    await again.load()
+    assert again._rounds[0] == {"id": 5, "status": "failed",
+                                "started_at": again._rounds[0]["started_at"]}
+    nxt = a_plan(6)
+    await run_pre_reveal(again, nxt)
+    rounds = blob.doc("index.json")["rounds"]
+    assert [(r["id"], r["status"]) for r in rounds] == [(6, "sealed"), (5, "failed")]
 
 
 async def test_index_keeps_last_50_newest_first_and_survives_restart(blob, wallet):
@@ -356,11 +412,10 @@ async def test_failed_round_is_marked_failed_with_no_extra_write(blob, wallet):
 
 
 class FailRoundReveal(FakeBlob):
-    """Refuses the second write of rounds/<id>.json (the reveal) with a 403."""
+    """Refuses every write of rounds/<id>.json (written only at the reveal) with a 403."""
 
     def handler(self, req):
-        if req.method == "PUT" and req.url.params["pathname"].startswith("rounds/") and any(
-                r.url.params["pathname"] == req.url.params["pathname"] for r, _ in self.puts):
+        if req.method == "PUT" and req.url.params["pathname"].startswith("rounds/"):
             return httpx.Response(403, json={"error": {"code": "forbidden"}})
         return super().handler(req)
 
@@ -372,7 +427,8 @@ async def test_reveal_write_failure_never_advertises_revealed(wallet):
     await run_pre_reveal(store, plan)
     with pytest.raises(st.StoreError):
         await reveal(store, plan, wallet)
-    assert [r.url.params["pathname"] for r, _ in blob.puts] == ["rounds/1.json"]  # no index
+    # only the seal-time index: no index ever advertised the round as revealed
+    assert [r.url.params["pathname"] for r, _ in blob.puts] == ["index.json"]
     assert store._rounds[0] == {"id": 1, "status": "failed",
                                 "started_at": store._rounds[0]["started_at"]}
     second = a_plan(2)
@@ -381,7 +437,7 @@ async def test_reveal_write_failure_never_advertises_revealed(wallet):
     await store.set_status("paused_credit")  # the next index write carries the failed entry
     rounds = blob.doc("index.json")["rounds"]
     assert [(r["id"], r["status"]) for r in rounds] == [(2, "paused_credit"), (1, "failed")]
-    assert blob.doc("rounds/1.json")["status"] == "sealed"
+    assert "rounds/1.json" not in blob.docs
 
 
 async def test_round_with_no_valid_verdicts_has_null_headline(blob, wallet):
@@ -448,14 +504,14 @@ async def test_reveal_pings_web_revalidate_after_its_puts(wallet):
     plan = a_plan()
     await run_pre_reveal(store, plan)
     await reveal(store, plan, wallet)
-    assert blob.order == ["rounds/7.json", "rounds/7.json", "index.json",
+    # Ruling B: a ping after the seal-time index write, and one after the reveal's three PUTs
+    assert blob.order == ["index.json", "ping", "rounds/7.json", "index.json",
                           "verdicts/latest.json", "ping"]
-    (req,) = blob.pings
-    assert req.method == "POST" and str(req.url) == WEB
-    assert req.headers["x-revalidate-secret"] == PING_SECRET
-    assert json.loads(req.content) == {"round_id": 7}
-    assert req.extensions["timeout"]["read"] == 5.0
-    assert budget.used() == 4  # the ping is never charged as a Blob write
+    for req in blob.pings:
+        assert req.method == "POST" and str(req.url) == WEB
+        assert req.headers["x-revalidate-secret"] == PING_SECRET
+        assert json.loads(req.content) == {"round_id": 7}
+    assert budget.used() == 4  # pings are never charged as Blob writes
 
 
 async def test_paused_status_pings_web_revalidate():
@@ -465,12 +521,14 @@ async def test_paused_status_pings_web_revalidate():
     store.start_round(3, [e.label for e in plan.endpoints], 1)
     store.record_plan_commit("00" * 32, 9)
     await store.set_status("paused_credit")
-    assert blob.order == ["rounds/3.json", "index.json", "ping"]
+    assert blob.order == ["index.json", "ping"]
     assert json.loads(blob.pings[0].content) == {"round_id": 3}
 
 
 @pytest.mark.parametrize("blob_kw", [{"ping_status": 500},
-                                     {"ping_error": httpx.ConnectTimeout("slow")}])
+                                     {"ping_error": httpx.ConnectTimeout("slow")},
+                                     {"ping_error": ValueError("not an httpx error")},
+                                     {"ping_error": UnicodeEncodeError("ascii", "é", 0, 1, "x")}])
 async def test_failed_ping_is_a_warning_never_raised_or_retried(wallet, caplog, blob_kw):
     blob = PingBlob(**blob_kw)
     store = make_store(blob, revalidate_url=WEB, revalidate_secret=PING_SECRET)
@@ -478,7 +536,7 @@ async def test_failed_ping_is_a_warning_never_raised_or_retried(wallet, caplog, 
     await run_pre_reveal(store, plan)
     with caplog.at_level(logging.WARNING, logger="quantsnare.store"):
         await reveal(store, plan, wallet)  # does not raise
-    assert len(blob.pings) == 1  # no retry
+    assert len(blob.pings) == 2  # one per phase (seal, reveal), never retried
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert any("revalidate" in r.getMessage() for r in warnings)
     assert all(PING_SECRET not in r.getMessage() for r in caplog.records)
@@ -491,3 +549,28 @@ async def test_no_ping_when_url_unset(wallet):
     await run_pre_reveal(store, plan)
     await reveal(store, plan, wallet)
     assert blob.pings == []
+
+
+async def test_hanging_ping_is_cut_off_by_a_hard_timeout(wallet, monkeypatch, caplog):
+    """asyncio.timeout caps the whole ping, not each httpx phase."""
+    monkeypatch.setattr(st, "PING_TIMEOUT_S", 0.05)
+
+    class Hang(PingBlob):
+        async def handler(self, req):  # an async MockTransport handler
+            if req.url.host == "quantsnare.example":
+                self.pings.append(req)
+                await asyncio.sleep(5)
+            return FakeBlob.handler(self, req)
+
+    blob = Hang()
+    http = httpx.AsyncClient(transport=httpx.MockTransport(blob.handler))
+    store = st.Store(TOKEN, network="ws://chain:9944", netuid=2, validator_ss58="5Validator",
+                     base_url=BASE, http=http, revalidate_url=WEB, revalidate_secret=PING_SECRET)
+    plan = a_plan()
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    with caplog.at_level(logging.WARNING, logger="quantsnare.store"):
+        await run_pre_reveal(store, plan)
+    assert loop.time() - t0 < 1.0
+    assert len(blob.pings) == 1
+    assert any("revalidate" in r.getMessage() for r in caplog.records)

@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import random
+import re
 import time
 
 import bittensor as bt
@@ -324,8 +325,10 @@ async def test_credit_exhausted_pauses(tmp_path, wallet):
     out = await env.validator.run_round()
     assert out.status == "paused_credit"
     assert env.chain.weights == []
-    assert env.blob.doc("index.json")["status"] == "paused_credit"
-    assert env.blob.doc(f"rounds/{out.round_id}.json")["status"] == "paused_credit"
+    index = env.blob.doc("index.json")
+    assert index["status"] == "paused_credit"
+    assert index["rounds"][0]["status"] == "paused_credit"
+    assert f"rounds/{out.round_id}.json" not in env.blob.docs  # written only at reveal
     assert not any(e[0] == "open" for e in env.events)
 
     env2 = Env(tmp_path / "b", wallet, [FakeMiner(hk(1))], credit_after=0, round_seconds=1)
@@ -401,13 +404,18 @@ async def test_sealed_hashes_published_before_opening(tmp_path, wallet):
     out = await env.validator.run_round()
     rid = out.round_id
     first_open = next(i for i, e in enumerate(env.events) if e[0] == "open")
-    sealed_puts = [i for i, e in enumerate(env.events) if e == ("put", f"rounds/{rid}.json")]
-    assert len(sealed_puts) == 2 and sealed_puts[0] < first_open < sealed_puts[1]
-    doc = env.blob.doc(f"rounds/{rid}.json")
+    index_puts = [i for i, e in enumerate(env.events) if e == ("put", "index.json")]
+    round_puts = [i for i, e in enumerate(env.events) if e == ("put", f"rounds/{rid}.json")]
+    # Ruling B: the sealed hashes go out in the seal-time index; the round doc only at reveal
+    assert index_puts[0] < first_open < round_puts[0] and len(round_puts) == 1
+    sealed_entry = env.blob.puts[0][1]["rounds"][0]
+    assert sealed_entry["id"] == rid and sealed_entry["status"] == "sealed"
     opened = {e[1] for e in env.events if e[0] == "open"}
-    assert set(doc["sealed_sha256"]) == {hk(1), hk(2)}
-    assert set(doc["sealed_sha256"].values()) == {
+    assert set(sealed_entry["sealed_sha256"]) == {hk(1), hk(2)}
+    assert set(sealed_entry["sealed_sha256"].values()) == {
         hashlib.sha256(bytes.fromhex(h)).hexdigest() for h in opened}
+    doc = env.blob.doc(f"rounds/{rid}.json")
+    assert doc["sealed_sha256"] == sealed_entry["sealed_sha256"]
 
 
 async def test_reveal_round_future_and_bounded(tmp_path, wallet):
@@ -473,7 +481,7 @@ async def test_a_round_makes_at_most_four_puts(tmp_path, wallet):
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))])
     out = await env.validator.run_round()
     rid = out.round_id
-    assert blob_puts(env) == [f"rounds/{rid}.json", f"rounds/{rid}.json", "index.json",
+    assert blob_puts(env) == ["index.json", f"rounds/{rid}.json", "index.json",
                               "verdicts/latest.json"]
     env2 = Env(tmp_path / "credit", wallet, [FakeMiner(hk(1))], credit_after=2)
     await env2.validator.run_round()
@@ -484,7 +492,7 @@ async def test_blob_cap_skips_writes_and_round_completes(tmp_path, wallet, caplo
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], blob_cap=2)
     out = await env.validator.run_round()
     assert out.status == "revealed" and out.weights_set
-    assert len(env.blob.puts) == 2  # sealed doc and revealed doc; index and verdicts skipped
+    assert blob_puts(env) == ["index.json", "rounds/1.json"]  # reveal index + verdicts skipped
     assert "BLOB WRITE BUDGET EXHAUSTED" in caplog.text
     assert any(r.levelname == "ERROR" for r in caplog.records)
     out2 = await env.validator.run_round()  # the loop keeps running with zero budget left
@@ -619,16 +627,15 @@ async def test_failed_reveal_write_marks_round_failed(tmp_path, wallet):
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
     orig = env.blob.handler
 
-    def refuse_reveal(req):
-        if req.method == "PUT" and req.url.params["pathname"] == "rounds/1.json" and any(
-                r.url.params["pathname"] == "rounds/1.json" for r, _ in env.blob.puts):
+    def refuse_reveal(req):  # rounds/1.json is written only at the reveal
+        if req.method == "PUT" and req.url.params["pathname"] == "rounds/1.json":
             return httpx.Response(403, json={"error": {"code": "forbidden"}})
         return orig(req)
 
     env.blob.handler = refuse_reveal
     out = await env.validator.run_round()  # Blob failures are logged; the round still scores
     assert out.weights_set
-    assert blob_puts(env) == ["rounds/1.json"]  # no index advertising a missing reveal
+    assert blob_puts(env) == ["index.json"]  # seal-time only: no index advertising a reveal
     env.blob.handler = orig
     env.chain.head += 500
     await env.validator.run_round()
@@ -700,24 +707,32 @@ async def test_between_rounds_keeps_weights_alive(tmp_path, wallet):
 
 
 async def test_pre_reveal_writes_never_carry_plan_secrets(tmp_path, wallet):
-    """M1: every write before the reveal, in a full round, carries no provider slug or name,
-    role, family or params."""
+    """M1 (moved to the seal-time index write by ruling B): every write before the reveal, in
+    full rounds, carries no provider slug or name, role, family or params. The second round's
+    seal-time index also holds round 1's revealed entry."""
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2)),
                                  FakeMiner(hk(3), "undecryptable")])
-    out = await env.validator.run_round()
-    first_open = next(i for i, e in enumerate(env.events) if e[0] == "open")
-    pre = [i for i, e in enumerate(env.events) if e[0] == "put" and i < first_open]
-    assert len(pre) == 1
-    bodies = [b for _r, b in env.blob.puts][:len(pre)]
     forbidden = {p.slug for p in REGISTRY} | {p.name for p in REGISTRY}
     forbidden |= {"target", "control", "plant", "params", "family", "role", "provider"}
     forbidden |= {f.name for f in load_families(include_withheld=True)}
-    for body in bodies:
+    for n in (1, 2):
+        before = len(env.events)
+        puts_before = len(env.blob.puts)
+        out = await env.validator.run_round()
+        assert out.status == "revealed"
+        events = env.events[before:]
+        first_open = next(i for i, e in enumerate(events) if e[0] == "open")
+        pre = [e for i, e in enumerate(events) if e[0] == "put" and i < first_open]
+        assert pre == [("put", "index.json")]
+        body = env.blob.puts[puts_before][1]
         text = json.dumps(body)
         for word in forbidden:
-            assert word not in text, f"{word!r} leaked into a pre-reveal write"
-    assert bodies[0]["status"] == "sealed" and len(bodies[0]["sealed_sha256"]) == 3
-    assert out.status == "revealed"
+            pattern = rf"(?<![A-Za-z0-9_]){re.escape(word)}(?![A-Za-z0-9_])"
+            assert not re.search(pattern, text), f"{word!r} leaked into a pre-reveal write"
+        entry = body["rounds"][0]
+        assert entry["id"] == out.round_id and entry["status"] == "sealed"
+        assert len(entry["sealed_sha256"]) == 3
+        env.chain.head += 500
 
 
 async def test_verify_requires_the_documents_commit_block(tmp_path, wallet, capsys):
