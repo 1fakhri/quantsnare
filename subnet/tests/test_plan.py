@@ -110,3 +110,18 @@ def test_params_reject_non_int_str(params):
 
 def test_params_accept_safe_ints_and_strs():
     assert _ep({"a": 2**53 - 1, "b": -(2**53 - 1), "c": "x"}).params["a"] == 2**53 - 1
+
+
+class WFam(Fam):
+    withheld = True
+
+
+def test_withheld_guarantee():
+    base = [Fam("system_prompt"), Fam("sampling")]
+    for f in base:
+        f.withheld = False
+    for seed in range(50):
+        with_w = make_plan(1, REGISTRY, random.Random(seed), base + [WFam("hidden")])
+        assert any(e.family == "hidden" for e in with_w.endpoints if e.role == "plant")
+        without = make_plan(1, REGISTRY, random.Random(seed), base)
+        assert not any(e.family == "hidden" for e in without.endpoints)

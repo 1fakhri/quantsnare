@@ -72,7 +72,15 @@ def make_plan(
     eps = [ep(ref, "control")]
     eps += [ep(rng.choice(others), "control") for _ in range(N_CONTROLS - 1)]
     eps += [ep(rng.choice(others), "target") for _ in range(N_TARGETS)]
-    eps += [ep(rng.choice(others), "plant", rng.choice(families)) for _ in range(N_PLANTS)]
+    withheld = [f for f in families if getattr(f, "withheld", False)]
+    used_withheld = False
+    for i in range(N_PLANTS):
+        p = rng.choice(others)
+        fam = rng.choice(families)
+        if withheld and i == N_PLANTS - 1 and not used_withheld:
+            fam = rng.choice(withheld)  # guarantee: at least one withheld plant per round
+        used_withheld = used_withheld or fam in withheld
+        eps.append(ep(p, "plant", fam))
     rng.shuffle(eps)
     for i, e in enumerate(eps, 1):
         e.label = f"ep-{i:02d}"

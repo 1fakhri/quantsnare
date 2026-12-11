@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Awaitable, Callable, Literal, Protocol
 
 
 @dataclass(frozen=True)
@@ -21,14 +21,6 @@ class ProviderInfo:
     price_out: float = 0.0  # USD per token
 
 
-class MutationFamily(Protocol):
-    name: str
-
-    def sample_params(self, rng: random.Random) -> dict: ...
-
-    def apply(self, request: dict, params: dict) -> dict: ...
-
-
 @dataclass
 class ChatResult:
     text: str
@@ -38,3 +30,25 @@ class ChatResult:
     status: Literal["ok", "unavailable"] = "ok"
     usage_in: int = 0
     usage_out: int = 0
+
+
+# chat's signature minus api_key/prices (the validator binds those).
+ChatFn = Callable[..., Awaitable[ChatResult]]
+
+
+class MutationFamily(Protocol):
+    name: str
+    withheld: bool  # False for the documented families
+
+    def sample_params(self, rng: random.Random) -> dict[str, int | str]: ...
+
+    async def call(
+        self,
+        chat_fn: ChatFn,
+        provider_slug: str,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        params: dict[str, int | str],
+        rng: random.Random,
+    ) -> ChatResult: ...
