@@ -216,7 +216,7 @@ class Env:
 
     async def route(self, req: httpx.Request) -> httpx.Response:
         host = req.url.host
-        if host.endswith("vercel.com") or host.endswith("blob.vercel-storage.com"):
+        if host.endswith(("vercel.com", "blob.vercel-storage.com")):
             if req.method == "PUT":
                 self.events.append(("put", req.url.params["pathname"]))
             return self.blob.handler(req)

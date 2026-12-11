@@ -2,7 +2,8 @@
 
 Creates wallets under `.wallets/` (mounted at /root/.bittensor/wallets in the dev image),
 registers a subnet with Alice's funds, runs start-call, burned-registers 1 validator + N
-miner hotkeys and stakes the validator. Prints JSON:
+miner hotkeys and stakes the validator. Writes `.wallets/localnet.json` and
+`.wallets/miner_kinds.json` ({hotkey: kind}, see DEMO_KINDS). Prints JSON:
     {"netuid": ..., "validator_hotkey": ..., "miner_hotkeys": [...]}
 
     docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9
@@ -29,6 +30,14 @@ FUND_OWNER_TAO = 10_000
 FUND_VALIDATOR_TAO = 20_000
 FUND_MINERS_TAO = 100
 STAKE_TAO = 10_000
+# Demo miner kinds by hotkey index (miner-1 ...): the validator labels miners with these.
+DEMO_KINDS = ["reference", "always_clean", "copier", "lookup"] + ["sybil"] * 5
+
+
+def _write_kinds(hotkeys: list[str]) -> None:
+    """{hotkey_ss58: kind} next to localnet.json (QS_MINER_KINDS_PATH)."""
+    kinds = {hk: DEMO_KINDS[i] if i < len(DEMO_KINDS) else "sybil" for i, hk in enumerate(hotkeys)}
+    (Path(WALLET_PATH) / "miner_kinds.json").write_text(json.dumps(kinds, indent=1))
 
 
 @dataclass
@@ -90,7 +99,7 @@ async def bootstrap(miners: int, network: str) -> dict:
     miner_hks = [f"miner-{i}" for i in range(1, miners + 1)]
     owner = _ensure_wallet(OWNER, ["default"])
     validator = _ensure_wallet(VALIDATOR, ["default"])
-    miner_wallet0 = _ensure_wallet(MINERS, miner_hks)
+    _ensure_wallet(MINERS, miner_hks)
     alice_key = Keypair.create_from_uri("//Alice")
     alice = _DevWallet(coldkey=alice_key, hotkey=alice_key)
 
@@ -102,6 +111,7 @@ async def bootstrap(miners: int, network: str) -> dict:
             mg = await client.subnets.metagraph(prev["netuid"])
             if mg is not None and prev["validator_hotkey"] in mg.hotkeys:
                 _log(f"reusing netuid={prev['netuid']}")
+                _write_kinds(prev["miner_hotkeys"])
                 return prev
 
         # Fund coldkeys from Alice.
@@ -145,6 +155,7 @@ async def bootstrap(miners: int, network: str) -> dict:
         "miner_hotkeys": [_hotkey_ss58(MINERS, hk) for hk in miner_hks],
     }
     state_file.write_text(json.dumps(out))
+    _write_kinds(out["miner_hotkeys"])
     return out
 
 

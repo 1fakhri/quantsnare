@@ -3,7 +3,14 @@
 #   docker compose run --rm dev uv run pytest -q
 #   docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9
 #
-# Miners must advertise a non-loopback IP on chain: use the container's compose-network IP.
+# Local subnet (after the bootstrap; secrets come from .env or the calling shell):
+#   docker compose --profile run up -d miners      # 9 demo miners, one process, ports 8091-8099
+#   docker compose --profile run up validator      # round loop (or: run --rm validator ... --once)
+#   docker compose run --rm dev uv run quantsnare verify --round <id>
+#
+# Miners must advertise a non-loopback IP on chain: `quantsnare miners` serves its axons with the
+# container's compose-network IP. The kinds (reference, always_clean, copier, lookup, 5 sybils)
+# come from .wallets/miner_kinds.json, written by the bootstrap.
 x-subnet: &subnet
   build:
     context: ./subnet
@@ -37,19 +44,26 @@ services:
     profiles: ["run"]
     env_file: [{ path: ./.env, required: false }]
     environment:
-      QS_NETWORK: ws://chain:9944
-    command: ["uv", "run", "python", "-m", "quantsnare.cli", "validator"]
+      - QS_NETWORK=ws://chain:9944
+      - QS_WALLET_NAME=qs-validator
+      - QS_MINER_KINDS_PATH=/root/.bittensor/wallets/miner_kinds.json
+      - OPENROUTER_API_KEY
+      - BLOB_READ_WRITE_TOKEN
+      - BLOB_BASE_URL
+    command: ["uv", "run", "quantsnare", "validator"]
     depends_on: [chain]
 
-  miner-1:
+  miners:
     <<: *subnet
     profiles: ["run"]
     env_file: [{ path: ./.env, required: false }]
     environment:
-      QS_NETWORK: ws://chain:9944
-      QS_WALLET_NAME: qs-miner-1
-      QS_PORT: "8091"
-    command: ["uv", "run", "python", "-m", "quantsnare.cli", "miner"]
+      - QS_NETWORK=ws://chain:9944
+      - QS_WALLET_NAME=qs-miners
+      - QS_PORT=8091
+      - QS_MINER_KINDS_PATH=/root/.bittensor/wallets/miner_kinds.json
+      - BLOB_BASE_URL
+    command: ["uv", "run", "quantsnare", "miners"]
     depends_on: [chain]
 
 networks:
