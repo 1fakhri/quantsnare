@@ -1,0 +1,436 @@
+"""Validator round loop against fakes: chain, OpenRouter, miners (httpx.MockTransport), and the
+real Store writing into a fake Blob. The timelock opener is faked: no drand needed."""
+
+import asyncio
+import hashlib
+import json
+import random
+import time
+
+import bittensor as bt
+import httpx
+import pytest
+from bittensor import timelock
+from bittensor.sp_core import Keypair
+
+from quantsnare import auth, cli
+from quantsnare import validator as vmod
+from quantsnare.config import Settings
+from quantsnare.mutations import load_families
+from quantsnare.openrouter import CreditExhausted, EndpointUnavailable
+from quantsnare.plan import plan_hash
+from quantsnare.protocol import Probe, ProbeSuite, Verdicts, encode_verdicts
+from quantsnare.sealing import SealError
+from quantsnare.store import Store
+from quantsnare.types import ChatResult, Neuron, ProviderInfo
+from tests.test_store import BASE, TOKEN, FakeBlob
+
+REGISTRY = [
+    ProviderInfo("cerebras/fp16", "Cerebras", "fp16", True, price_in=1e-7, price_out=2e-7),
+    ProviderInfo("together/fp8", "Together", "fp8", False),
+    ProviderInfo("fireworks", "Fireworks", "fp8", False),
+    ProviderInfo("deepinfra/fp4", "DeepInfra", "fp4", False),
+    ProviderInfo("novita/fp8", "Novita", "fp8", False),
+    ProviderInfo("parasail/bf16", "Parasail", "bf16", False),
+    ProviderInfo("nologprobs/fp8", "NoLogprobsCo", "fp8", False, supports_logprobs=False),
+]
+FAKE_SEAL = b"FAKESEAL"
+SUITE = ProbeSuite(probes=[
+    Probe(id="a", messages=[{"role": "user", "content": "alpha"}], max_tokens=8),
+    Probe(id="b", messages=[{"role": "user", "content": "beta"}], max_tokens=8),
+])
+
+
+def fake_seal(v: Verdicts) -> str:
+    return (FAKE_SEAL + encode_verdicts(v)).hex()
+
+
+async def fake_opener(sealed_hex: str, deadline_s: float) -> bytes:
+    raw = bytes.fromhex(sealed_hex)
+    if not raw.startswith(FAKE_SEAL):
+        raise SealError("not a fake seal")
+    return raw[len(FAKE_SEAL):]
+
+
+class FakeRouter:
+    def __init__(self, events, fail_slugs=(), credit_after=None):
+        self.events = events
+        self.fail_slugs = set(fail_slugs)
+        self.credit_after = credit_after
+        self.calls: list[dict] = []
+        self.registry_calls = 0
+
+    async def fetch_registry(self, model):
+        self.registry_calls += 1
+        return REGISTRY
+
+    async def chat(self, slug, model, messages, *, max_tokens, temperature=0, top_p=None,
+                   extra=None, api_key, prices=None):
+        assert api_key == "sk-or-test"
+        self.events.append(("chat", slug))
+        self.calls.append({"slug": slug, "model": model, "messages": messages,
+                           "max_tokens": max_tokens, "prices": prices})
+        if self.credit_after is not None and len(self.calls) > self.credit_after:
+            raise CreditExhausted("402")
+        if slug in self.fail_slugs:
+            raise EndpointUnavailable("down")
+        return ChatResult(text=f"out-{len(messages)}", tokens=["out"], logprobs=[[("out", -0.1)]],
+                          cost_usd=0.001)
+
+
+class FakeChain:
+    def __init__(self, wallet, neurons, events):
+        self.wallet = wallet
+        self.neurons = neurons
+        self.events = events
+        self.commitment = None
+        self.weights: list[dict] = []
+        self.head = 1000
+        self.weights_error: Exception | None = None
+
+    async def commit_plan_hash(self, netuid, hex_hash):
+        self.events.append(("commit", hex_hash))
+        self.commitment = hex_hash
+        return self.head
+
+    async def read_plan_commitment(self, netuid, hotkey, block=None):
+        return self.commitment
+
+    async def miners(self, netuid):
+        return self.neurons
+
+    async def block(self):
+        return self.head
+
+    async def set_weights(self, netuid, weights):
+        if self.weights_error:
+            raise self.weights_error
+        self.events.append(("weights", weights))
+        self.weights.append(weights)
+        return "0xabc"
+
+    async def incentive(self, netuid):
+        return {n.uid: 0.1 for n in self.neurons}
+
+
+class _MemNonces:
+    def check_and_store(self, hotkey_ss58, nonce_ns):
+        return True
+
+
+class FakeMiner:
+    """mode: ok | oracle | timeout | offline | big | garbage | undecryptable | wrong_round | slow"""
+
+    def __init__(self, hotkey, mode="ok", suite=SUITE, oracle=None):
+        self.hotkey = hotkey
+        self.mode = mode
+        self.suite = suite
+        self.oracle = oracle  # () -> current RoundPlan (unit-test backdoor for a perfect miner)
+        self.responses: list[bytes] = []
+        self.probe_bodies: list[dict] = []
+
+    async def handle(self, req: httpx.Request, events) -> httpx.Response:
+        events.append(("miner", req.url.path, self.hotkey))
+        # every request is btauth/1-signed by the validator hotkey and bound to this miner
+        auth.verify_request(req.headers, req.content, "POST", req.url.path, self.hotkey,
+                            _MemNonces())
+        if self.mode == "offline":
+            raise httpx.ConnectError("refused")
+        if self.mode == "timeout":
+            raise httpx.ReadTimeout("timeout")
+        if self.mode == "slow":
+            await asyncio.sleep(5)
+        if req.url.path == "/probes":
+            self.probe_bodies.append(json.loads(req.content))
+            if self.mode == "big":
+                return httpx.Response(200, content=b"[" + b" " * 70_000 + b"]")
+            return httpx.Response(200, json=self.suite.model_dump())
+        self.responses.append(req.content)
+        body = json.loads(req.content)
+        if self.mode == "garbage":
+            return httpx.Response(200, content=b"<html>not json")
+        if self.mode == "undecryptable":
+            return httpx.Response(200, json={"sealed": "ab" * 40})
+        rid = body["round_id"] + (1 if self.mode == "wrong_round" else 0)
+        labels = list(body["results"])
+        if self.mode == "oracle":
+            plan = self.oracle()
+            p = {e.label: (0.95 if e.role == "plant" else 0.05) for e in plan.endpoints}
+        else:
+            p = {lb: 0.2 for lb in labels}
+        return httpx.Response(200, json={"sealed": fake_seal(Verdicts(round_id=rid, p=p))})
+
+
+@pytest.fixture
+def wallet(tmp_path):
+    w = bt.Wallet("val", "hk", path=str(tmp_path / "wallets"))
+    w.create_new_coldkey(use_password=False, suppress=True, on_mnemonic=lambda _m: None)
+    w.create_new_hotkey(use_password=False, suppress=True, on_mnemonic=lambda _m: None)
+    return w
+
+
+class Env:
+    def __init__(self, tmp_path, wallet, miners, *, fail_slugs=(), credit_after=None,
+                 kinds=None, extra_neurons=(), round_seconds=300, seed=3):
+        self.events: list = []
+        self.tmp = tmp_path
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        self.wallet = wallet
+        self.miners = {f"10.0.0.{i + 1}:8091": m for i, m in enumerate(miners)}
+        neurons = [Neuron(0, "5Owner", "5OwnerCold", None, None, True, 0.0),
+                   Neuron(1, wallet.hotkey.ss58_address, "c", "10.0.0.250", 8091, True, 50_000.0)]
+        for i, m in enumerate(miners):
+            neurons.append(Neuron(i + 2, m.hotkey, "c", f"10.0.0.{i + 1}", 8091, True, 3.0))
+        neurons += list(extra_neurons)
+        self.chain = FakeChain(wallet, neurons, self.events)
+        self.router = FakeRouter(self.events, fail_slugs, credit_after)
+        self.blob = FakeBlob()
+        kinds_path = tmp_path / "kinds.json"
+        kinds_path.write_text(json.dumps(kinds or {}))
+        self.settings = Settings(
+            openrouter_api_key="sk-or-test", blob_rw_token=TOKEN, blob_base_url=BASE,
+            network="ws://chain:9944", netuid=2, round_seconds=round_seconds,
+            miner_kinds_path=str(kinds_path), min_validator_stake=1000,
+        )
+        self.http = httpx.AsyncClient(transport=httpx.MockTransport(self.route))
+        self.state_path = tmp_path / "state.json"
+        self.seed = seed
+        self.validator = self.new_validator()
+        for m in miners:
+            if m.mode == "oracle":
+                m.oracle = lambda: self.validator.plan
+
+    def new_validator(self):
+        store = Store(TOKEN, network="ws://chain:9944", netuid=2,
+                      validator_ss58=self.wallet.hotkey.ss58_address, base_url=BASE,
+                      http=self.http)
+        return vmod.Validator(
+            self.settings, self.chain, self.router, load_families(include_withheld=False),
+            store, self.http, opener=self.opener, state_path=self.state_path,
+            rng=random.Random(self.seed), miner_timeout_s=0.5, probe_budget_s=5, margin_s=1,
+        )
+
+    async def opener(self, sealed_hex, deadline_s):
+        self.events.append(("open", sealed_hex))
+        return await fake_opener(sealed_hex, deadline_s)
+
+    async def route(self, req: httpx.Request) -> httpx.Response:
+        host = req.url.host
+        if host.endswith("vercel.com") or host.endswith("blob.vercel-storage.com"):
+            if req.method == "PUT":
+                self.events.append(("put", req.url.params["pathname"]))
+            return self.blob.handler(req)
+        miner = self.miners.get(f"{host}:{req.url.port}")
+        if miner is None:
+            raise httpx.ConnectError("no such host")
+        return await miner.handle(req, self.events)
+
+
+def hk(i):
+    return Keypair.create_from_uri(f"//QsMiner{i}").ss58_address
+
+
+async def test_round_order(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))])
+    out = await env.validator.run_round()
+    assert out.status == "revealed"
+    kinds = [e[0] for e in env.events]
+    first_commit = kinds.index("commit")
+    assert "chat" in kinds and kinds.index("chat") > first_commit
+    assert kinds.index("miner") > first_commit
+    assert env.chain.commitment == plan_hash(env.validator.plan)
+    # registry filtered to logprob-capable endpoints only
+    assert all(c["slug"] != "nologprobs/fp8" for c in env.router.calls)
+    # weights set after open, reveal stored after weights
+    assert kinds.index("weights") > kinds.index("open")
+    last_round_put = max(i for i, e in enumerate(env.events) if e == ("put", f"rounds/{out.round_id}.json"))
+    assert last_round_put > kinds.index("weights")
+
+
+async def test_unavailable_endpoint_round_completes(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))],
+              fail_slugs={"together/fp8"})
+    out = await env.validator.run_round()
+    plan = env.validator.plan
+    down = {e.label for e in plan.endpoints if e.provider_slug == "together/fp8" and e.family is None}
+    assert down, "seed must put together/fp8 on a target or control"
+    assert out.status == "revealed"
+    assert down <= out.unavailable
+    doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    assert set(doc["unavailable"]) == out.unavailable
+    assert "together/fp8" not in doc["real_target_verdicts"]
+    scored = [e for e in plan.endpoints if e.role != "target" and e.label not in out.unavailable]
+    assert doc["headline"]["n_plants"] + doc["headline"]["n_controls"] == len(scored)
+    assert out.scores[hk(1)] > 0
+    # miners still received Unavailable entries for the down endpoint
+    sent = json.loads(env.miners["10.0.0.1:8091"].responses[0])
+    lb = next(iter(down))
+    assert all(r == {"status": "unavailable"} for r in sent["results"][lb])
+
+
+async def test_bad_miner_isolated(tmp_path, wallet):
+    modes = ["oracle", "timeout", "offline", "big", "garbage", "undecryptable", "wrong_round",
+             "slow"]
+    miners = [FakeMiner(hk(i), m) for i, m in enumerate(modes)]
+    env = Env(tmp_path, wallet, miners)
+    out = await env.validator.run_round()
+    assert out.status == "revealed"
+    assert out.scores[hk(0)] > 0.5
+    for i in range(1, len(modes)):
+        assert out.scores[hk(i)] == 0.0, modes[i]
+        assert out.verdicts[hk(i)] is None, modes[i]
+    assert out.weights_set
+    assert {uid for uid, w in env.chain.weights[0].items() if w > 0} == {2}
+
+
+async def test_credit_exhausted_pauses(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1))], credit_after=3)
+    out = await env.validator.run_round()
+    assert out.status == "paused_credit"
+    assert env.chain.weights == []
+    assert env.blob.doc("index.json")["status"] == "paused_credit"
+    assert env.blob.doc(f"rounds/{out.round_id}.json")["status"] == "paused_credit"
+    assert not any(e[0] == "open" for e in env.events)
+
+    env2 = Env(tmp_path / "b", wallet, [FakeMiner(hk(1))], credit_after=0, round_seconds=1)
+    task = asyncio.create_task(env2.validator.run_forever())
+    for _ in range(100):
+        await asyncio.sleep(0.05)
+        if env2.validator.paused:
+            break
+    assert env2.validator.paused
+    await asyncio.sleep(2.5)  # > 2 round_seconds: no new round may start
+    assert env2.router.registry_calls == 1
+    assert not task.done()  # process stays alive in the paused state
+    task.cancel()
+
+
+async def test_responses_carry_no_provider_identity(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1))])
+    await env.validator.run_round()
+    raw = env.miners["10.0.0.1:8091"].responses[0].decode()
+    for p in REGISTRY:
+        assert p.slug not in raw and p.name not in raw
+    for word in ("latency", "timing", "header", "provider", "slug", "cost", "elapsed"):
+        assert word not in raw.lower()
+    body = json.loads(raw)
+    assert set(body) == {"round_id", "reveal_round", "results"}
+    assert len(body["results"]) == 20
+    for results in body["results"].values():
+        assert len(results) == len(SUITE.probes)
+        for r in results:
+            assert set(r) <= {"status", "text", "tokens", "logprobs"}
+
+
+async def test_identical_probes_are_deduped_across_miners(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1)), FakeMiner(hk(2)), FakeMiner(hk(3))])
+    await env.validator.run_round()
+    assert len(env.router.calls) == 20 * len(SUITE.probes)
+
+
+async def test_repeated_probe_within_one_suite_runs_twice(tmp_path, wallet):
+    p = Probe(id="x", messages=[{"role": "user", "content": "same"}], max_tokens=8)
+    twice = ProbeSuite(probes=[p, p.model_copy(update={"id": "y"})])
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), suite=twice), FakeMiner(hk(2), suite=twice)])
+    await env.validator.run_round()
+    assert len(env.router.calls) == 20 * 2
+
+
+async def test_miner_selection_by_stake_and_axon(tmp_path, wallet):
+    other_validator = Neuron(9, "5OtherVal", "c", "10.0.0.99", 8091, True, 5000.0)
+    no_axon = Neuron(10, "5NoAxon", "c", "0.0.0.0", 0, True, 1.0)
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")],
+              extra_neurons=[other_validator, no_axon], kinds={hk(1): "reference"})
+    out = await env.validator.run_round()
+    contacted = {e[2] for e in env.events if e[0] == "miner"}
+    assert contacted == {hk(1)}
+    assert set(out.scores) == {hk(1), "5NoAxon"}
+    assert out.scores["5NoAxon"] == 0.0
+    doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    kinds = {m["hotkey"]: (m["uid"], m["kind"]) for m in doc["miners"]}
+    assert kinds == {hk(1): (2, "reference"), "5NoAxon": (10, "external")}
+    index = env.blob.doc("index.json")
+    assert set(index["incentive"]) == {"reference", "external"}
+
+
+async def test_sealed_hashes_published_before_opening(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1)), FakeMiner(hk(2), "undecryptable")])
+    out = await env.validator.run_round()
+    rid = out.round_id
+    first_open = next(i for i, e in enumerate(env.events) if e[0] == "open")
+    sealed_puts = [i for i, e in enumerate(env.events) if e == ("put", f"rounds/{rid}.json")]
+    assert len(sealed_puts) >= 3 and sealed_puts[1] < first_open
+    doc = env.blob.doc(f"rounds/{rid}.json")
+    opened = {e[1] for e in env.events if e[0] == "open"}
+    assert set(doc["sealed_sha256"]) == {hk(1), hk(2)}
+    assert set(doc["sealed_sha256"].values()) == {
+        hashlib.sha256(bytes.fromhex(h)).hexdigest() for h in opened}
+
+
+async def test_reveal_round_future_and_bounded(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1))])
+    now = time.time()
+    out = await env.validator.run_round()
+    assert out.reveal_round >= timelock.round_at(now + 5 + 1) + 2
+    assert out.reveal_round <= timelock.round_at(now + 30 * 60)
+    assert env.miners["10.0.0.1:8091"].probe_bodies[0] == {
+        "round_id": out.round_id, "reveal_round": out.reveal_round}
+
+
+async def test_ema_persists_and_weights_rate_limit(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))])
+    out1 = await env.validator.run_round()
+    assert out1.weights_set
+    s1 = out1.scores[hk(1)]
+    assert out1.ema[hk(1)] == pytest.approx(0.3 * s1)
+    env.chain.head += 50  # < 100 blocks: weights must be skipped, not crash
+    env.validator = env.new_validator()  # restart: EMA and round id come from the state file
+    out2 = await env.validator.run_round()
+    assert out2.round_id == out1.round_id + 1
+    assert out2.ema[hk(1)] == pytest.approx(0.3 * out2.scores[hk(1)] + 0.7 * out1.ema[hk(1)])
+    assert not out2.weights_set and len(env.chain.weights) == 1
+    env.chain.head += 200
+    out3 = await env.validator.run_round()
+    assert out3.weights_set and len(env.chain.weights) == 2
+
+
+async def test_weights_skipped_when_all_zero_and_errors_never_crash(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "garbage")])
+    out = await env.validator.run_round()
+    assert out.status == "revealed" and out.weights == {} and env.chain.weights == []
+    env2 = Env(tmp_path / "b", wallet, [FakeMiner(hk(1), "oracle")])
+    env2.chain.weights_error = RuntimeError("chain says no")
+    out2 = await env2.validator.run_round()
+    assert out2.status == "revealed" and not out2.weights_set
+    assert env2.blob.doc(f"rounds/{out2.round_id}.json")["status"] == "revealed"
+
+
+async def test_signed_buyer_list_written(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    out = await env.validator.run_round()
+    signed = env.blob.doc("verdicts/latest.json")
+    payload = json.loads(signed["payload_json"])
+    assert payload["round_id"] == out.round_id
+    targets = {e.provider_slug for e in env.validator.plan.endpoints if e.role == "target"}
+    assert {v["provider_slug"] for v in payload["verdicts"]} == targets
+    assert signed["validator_ss58"] == wallet.hotkey.ss58_address
+
+
+async def test_verify_cli_matches(tmp_path, wallet, capsys):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    out = await env.validator.run_round()
+    code = await cli.verify_round(out.round_id, base_url=BASE, chain=env.chain, http=env.http)
+    assert code == 0 and "MATCH" in capsys.readouterr().out
+
+    doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    doc["plan"]["endpoints"][0]["role"] = "control" if doc["plan"]["endpoints"][0]["role"] != "control" else "plant"
+    env.blob.docs[f"rounds/{out.round_id}.json"] = json.dumps(doc).encode()
+    code = await cli.verify_round(out.round_id, base_url=BASE, chain=env.chain, http=env.http)
+    assert code == 1 and "MISMATCH" in capsys.readouterr().out
+
+
+async def test_verify_cli_refuses_unrevealed(tmp_path, wallet, capsys):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1))], credit_after=0)
+    out = await env.validator.run_round()
+    code = await cli.verify_round(out.round_id, base_url=BASE, chain=env.chain, http=env.http)
+    assert code == 2 and "not revealed" in capsys.readouterr().out

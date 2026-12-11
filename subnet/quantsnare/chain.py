@@ -61,14 +61,29 @@ class Chain:
             return int(result.extrinsic_id.split("-")[0])
         return await self.block()
 
-    async def read_plan_commitment(self, netuid: int, hotkey: str) -> str | None:
-        """Hex of the channel-0 commitment a hotkey published (keyed by hotkey), or None."""
-        record = await self.client.read(
+    async def read_plan_commitment(
+        self, netuid: int, hotkey: str, block: int | None = None
+    ) -> str | None:
+        """Hex of the channel-0 commitment a hotkey published (keyed by hotkey), or None.
+
+        `block` reads the state at that block (each round overwrites the commitment, so an
+        older round is verified at its commit block; needs a node that still has that state).
+        """
+        view = self.client if block is None else await self.client.at(block)
+        record = await view.read(
             "channel_commitment", netuid=netuid, channel=CHANNEL, hotkey_ss58=hotkey
         )
         if record is None or not record.data:
             return None
         return _normalize_hex(record.data)
+
+    async def serve_axon(self, netuid: int, ip: str, port: int, wallet=None) -> tuple[bool, str]:
+        """Publish ip:port for `wallet`'s hotkey (default: this wallet). The chain rejects
+        loopback IPs and rate-limits re-serving. Returns (success, message)."""
+        result = await self.client.execute(
+            bt.ServeAxon(netuid=netuid, ip=ip, port=port), wallet or self.wallet
+        )
+        return bool(result.success), str(result.message or "")
 
     async def miners(self, netuid: int) -> list[Neuron]:
         """Every neuron on the subnet (validators included; filter by stake)."""

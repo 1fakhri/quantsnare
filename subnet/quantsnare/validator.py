@@ -1,0 +1,495 @@
+"""The validator round loop.
+
+One round, in order:
+  1. registry     logprob-capable endpoints of the model (OpenRouter, public)
+  2. plan         20 anonymised endpoints: targets, controls, planted mutations
+  3. commit       sha256 of the canonical plan on chain, before any provider is called
+  4. probes       POST /probes to every miner (parallel, 10 s, <= 64 KB reply)
+  5. run          every unique probe once per endpoint, through its family wrapper (<= 6 at once)
+  6. responses    POST /responses (results only: text, tokens, logprobs); collect the sealed
+                  verdicts and publish their sha256 before the reveal round
+  7. open         all sealed verdicts concurrently once the drand reveal round is out
+  8. score  9. set weights  10. publish the reveal (Blob store)
+
+Probe dedupe: probes are keyed by the canonical JSON of {messages, max_tokens} plus their
+occurrence index within the asking miner's suite. Identical probes from different miners
+(the cheap adversaries, the Sybils) run once per endpoint and share the result; a probe a
+suite repeats on purpose (the reference's det_repeat pair) still runs twice.
+
+A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
+run_forever from starting new rounds (the process stays alive). Any other per-miner or
+per-endpoint failure is isolated: the endpoint becomes unavailable, the miner scores 0.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import random
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from bittensor import timelock
+
+from . import auth, scoring
+from .config import Settings
+from .openrouter import CreditExhausted, EndpointUnavailable, RateLimited
+from .plan import MODEL, RoundPlan, make_plan, plan_hash
+from .protocol import (
+    EndpointResponses,
+    ProbeResult,
+    ProbeSuite,
+    Unavailable,
+    Verdicts,
+    decode_verdicts,
+)
+from .sealing import NotYetRevealed, SealError, open_when_ready, reveal_round_after
+from .store import Store, StoreError, signed_verdict_list
+from .types import ChatResult, MutationFamily, Neuron, ProviderInfo
+
+log = logging.getLogger("quantsnare.validator")
+
+MAX_REPLY_BYTES = 64 * 1024
+MINER_TIMEOUT_S = 10.0
+OPENROUTER_CONCURRENCY = 6
+PROBE_BUDGET_S = 240.0  # hard cap on the provider phase; late calls become Unavailable
+MARGIN_S = 15.0
+EXTRA_DRAND_ROUNDS = 2
+MAX_REVEAL_AHEAD_S = 30 * 60
+OPEN_GRACE_S = 60.0
+WEIGHTS_RATE_LIMIT_BLOCKS = 100
+UNAVAILABLE_SHARE = 0.5
+EXTERNAL = "external"
+
+Opener = Callable[[str, float], Awaitable[bytes]]
+ProbeKey = tuple[str, int]  # (canonical {messages, max_tokens}, occurrence within the suite)
+
+
+class MinerError(Exception):
+    """A miner answered badly (status, size, timeout, shape). Never fatal to the round."""
+
+
+@dataclass
+class RoundOutcome:
+    round_id: int
+    status: str  # revealed | paused_credit
+    reveal_round: int = 0
+    plan_hash: str = ""
+    scores: dict[str, float] = field(default_factory=dict)
+    ema: dict[str, float] = field(default_factory=dict)
+    weights: dict[int, float] = field(default_factory=dict)
+    weights_set: bool = False
+    headline: scoring.Headline | None = None
+    cost_usd: float = 0.0
+    unavailable: set[str] = field(default_factory=set)
+    verdicts: dict[str, Verdicts | None] = field(default_factory=dict)
+    kinds: dict[str, str] = field(default_factory=dict)  # miner hotkey -> kind
+
+
+async def _default_opener(sealed_hex: str, deadline_s: float) -> bytes:
+    return await open_when_ready(sealed_hex, deadline_s)
+
+
+def has_axon(n: Neuron) -> bool:
+    return bool(n.ip) and n.ip != "0.0.0.0" and bool(n.port)
+
+
+def probe_keys(suite: ProbeSuite) -> list[ProbeKey]:
+    seen: dict[str, int] = {}
+    keys = []
+    for p in suite.probes:
+        canon = json.dumps({"messages": [m.model_dump() for m in p.messages],
+                            "max_tokens": p.max_tokens}, sort_keys=True, separators=(",", ":"))
+        keys.append((canon, seen.get(canon, 0)))
+        seen[canon] = seen.get(canon, 0) + 1
+    return keys
+
+
+class _State:
+    """EMA, last round id and last weights block, persisted as JSON (survives restarts)."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self.ema: dict[str, float] = {}
+        self.last_round_id = 0
+        self.last_weights_block: int | None = None
+        if path and path.exists():
+            try:
+                data = json.loads(path.read_text("utf-8"))
+                self.ema = {str(k): float(v) for k, v in data.get("ema", {}).items()}
+                self.last_round_id = int(data.get("last_round_id", 0))
+                self.last_weights_block = data.get("last_weights_block")
+            except (ValueError, TypeError, AttributeError):
+                log.warning("validator state file unreadable; starting fresh")
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ema": self.ema, "last_round_id": self.last_round_id,
+                                   "last_weights_block": self.last_weights_block}), "utf-8")
+        os.replace(tmp, self.path)
+
+
+class Validator:
+    def __init__(
+        self,
+        settings: Settings,
+        chain,
+        router,
+        families: list[MutationFamily],
+        store: Store,
+        http,
+        *,
+        opener: Opener = _default_opener,
+        state_path: str | os.PathLike | None = None,
+        rng: random.Random | None = None,
+        model: str = MODEL,
+        miner_timeout_s: float = MINER_TIMEOUT_S,
+        probe_budget_s: float = PROBE_BUDGET_S,
+        margin_s: float = MARGIN_S,
+    ):
+        self.settings = settings
+        self.chain = chain
+        self.router = router
+        self.families = families
+        self.store = store
+        self.http = http
+        self.opener = opener
+        self.rng = rng or random.SystemRandom()
+        self.model = model
+        self.miner_timeout_s = miner_timeout_s
+        self.probe_budget_s = probe_budget_s
+        self.margin_s = margin_s
+        self.state = _State(Path(state_path) if state_path else None)
+        self.wallet = chain.wallet
+        self.self_ss58 = chain.wallet.hotkey.ss58_address
+        self.paused = False
+        self.plan: RoundPlan | None = None
+        self._store_loaded = False
+
+    # ---- helpers ----------------------------------------------------------------------
+
+    async def _publish(self, what: str, coro) -> None:
+        """Blob writes are best effort: a failed write is logged, the round goes on."""
+        try:
+            await coro
+        except StoreError as exc:
+            log.error("store: %s failed: %s", what, exc)
+
+    def _kinds(self) -> dict[str, str]:
+        try:
+            data = json.loads(Path(self.settings.miner_kinds_path).read_text("utf-8"))
+            return {str(k): str(v) for k, v in data.items()}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def _select_miners(self, neurons: list[Neuron]) -> list[Neuron]:
+        out = []
+        for n in neurons:
+            if n.hotkey == self.self_ss58 or n.stake >= self.settings.min_validator_stake:
+                continue
+            if n.uid == 0 and not has_axon(n):
+                continue  # subnet owner hotkey
+            out.append(n)
+        return out
+
+    def _reveal_round(self) -> int:
+        seconds = self.miner_timeout_s + self.probe_budget_s + self.miner_timeout_s + self.margin_s
+        rr = reveal_round_after(seconds) + EXTRA_DRAND_ROUNDS
+        if rr > timelock.round_at(time.time() + MAX_REVEAL_AHEAD_S):
+            raise ValueError("reveal round would be more than 30 minutes ahead")
+        return rr
+
+    async def _post_miner(self, miner: Neuron, path: str, body: bytes) -> Any:
+        headers = auth.sign_request(self.wallet, "POST", path, body, miner.hotkey)
+        headers["content-type"] = "application/json"
+        host = f"[{miner.ip}]" if ":" in (miner.ip or "") else miner.ip
+        url = f"http://{host}:{miner.port}{path}"
+        buf = bytearray()
+        try:
+            async with asyncio.timeout(self.miner_timeout_s):
+                async with self.http.stream("POST", url, content=body, headers=headers) as resp:
+                    if resp.status_code != 200:
+                        raise MinerError(f"HTTP {resp.status_code}")
+                    async for chunk in resp.aiter_bytes():
+                        buf += chunk
+                        if len(buf) > MAX_REPLY_BYTES:
+                            raise MinerError("reply over 64 KB")
+        except TimeoutError as exc:
+            raise MinerError("timeout") from exc
+        except MinerError:
+            raise
+        except Exception as exc:  # transport errors of any kind
+            raise MinerError(type(exc).__name__) from exc
+        try:
+            return json.loads(bytes(buf))
+        except ValueError as exc:
+            raise MinerError("reply is not JSON") from exc
+
+    async def _get_suite(self, miner: Neuron, round_id: int, reveal_round: int) -> ProbeSuite | None:
+        body = json.dumps({"round_id": round_id, "reveal_round": reveal_round}).encode()
+        try:
+            return ProbeSuite.model_validate(await self._post_miner(miner, "/probes", body))
+        except Exception as exc:  # MinerError or a schema error
+            log.warning("miner uid %s: no usable probe suite (%s)", miner.uid, _brief(exc))
+            return None
+
+    async def _get_sealed(self, miner: Neuron, responses: EndpointResponses) -> str | None:
+        try:
+            reply = await self._post_miner(miner, "/responses",
+                                           responses.model_dump_json().encode())
+            sealed = reply["sealed"]
+            if not isinstance(sealed, str):
+                raise MinerError("sealed is not a string")
+            bytes.fromhex(sealed)
+            return sealed
+        except Exception as exc:
+            log.warning("miner uid %s: no usable sealed verdict (%s)", miner.uid, _brief(exc))
+            return None
+
+    async def _open(self, hotkey: str, sealed: str, round_id: int, deadline_s: float):
+        try:
+            v = decode_verdicts(await self.opener(sealed, deadline_s))
+        except (NotYetRevealed, SealError, ValueError) as exc:
+            log.warning("verdict of %s unusable (%s)", hotkey[:8], _brief(exc))
+            return None
+        except Exception as exc:
+            log.warning("verdict of %s failed to open (%s)", hotkey[:8], _brief(exc))
+            return None
+        if v.round_id != round_id:
+            log.warning("verdict of %s is for round %s, not %s", hotkey[:8], v.round_id, round_id)
+            return None
+        return v
+
+    # ---- provider phase ---------------------------------------------------------------
+
+    async def _run_probes(
+        self, plan: RoundPlan, registry: list[ProviderInfo], unique: dict[ProbeKey, tuple]
+    ) -> tuple[dict[tuple[str, ProbeKey], ProbeResult | Unavailable], float]:
+        prices = {p.slug: (p.price_in, p.price_out) for p in registry}
+        fams = {f.name: f for f in self.families}
+        sem = asyncio.Semaphore(OPENROUTER_CONCURRENCY)
+        key = self.settings.openrouter_api_key or ""
+        cost = 0.0
+
+        async def chat_fn(slug, model, messages, *, max_tokens, temperature=0, top_p=None,
+                          extra=None) -> ChatResult:
+            return await self.router.chat(
+                slug, model, messages, max_tokens=max_tokens, temperature=temperature,
+                top_p=top_p, extra=extra, api_key=key,
+                prices=prices.get(slug) if model == plan.model else None,
+            )
+
+        async def one(ep, pk: ProbeKey):
+            nonlocal cost
+            messages, max_tokens = unique[pk]
+            async with sem:
+                try:
+                    if ep.role == "plant":
+                        res = await fams[ep.family].call(chat_fn, ep.provider_slug, plan.model,
+                                                         messages, max_tokens, ep.params or {},
+                                                         self.rng)
+                    else:
+                        res = await chat_fn(ep.provider_slug, plan.model, messages,
+                                            max_tokens=max_tokens, temperature=0)
+                except (EndpointUnavailable, RateLimited) as exc:
+                    log.info("%s unavailable for one probe (%s)", ep.label, type(exc).__name__)
+                    return Unavailable()
+                except CreditExhausted:
+                    raise
+                except Exception as exc:
+                    log.warning("%s probe failed (%s)", ep.label, _brief(exc))
+                    return Unavailable()
+            cost += res.cost_usd
+            if res.status != "ok":
+                return Unavailable()
+            return ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
+
+        tasks = {asyncio.create_task(one(ep, pk)): (ep.label, pk)
+                 for ep in plan.endpoints for pk in unique}
+        results: dict[tuple[str, ProbeKey], ProbeResult | Unavailable] = {}
+        loop = asyncio.get_running_loop()
+        end = loop.time() + self.probe_budget_s
+        pending = set(tasks)
+        try:
+            while pending:
+                remaining = end - loop.time()
+                if remaining <= 0:
+                    break
+                done, pending = await asyncio.wait(pending, timeout=remaining,
+                                                   return_when=asyncio.FIRST_EXCEPTION)
+                failed: BaseException | None = None
+                for t in done:  # retrieve every outcome, so no exception goes unobserved
+                    exc = t.exception()
+                    if exc is not None:
+                        failed = failed or exc
+                    else:
+                        results[tasks[t]] = t.result()
+                if failed is not None:
+                    raise failed
+        finally:
+            for t in pending:
+                t.cancel()
+        if pending:
+            log.warning("probe budget of %.0f s ran out: %d calls marked unavailable",
+                        self.probe_budget_s, len(pending))
+        for t in pending:
+            results[tasks[t]] = Unavailable()
+        return results, cost
+
+    # ---- the round --------------------------------------------------------------------
+
+    async def run_round(self) -> RoundOutcome:
+        netuid = self.settings.netuid
+        if not self._store_loaded:
+            await self.store.load()
+            self._store_loaded = True
+        registry = [p for p in await self.router.fetch_registry(self.model) if p.supports_logprobs]
+        round_id = max(self.state.last_round_id, self.store.last_round_id) + 1
+        plan = make_plan(round_id, registry, self.rng, self.families, model=self.model)
+        self.plan = plan
+        digest = plan_hash(plan)
+        block = await self.chain.commit_plan_hash(netuid, digest)
+        self.state.last_round_id = round_id
+        self.state.save()
+        reveal_round = self._reveal_round()
+        labels = [e.label for e in plan.endpoints]
+        self.store.start_round(round_id, labels, reveal_round)
+        await self._publish("plan commit", self.store.record_plan_commit(digest, block))
+        log.info("round %d: plan %s committed at block %d, reveal drand round %d",
+                 round_id, digest[:12], block, reveal_round)
+        try:
+            return await self._finish_round(plan, registry, digest, reveal_round)
+        except CreditExhausted:
+            log.error("round %d: OpenRouter credit exhausted; pausing (no new rounds)", round_id)
+            self.paused = True
+            await self._publish("paused status", self.store.set_status("paused_credit"))
+            return RoundOutcome(round_id, "paused_credit", reveal_round, digest)
+
+    async def _finish_round(self, plan: RoundPlan, registry: list[ProviderInfo], digest: str,
+                            reveal_round: int) -> RoundOutcome:
+        netuid = self.settings.netuid
+        round_id = plan.round_id
+        neurons = await self.chain.miners(netuid)
+        miners = self._select_miners(neurons)
+        kinds = self._kinds()
+        meta = {n.hotkey: (n.uid, kinds.get(n.hotkey, EXTERNAL)) for n in miners}
+
+        reachable = [n for n in miners if has_axon(n)]
+        suites = await asyncio.gather(*(self._get_suite(n, round_id, reveal_round)
+                                        for n in reachable))
+        asked = {n.hotkey: (n, s) for n, s in zip(reachable, suites, strict=True) if s is not None}
+        unique: dict[ProbeKey, tuple] = {}
+        keys_of: dict[str, list[ProbeKey]] = {}
+        for hk, (_n, suite) in asked.items():
+            keys_of[hk] = probe_keys(suite)
+            for pk, probe in zip(keys_of[hk], suite.probes, strict=True):
+                unique.setdefault(pk, ([m.model_dump() for m in probe.messages], probe.max_tokens))
+
+        results, cost = await self._run_probes(plan, registry, unique)
+        unavailable = set()
+        for lb in [e.label for e in plan.endpoints]:
+            mine = [r for (label, _), r in results.items() if label == lb]
+            if mine and sum(isinstance(r, Unavailable) for r in mine) >= UNAVAILABLE_SHARE * len(mine):
+                unavailable.add(lb)
+        log.info("round %d: %d unique probes, %d calls, $%.4f, unavailable %s", round_id,
+                 len(unique), len(results), cost, sorted(unavailable))
+
+        async def respond(hk):
+            n, _suite = asked[hk]
+            er = EndpointResponses(round_id=round_id, reveal_round=reveal_round, results={
+                e.label: [results[(e.label, pk)] for pk in keys_of[hk]] for e in plan.endpoints})
+            return hk, await self._get_sealed(n, er)
+
+        sealed = {hk: s for hk, s in await asyncio.gather(*(respond(hk) for hk in asked))
+                  if s is not None}
+        await self._publish("sealed hashes", self.store.record_sealed(
+            {hk: hashlib.sha256(bytes.fromhex(s)).hexdigest() for hk, s in sealed.items()}))
+
+        deadline = max(0.0, timelock.reveal_time(reveal_round).timestamp() - time.time())
+        deadline += OPEN_GRACE_S
+        opened = await asyncio.gather(*(self._open(hk, s, round_id, deadline)
+                                        for hk, s in sealed.items()))
+        verdicts: dict[str, Verdicts | None] = {hk: None for hk in meta}
+        verdicts.update(zip(sealed, opened, strict=True))
+
+        scores = scoring.round_scores(plan, verdicts, unavailable)
+        ema = scoring.ema(self.state.ema, scores)
+        self.state.ema = {hk: v for hk, v in ema.items() if hk in meta}
+        self.state.save()
+        uid_of = {hk: uid for hk, (uid, _k) in meta.items()}
+        weights = scoring.to_weights(self.state.ema, uid_of)
+        weights_set = await self._set_weights(weights)
+
+        try:
+            inc = await self.chain.incentive(netuid)
+            by_kind: dict[str, float] = {}
+            for hk, (uid, kind) in meta.items():
+                by_kind[kind] = by_kind.get(kind, 0.0) + float(inc.get(uid, 0.0))
+            self.store.record_incentive(round_id, by_kind)
+        except Exception as exc:
+            log.warning("could not read incentive (%s)", _brief(exc))
+
+        available = plan.model_copy(update={
+            "endpoints": [e for e in plan.endpoints if e.label not in unavailable]})
+        real = scoring.real_target_verdicts(available, verdicts, scores)
+        head = scoring.headline(plan, verdicts, scores, unavailable)
+        signed = signed_verdict_list(self.wallet, model=plan.model, round_id=round_id,
+                                     real_verdicts=real)
+        await self._publish("reveal", self.store.reveal_round(
+            plan, scores, verdicts, real, head, cost, signed, unavailable=unavailable,
+            miners=meta))
+        log.info("round %d revealed: caught %.1f%%, false accusations %.1f%%, $%.4f",
+                 round_id, head.caught_pct, head.false_accusation_pct, cost)
+        return RoundOutcome(round_id, "revealed", reveal_round, digest, scores, dict(self.state.ema),
+                            weights, weights_set, head, cost, unavailable, verdicts,
+                            {hk: kind for hk, (_uid, kind) in meta.items()})
+
+    async def _set_weights(self, weights: dict[int, float]) -> bool:
+        if not weights:
+            log.info("all EMA scores are zero; not setting weights")
+            return False
+        try:
+            head = await self.chain.block()
+            last = self.state.last_weights_block
+            if last is not None and 0 <= head - last < WEIGHTS_RATE_LIMIT_BLOCKS:
+                log.info("weights rate limit: %d blocks since the last set; skipping",
+                         head - last)
+                return False
+            await self.chain.set_weights(self.settings.netuid, weights)
+        except Exception as exc:
+            log.warning("set_weights failed (%s); continuing", _brief(exc))
+            return False
+        self.state.last_weights_block = head
+        self.state.save()
+        return True
+
+    async def run_forever(self) -> None:
+        announced = False
+        while True:
+            if self.paused:
+                if not announced:
+                    log.error("paused: OpenRouter credit exhausted. Top up and restart.")
+                    announced = True
+                await asyncio.sleep(self.settings.round_seconds)
+                continue
+            started = time.monotonic()
+            try:
+                await self.run_round()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("round failed; next round after the usual spacing")
+            await asyncio.sleep(max(0.0, self.settings.round_seconds - (time.monotonic() - started)))
+
+
+def _brief(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {str(exc)[:160]}"
