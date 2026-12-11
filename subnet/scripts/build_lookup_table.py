@@ -25,7 +25,11 @@ async def main() -> int:
     if not key:
         print("OPENROUTER_API_KEY is not set", file=sys.stderr)
         return 2
-    providers = [p for p in await openrouter.fetch_registry(MODEL) if p.supports_logprobs]
+    try:
+        providers = [p for p in await openrouter.fetch_registry(MODEL) if p.supports_logprobs]
+    except openrouter.OpenRouterError as exc:
+        print(f"registry fetch failed ({exc}); table left untouched", file=sys.stderr)
+        return 1
     msgs = [m.model_dump() for m in FINGERPRINT_PROBE.messages]
     table: dict[str, dict] = {}
     spent, calls = 0.0, 0
@@ -51,6 +55,10 @@ async def main() -> int:
             continue
         table[p.slug] = {"declared_quant": p.declared_quant, "tokens": r.tokens, "logprobs": top1}
         print(f"ok   {p.slug} ({p.declared_quant}) {len(r.tokens)} tokens")
+    if not table:
+        print(f"no entries succeeded (calls={calls}, cost=${spent:.6f}); table left untouched",
+              file=sys.stderr)
+        return 1
     TABLE_PATH.write_text(json.dumps(dict(sorted(table.items())), indent=1) + "\n", "utf-8")
     print(f"calls={calls} entries={len(table)} cost=${spent:.6f} -> {TABLE_PATH}")
     return 0

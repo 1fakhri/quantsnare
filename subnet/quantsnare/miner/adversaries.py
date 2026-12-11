@@ -68,6 +68,13 @@ def top1_logprobs(logprobs: list[list[tuple[str, float]]]) -> list[float | None]
     return out
 
 
+def _num(v: Any) -> float | None:
+    """A finite, sane number from untrusted JSON, else None (bool, str, NaN, inf, huge ints)."""
+    if type(v) in (int, float) and -1e6 < v < 1e6:
+        return float(v)
+    return None
+
+
 def _first_ok(results: list[Any]) -> ProbeResult | None:
     for r in results or []:
         if isinstance(r, ProbeResult):
@@ -119,12 +126,13 @@ class Copier:
         doc = await self._get_json(client, f"rounds/{rid}.json")
         if doc.get("status") != "revealed":
             raise ValueError(f"round {rid} document is not revealed")
+        if doc.get("id") != rid:
+            raise ValueError(f"round {rid} document carries id {str(doc.get('id'))[:20]}")
         scored = [m for m in doc["miners"] if isinstance(m, dict)
-                  and type(m.get("score")) in (int, float) and math.isfinite(m["score"])
-                  and isinstance(m.get("verdicts"), dict)]
+                  and _num(m.get("score")) is not None and isinstance(m.get("verdicts"), dict)]
         if not scored:
             raise ValueError(f"round {rid} has no scored miners")
-        return max(scored, key=lambda m: m["score"])["verdicts"]
+        return max(scored, key=lambda m: _num(m["score"]))["verdicts"]
 
     async def verdicts(self, responses: EndpointResponses) -> Verdicts:
         base = _clean_p(responses)
@@ -140,9 +148,9 @@ class Copier:
                 await client.aclose()
         p = dict(base)
         for lb in p:
-            v = src.get(lb)
-            if type(v) in (int, float) and math.isfinite(v):
-                p[lb] = min(1.0, max(0.0, float(v)))
+            v = _num(src.get(lb))
+            if v is not None:
+                p[lb] = min(1.0, max(0.0, v))
         return Verdicts(round_id=responses.round_id, p=p)
 
 

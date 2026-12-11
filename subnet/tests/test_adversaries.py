@@ -91,7 +91,7 @@ async def test_copier_refuses_doc_that_is_not_revealed_itself():
     ({"rounds": [{"id": 4, "status": "revealed"}]}, {"/rounds/4.json": b"{not json"}),
     ({"rounds": [{"id": 4, "status": "revealed"}]}, {"/rounds/4.json": _doc(4, "revealed", [])}),
     ({"rounds": [{"id": 4, "status": "revealed"}]}, {"/rounds/4.json": _doc(4, "revealed", [_m("a", "x", {"ep-01": 1})])}),
-    ({"rounds": [{"id": 4, "status": "revealed"}]}, {"/rounds/4.json": b"x" * (A.MAX_DOC_BYTES + 1)}),
+    ({"rounds": [{"id": 4, "status": "revealed"}]}, {"/rounds/4.json": _doc(9, "revealed", [_m("a", 0.5, {"ep-01": 0.9})])}),  # id mismatch
 ])
 async def test_copier_falls_back_to_always_clean(index, docs, caplog):
     c = Copier("http://store", http_client=_store(index, docs))
@@ -121,12 +121,29 @@ async def test_copier_ignores_bad_values_per_label():
 async def test_sybil_outputs_identical(tmp_path):
     secret = tmp_path / "sybil.key"
     d = json.loads(FIX.read_text("utf-8"))
-    resp = EndpointResponses.model_validate(d["responses"])
+    fx = EndpointResponses.model_validate(d["responses"])
     five = [strategy_for("sybil", secret_path=secret) for _ in range(5)]
-    suites = [s.probes(resp.round_id).model_dump_json() for s in five]
-    assert len(set(suites)) == 1 and len(five[0].probes(resp.round_id).probes) == 8
+    rid = fx.round_id
+    suite = five[0].probes(rid)
+    suites = [s.probes(rid).model_dump_json() for s in five]
+    assert len(set(suites)) == 1 and len(suite.probes) == 8
+    # Map the fixture's per-label results onto this suite's probe ids positionally; most labels
+    # echo the suite's own canary/needle codes so the reference scores them (no suite mismatch).
+    expect = five[0].spec(rid).expect
+    results = {}
+    for n, (lb, rs) in enumerate(sorted(fx.results.items())):
+        row = []
+        for pr, r in zip(suite.probes, rs):
+            if pr.id in expect and n % 5 != 0:
+                row.append(ProbeResult(text=expect[pr.id], tokens=[expect[pr.id]], logprobs=[[]]))
+            else:
+                row.append(r)
+        results[lb] = row
+    resp = EndpointResponses(round_id=rid, reveal_round=fx.reveal_round, results=results)
+    single = (await strategy_for("reference", secret_path=secret).verdicts(resp)).model_dump_json()
     outs = [(await s.verdicts(resp)).model_dump_json() for s in five]
-    assert len(set(outs)) == 1
+    assert json.loads(single)["p"], "verdicts must be non-empty"
+    assert set(outs) == {single}
 
 
 def test_strategy_for_kinds(tmp_path):
@@ -214,3 +231,76 @@ async def test_lookup_with_committed_table_recovers_each_entry():
                  if x["tokens"] == e["tokens"] and x["logprobs"] == e["logprobs"]}
         if len(twins) == 1:
             assert v.p[f"ep-{i:02d}"] == want, slug
+
+
+# --- Copier hostile / cap / id ------------------------------------------------------------------
+
+def _raw_store(doc_bytes):
+    index = {"rounds": [{"id": 4, "status": "revealed"}]}
+    return _store(index, {"/rounds/4.json": doc_bytes})
+
+
+@pytest.mark.parametrize("body", [
+    b'{"id":4,"status":"revealed","miners":[{"score":0.5,"verdicts":{"ep-01":NaN}}]}',
+    b'{"id":4,"status":"revealed","miners":[{"score":Infinity,"verdicts":{"ep-01":0.9}}]}',
+    b'{"id":4,"status":"revealed","miners":[{"score":0.5,"verdicts":{"ep-01":-Infinity}}]}',
+    json.dumps({"id": 4, "status": "revealed", "miners": [{"score": 0.5, "verdicts": {"ep-01": 10**400}}]}).encode(),
+    json.dumps({"id": 4, "status": "revealed", "miners": [{"score": 10**400, "verdicts": {"ep-01": 0.9}}]}).encode(),
+    json.dumps({"id": 4, "status": "revealed", "miners": [{"score": True, "verdicts": {"ep-01": True}}]}).encode(),
+])
+async def test_copier_hostile_numbers_never_raise(body):
+    v = await Copier("http://store", http_client=_raw_store(body)).verdicts(_resp({"ep-01": [_ok()]}))
+    assert v.p == {"ep-01": 0.05}
+
+
+async def test_copier_size_cap_is_the_cause(caplog):
+    def doc(pad):
+        return json.dumps({"id": 4, "status": "revealed", "pad": "x" * pad,
+                           "miners": [_m("a", 0.5, {"ep-01": 0.7})]}).encode()
+    big = doc(A.MAX_DOC_BYTES)
+    assert len(big) > A.MAX_DOC_BYTES
+    with caplog.at_level("WARNING"):
+        v = await Copier("http://store", http_client=_raw_store(big)).verdicts(_resp({"ep-01": [_ok()]}))
+    assert v.p == {"ep-01": 0.05} and "exceeds" in caplog.text
+    small = doc(A.MAX_DOC_BYTES - 1000)
+    assert len(small) < A.MAX_DOC_BYTES
+    v = await Copier("http://store", http_client=_raw_store(small)).verdicts(_resp({"ep-01": [_ok()]}))
+    assert v.p == {"ep-01": 0.7}
+
+
+async def test_copier_id_mismatch_is_refused(caplog):
+    with caplog.at_level("WARNING"):
+        v = await Copier("http://store", http_client=_raw_store(json.dumps(
+            _doc(9, "revealed", [_m("a", 0.5, {"ep-01": 0.7})])).encode())).verdicts(_resp({"ep-01": [_ok()]}))
+    assert v.p == {"ep-01": 0.05} and "carries id" in caplog.text
+
+
+# --- build script refuses to clobber the table ------------------------------------------------------
+
+async def test_build_script_keeps_table_when_nothing_succeeds(monkeypatch, tmp_path, capsys):
+    import importlib.util
+    from quantsnare import openrouter
+    spec = importlib.util.spec_from_file_location(
+        "build_lookup_table", Path(__file__).parent.parent / "scripts" / "build_lookup_table.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    t = tmp_path / "t.json"
+    t.write_text("KEEP")
+    monkeypatch.setattr(mod, "TABLE_PATH", t)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+
+    async def bad_registry(model):
+        raise openrouter.EndpointUnavailable("down")
+    monkeypatch.setattr(openrouter, "fetch_registry", bad_registry)
+    assert await mod.main() == 1 and t.read_text() == "KEEP"
+
+    from quantsnare.types import ProviderInfo
+
+    async def reg(model):
+        return [ProviderInfo("a/fp4", "A", "fp4", False)]
+
+    async def chat(*a, **k):
+        raise openrouter.EndpointUnavailable("x")
+    monkeypatch.setattr(openrouter, "fetch_registry", reg)
+    monkeypatch.setattr(openrouter, "chat", chat)
+    assert await mod.main() == 1 and t.read_text() == "KEEP"
