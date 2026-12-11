@@ -4,7 +4,7 @@ Canonical encoding (the TypeScript web verifier must match it byte for byte):
     json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     encoded as UTF-8, with Python's default ensure_ascii=True (non-ASCII becomes \\uXXXX).
 The plan hash is the lowercase hex sha256 of those bytes. Plain types only: strings,
-ints, null, lists, objects. Family params are hashed as given; keep them to ints and
+ints, null, lists, objects. Family params are enforced as ints (|x| <= 2^53-1, no bools) or strings, hashed as given:
 strings so number formatting cannot differ between Python and JavaScript.
 """
 
@@ -13,14 +13,19 @@ from __future__ import annotations
 import hashlib
 import json
 import random
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt, StrictStr
 
 from quantsnare.types import MutationFamily, ProviderInfo
 
 MODEL = "qwen/qwen3.8-27b"
 N_TARGETS, N_CONTROLS, N_PLANTS = 5, 5, 10
+
+
+JS_MAX_SAFE = 2**53 - 1
+# Ints within the JS safe range, or strings: nothing whose JSON form differs across languages.
+ParamValue = Annotated[StrictInt, Field(ge=-JS_MAX_SAFE, le=JS_MAX_SAFE)] | StrictStr
 
 
 class Endpoint(BaseModel):
@@ -29,7 +34,7 @@ class Endpoint(BaseModel):
     declared_quant: str
     role: Literal["target", "control", "plant"]
     family: str | None
-    params: dict | None
+    params: dict[str, ParamValue] | None
 
 
 class RoundPlan(BaseModel):

@@ -5,29 +5,37 @@ from __future__ import annotations
 import json
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
 
 MAX_PROBES = 8
 MAX_PROBE_CHARS = 4000
 MAX_PROBE_TOKENS = 64
+MAX_MESSAGES = 16
 MAX_VERDICT_BYTES = 512
 
 
-class Probe(BaseModel):
-    id: str
-    messages: list[dict]
-    max_tokens: int = Field(ge=1, le=MAX_PROBE_TOKENS)
+class Message(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["system", "user", "assistant"]
+    content: StrictStr
 
-    @field_validator("messages")
-    @classmethod
-    def _size(cls, v: list[dict]) -> list[dict]:
-        total = sum(len(str(m.get("content", ""))) for m in v)
+
+class Probe(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    messages: list[Message] = Field(min_length=1, max_length=MAX_MESSAGES)
+    max_tokens: StrictInt = Field(ge=1, le=MAX_PROBE_TOKENS)
+
+    @model_validator(mode="after")
+    def _size(self) -> "Probe":
+        total = len(json.dumps([m.model_dump() for m in self.messages]))
         if total > MAX_PROBE_CHARS:
-            raise ValueError(f"probe is {total} chars, limit {MAX_PROBE_CHARS}")
-        return v
+            raise ValueError(f"probe serializes to {total} chars, limit {MAX_PROBE_CHARS}")
+        return self
 
 
 class ProbeSuite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     probes: list[Probe] = Field(max_length=MAX_PROBES)
 
 

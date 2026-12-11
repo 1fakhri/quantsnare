@@ -88,3 +88,25 @@ def test_endpoint_model():
     e = Endpoint(label="ep-01", provider_slug="x", declared_quant="fp8", role="target",
                  family=None, params=None)
     assert e.role == "target"
+
+
+import pytest  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+
+
+def _ep(params):
+    return Endpoint(label="ep-01", provider_slug="x", declared_quant="fp8", role="plant",
+                    family="f", params=params)
+
+
+@pytest.mark.parametrize("params", [
+    {"a": 1.5}, {"a": 1.0}, {"a": True}, {"a": {"b": 1}}, {"a": [1]}, {"a": None},
+    {"a": 2**53}, {"a": -(2**53)},
+])
+def test_params_reject_non_int_str(params):
+    with pytest.raises(ValidationError):
+        _ep(params)
+
+
+def test_params_accept_safe_ints_and_strs():
+    assert _ep({"a": 2**53 - 1, "b": -(2**53 - 1), "c": "x"}).params["a"] == 2**53 - 1

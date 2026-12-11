@@ -50,3 +50,39 @@ def test_endpoint_responses_accepts_unavailable():
     assert r.results["ep-02"][0].status == "unavailable"
     again = EndpointResponses.model_validate_json(r.model_dump_json())
     assert again == r
+
+
+def _probe(messages, max_tokens=8):
+    return Probe(id="p", messages=messages, max_tokens=max_tokens)
+
+
+U = {"role": "user", "content": "hi"}
+
+
+@pytest.mark.parametrize("messages", [
+    [{**U, "name": "x"}],
+    [{**U, "tools": []}],
+    [{"role": "tool", "content": "hi"}],
+    [{"role": "user", "content": ["a"]}],
+    [{"role": "user", "content": {"a": 1}}],
+    [U] * 17,
+    [],
+    [{"role": "user", "content": "\n" * 3000}],  # 3000 chars raw, ~6000 serialized
+])
+def test_probe_rejects_bad_messages(messages):
+    with pytest.raises(ValidationError):
+        _probe(messages)
+
+
+@pytest.mark.parametrize("n", [0, 65])
+def test_probe_rejects_bad_max_tokens(n):
+    with pytest.raises(ValidationError):
+        _probe([U], n)
+
+
+def test_probe_and_suite_forbid_extras():
+    with pytest.raises(ValidationError):
+        Probe(id="p", messages=[U], max_tokens=8, tools=[])
+    with pytest.raises(ValidationError):
+        ProbeSuite(probes=[], extra=1)
+    assert len(_probe([U] * 16).messages) == 16
