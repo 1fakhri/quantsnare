@@ -15,9 +15,9 @@ MODEL = "qwen/qwen3.8-27b"
 
 
 async def test_pinned_cerebras_returns_logprobs():
-    reg = {p.name: p for p in await fetch_registry(MODEL)}
-    cb = reg["Cerebras"]
-    assert cb.is_reference and cb.declared_quant == "fp16"
+    reg = {p.slug: p for p in await fetch_registry(MODEL)}
+    cb = reg["cerebras/fp16"]
+    assert cb.slug == "cerebras/fp16" and cb.is_reference and cb.declared_quant == "fp16"
     res = await chat(
         cb.slug, MODEL, [{"role": "user", "content": "Say the word blue."}], max_tokens=16
     )

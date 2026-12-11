@@ -59,9 +59,9 @@ async def test_request_is_pinned(monkeypatch):
         return ok_response()
 
     use(monkeypatch, handler)
-    res = await chat("cerebras", MODEL, MSGS, max_tokens=16)
+    res = await chat("cerebras/fp16", MODEL, MSGS, max_tokens=16)
     b = seen["body"]
-    assert b["provider"] == {"order": ["cerebras"], "allow_fallbacks": False}
+    assert b["provider"] == {"order": ["cerebras/fp16"], "allow_fallbacks": False}
     assert b["logprobs"] is True and b["top_logprobs"] == 5
     assert b["reasoning"] == {"enabled": False}
     assert b["max_tokens"] <= 64 and b["temperature"] == 0 and b["model"] == MODEL
@@ -162,20 +162,26 @@ async def test_cost_uses_registry_prices(monkeypatch):
         return ok_response({"prompt_tokens": 100, "completion_tokens": 10})
 
     use(monkeypatch, handler)
-    reg = {p.name: p for p in await fetch_registry(MODEL)}
-    cb = reg["Cerebras"]
+    reg = {p.slug: p for p in await fetch_registry(MODEL)}
+    cb = reg["cerebras/fp16"]
     res = await chat(cb.slug, MODEL, MSGS, max_tokens=8)
     assert res.cost_usd == pytest.approx(100 * cb.price_in + 10 * cb.price_out)
     assert res.cost_usd > 0
 
 
-async def test_registry_parses_quantization(monkeypatch):
+async def test_registry_parses_real_fixture(monkeypatch):
     use(monkeypatch, lambda r: httpx.Response(200, json=json.loads(FIX.read_text())))
-    reg = {p.name: p for p in await fetch_registry(MODEL)}
-    assert reg["Darkbloom"].declared_quant == "fp4"
-    assert reg["Cerebras"].declared_quant == "fp16"
-    assert reg["Alibaba"].declared_quant == "unknown"
-    assert reg["Cerebras"].is_reference and not reg["Darkbloom"].is_reference
-    assert reg["Cerebras"].supports_logprobs and not reg["Chutes"].supports_logprobs
-    assert reg["Cerebras"].price_in == pytest.approx(0.00000099)
-    assert reg["Cerebras"].slug == "cerebras"
+    reg = await fetch_registry(MODEL)
+    assert len(reg) == 23
+    by_slug = {p.slug: p for p in reg}
+    assert len(by_slug) == 23
+    assert by_slug["darkbloom/fp4"].declared_quant == "fp4"
+    cb = by_slug["cerebras/fp16"]
+    assert cb.declared_quant == "fp16" and cb.name == "Cerebras"
+    assert cb.price_in == pytest.approx(9.9e-07) and cb.price_out == pytest.approx(1.49e-06)
+    assert [p.slug for p in reg if p.is_reference] == ["cerebras/fp16"]
+    pi = [p.slug for p in reg if p.name == "PrimeIntellect"]
+    assert sorted(pi) == ["primeintellect/fast", "primeintellect/flex", "primeintellect/fp8"]
+    assert by_slug["chutes/fp8"].supports_logprobs is False
+    assert sum(not p.supports_logprobs for p in reg) == 5
+    assert by_slug["modal"].declared_quant == "unknown"

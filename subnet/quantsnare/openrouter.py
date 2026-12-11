@@ -56,10 +56,6 @@ def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=_transport, timeout=TIMEOUT_S)
 
 
-def _slug_of(endpoint: dict) -> str:
-    return endpoint.get("tag") or endpoint["provider_name"].lower().replace(" ", "-")
-
-
 async def fetch_registry(model: str) -> list[ProviderInfo]:
     """GET /models/{model}/endpoints (public) -> one ProviderInfo per serving endpoint."""
     try:
@@ -73,7 +69,7 @@ async def fetch_registry(model: str) -> list[ProviderInfo]:
     for ep in resp.json()["data"]["endpoints"]:
         pricing = ep.get("pricing") or {}
         info = ProviderInfo(
-            slug=_slug_of(ep),
+            slug=ep["tag"],  # endpoint tag, e.g. cerebras/fp16: what provider.order takes
             name=ep["provider_name"],
             declared_quant=ep.get("quantization") or "unknown",
             is_reference=ep["provider_name"] == REFERENCE_PROVIDER,
