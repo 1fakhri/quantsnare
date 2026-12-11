@@ -19,7 +19,8 @@ async def test_pinned_cerebras_returns_logprobs():
     cb = reg["cerebras/fp16"]
     assert cb.slug == "cerebras/fp16" and cb.is_reference and cb.declared_quant == "fp16"
     res = await chat(
-        cb.slug, MODEL, [{"role": "user", "content": "Say the word blue."}], max_tokens=16
+        cb.slug, MODEL, [{"role": "user", "content": "Say the word blue."}], max_tokens=16,
+        api_key=os.environ["OPENROUTER_API_KEY"],
     )
     assert res.text.strip() != "" or res.tokens
     assert res.tokens and res.logprobs and res.logprobs[0]

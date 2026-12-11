@@ -7,7 +7,6 @@ provider (`allow_fallbacks: false`) so a silent re-route can never hide a mutati
 from __future__ import annotations
 
 import asyncio
-import os
 
 import httpx
 
@@ -17,10 +16,23 @@ BASE_URL = "https://openrouter.ai/api/v1"
 REFERENCE_PROVIDER = "Cerebras"
 MAX_TOKENS_CAP = 64
 TIMEOUT_S = 30.0
+REQUEST_DEADLINE_S = 30.0  # total wall-clock cap per HTTP attempt
 MAX_RETRY_AFTER_S = 10.0
 
 # Fields the caller's `extra` may never override.
-_PROTECTED = frozenset({"provider", "logprobs", "top_logprobs", "reasoning", "model"})
+_PROTECTED = frozenset(
+    {
+        "provider",
+        "logprobs",
+        "top_logprobs",
+        "reasoning",
+        "model",
+        "max_tokens",
+        "messages",
+        "temperature",
+        "top_p",
+    }
+)
 
 # (model, slug) -> (price_in, price_out), filled by fetch_registry, used for cost fallback.
 _PRICES: dict[tuple[str, str], tuple[float, float]] = {}
@@ -45,11 +57,10 @@ class EndpointUnavailable(OpenRouterError):
     """5xx, timeout, or the pinned provider refused (no fallback allowed)."""
 
 
-def _headers(api_key: str | None) -> dict[str, str]:
-    key = api_key or os.environ.get("OPENROUTER_API_KEY", "")
-    if not key:
-        raise OpenRouterError("OPENROUTER_API_KEY is not set")
-    return {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+def _headers(api_key: str) -> dict[str, str]:
+    if not api_key:
+        raise OpenRouterError("api_key is empty")
+    return {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
 
 def _client() -> httpx.AsyncClient:
@@ -165,8 +176,8 @@ async def chat(
     temperature: float = 0,
     top_p: float | None = None,
     extra: dict | None = None,
+    api_key: str,
     prices: tuple[float, float] | None = None,
-    api_key: str | None = None,
 ) -> ChatResult:
     """One pinned chat completion. Raises CreditExhausted, RateLimited or EndpointUnavailable."""
     body = _build_body(provider_slug, model, messages, max_tokens, temperature, top_p, extra)
@@ -175,12 +186,27 @@ async def chat(
     async with _client() as client:
         while True:
             try:
-                resp = await client.post(f"{BASE_URL}/chat/completions", json=body, headers=headers)
-            except httpx.TimeoutException as exc:
+                async with asyncio.timeout(REQUEST_DEADLINE_S):
+                    resp = await client.post(
+                        f"{BASE_URL}/chat/completions", json=body, headers=headers
+                    )
+            except (TimeoutError, httpx.TimeoutException) as exc:
                 raise EndpointUnavailable("timeout") from exc
             except httpx.HTTPError as exc:
                 raise EndpointUnavailable(f"transport error: {type(exc).__name__}") from exc
             code = resp.status_code
+            data: dict = {}
+            if code == 200:
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise EndpointUnavailable("non-JSON response") from exc
+                err = data.get("error")
+                if err:
+                    # OpenRouter can report 402/429 inside a 200 body; honour the embedded code.
+                    code = err.get("code") if isinstance(err, dict) else None
+                    if code not in (402, 429):
+                        raise EndpointUnavailable(f"provider error: {str(err)[:300]}")
             if code == 402:
                 raise CreditExhausted("OpenRouter credit exhausted (402)")
             if code == 429:
@@ -195,10 +221,4 @@ async def chat(
                 continue
             if code != 200:
                 raise EndpointUnavailable(f"HTTP {code}: {resp.text[:300]}")
-            try:
-                data = resp.json()
-            except ValueError as exc:
-                raise EndpointUnavailable("non-JSON response") from exc
-            if data.get("error"):
-                raise EndpointUnavailable(f"provider error: {str(data['error'])[:300]}")
             return _parse_result(data, model, provider_slug, prices)

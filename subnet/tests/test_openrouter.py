@@ -9,18 +9,21 @@ from quantsnare.openrouter import (
     CreditExhausted,
     EndpointUnavailable,
     RateLimited,
-    chat,
     fetch_registry,
 )
+from quantsnare.openrouter import chat as _chat
 
 FIX = Path(__file__).parent / "fixtures" / "openrouter_endpoints_qwen3.8-27b.json"
 MODEL = "qwen/qwen3.8-27b"
 MSGS = [{"role": "user", "content": "hi"}]
 
 
+async def chat(*args, **kw):
+    return await _chat(*args, api_key="test-key", **kw)
+
+
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setattr(orr, "_PRICES", {})
     yield
     monkeypatch.setattr(orr, "_transport", None)
@@ -75,7 +78,10 @@ async def test_max_tokens_cap_and_protected_extra(monkeypatch):
     use(monkeypatch, lambda r: ok_response())
     with pytest.raises(ValueError):
         await chat("c", MODEL, MSGS, max_tokens=65)
-    for key in ("provider", "logprobs", "top_logprobs", "reasoning", "model"):
+    for key in (
+        "provider", "logprobs", "top_logprobs", "reasoning", "model",
+        "max_tokens", "messages", "temperature", "top_p",
+    ):
         with pytest.raises(ValueError):
             await chat("c", MODEL, MSGS, max_tokens=8, extra={key: 1})
 
@@ -118,6 +124,66 @@ async def test_429_then_success(monkeypatch):
     monkeypatch.setattr(orr.asyncio, "sleep", fake_sleep)
     use(monkeypatch, lambda r: httpx.Response(429) if not n.append(1) and len(n) == 1 else ok_response())
     assert (await chat("c", MODEL, MSGS, max_tokens=8)).text == "hello"
+
+
+async def test_200_with_embedded_402_raises_credit_exhausted(monkeypatch):
+    use(monkeypatch, lambda r: httpx.Response(200, json={"error": {"code": 402, "message": "x"}}))
+    with pytest.raises(CreditExhausted):
+        await chat("c", MODEL, MSGS, max_tokens=8)
+
+
+async def test_200_with_embedded_429_retries_then_succeeds(monkeypatch):
+    n = []
+
+    async def fake_sleep(s):
+        pass
+
+    monkeypatch.setattr(orr.asyncio, "sleep", fake_sleep)
+
+    def handler(r):
+        n.append(1)
+        if len(n) == 1:
+            return httpx.Response(200, json={"error": {"code": 429}})
+        return ok_response()
+
+    use(monkeypatch, handler)
+    assert (await chat("c", MODEL, MSGS, max_tokens=8)).text == "hello"
+    assert len(n) == 2
+
+
+async def test_200_with_embedded_429_twice_raises_rate_limited(monkeypatch):
+    async def fake_sleep(s):
+        pass
+
+    monkeypatch.setattr(orr.asyncio, "sleep", fake_sleep)
+    use(monkeypatch, lambda r: httpx.Response(200, json={"error": {"code": 429}}))
+    with pytest.raises(RateLimited):
+        await chat("c", MODEL, MSGS, max_tokens=8)
+
+
+async def test_200_with_other_embedded_error_is_unavailable(monkeypatch):
+    use(monkeypatch, lambda r: httpx.Response(200, json={"error": {"code": 502}}))
+    with pytest.raises(EndpointUnavailable):
+        await chat("c", MODEL, MSGS, max_tokens=8)
+
+
+async def test_total_deadline_maps_to_unavailable(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(orr, "REQUEST_DEADLINE_S", 0.05)
+
+    async def handler(req):
+        await asyncio.sleep(5)
+        return ok_response()
+
+    use(monkeypatch, handler)
+    with pytest.raises(EndpointUnavailable):
+        await chat("c", MODEL, MSGS, max_tokens=8)
+
+
+async def test_api_key_is_required():
+    with pytest.raises(TypeError):
+        await _chat("c", MODEL, MSGS, max_tokens=8)
 
 
 async def test_timeout_raises_unavailable(monkeypatch):
