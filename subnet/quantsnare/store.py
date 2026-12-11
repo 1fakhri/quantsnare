@@ -16,15 +16,28 @@ locks the store for 30 days past that). A normal round makes exactly 4 PUTs:
   2. rounds/<id>.json   the full reveal
   3. index.json
   4. verdicts/latest.json
-start_round / record_plan_commit / record_incentive only accumulate in memory. A round aborted
-for credit writes 2 (its round doc marked paused_credit, and index.json). Every HTTP attempt
+start_round / record_plan_commit / record_incentive / abort_round only change memory. A round
+aborted for credit writes 2 (its round doc marked paused_credit, and index.json). Every HTTP attempt
 (retries included) is charged to a rolling 30-day WriteBudget; past its cap, writes raise
 BlobBudgetExhausted and nothing is sent. No list or delete calls are made by the round loop.
 
 Documents (see build/spec.md "Data model" and the Task 10 rulings):
   rounds/<id>.json      before reveal: exactly PRE_REVEAL_KEYS (writer invariant: no provider,
                         role, family or params); at reveal overwritten with the full reveal
-  index.json            status, headline, last 50 rounds (newest first), incentive per kind
+  index.json            status, headline (latest round with valid verdicts), last 50 rounds
+                        (newest first), incentive per kind
+                        rounds[].status is one of:
+                          sealed         plan committed, verdicts not yet revealed (in progress)
+                          revealed       the full reveal document was written
+                          paused_credit  aborted unscored: OpenRouter credit ran out
+                          failed         aborted by any other error, or its reveal document
+                                         could not be written; rounds/<id>.json, if present,
+                                         still holds the pre-reveal ("sealed") version
+                        A round whose sealed verdicts all failed to open has headline null and
+                        "no_valid_verdicts": true (doc and entry), never a "caught 0%".
+                        incentive[kind] = [{round_id, value}]: chain incentive summed per kind,
+                        read at the START of round round_id + 1 (lagged: round round_id's
+                        commit-reveal weights need a reveal and an epoch to show up)
   verdicts/latest.json  {payload_json, signature_hex, validator_ss58}: the signed buyer list
 The read-write token is never logged and never appears in an exception message.
 """
@@ -312,11 +325,22 @@ class Store:
         await self._put_round()
 
     def record_incentive(self, round_id: int, by_kind: Mapping[str, float]) -> None:
-        """Stage chain incentive per miner kind; written with the next index write."""
+        """Stage chain incentive per miner kind for `round_id` (read lagged, at the start of the
+        next round); written with the next index write. Re-recording a round replaces it."""
         for kind, value in by_kind.items():
-            series = self._incentive.setdefault(kind, [])
+            series = [e for e in self._incentive.get(kind, []) if e.get("round_id") != round_id]
             series.append({"round_id": round_id, "value": round(float(value), 6)})
-            del series[:-MAX_ROUNDS]
+            self._incentive[kind] = series[-MAX_ROUNDS:]
+
+    def abort_round(self) -> None:
+        """The staged round failed (not for credit): mark its index entry "failed", in memory
+        only; the next index write publishes it. A revealed or paused round is left alone."""
+        if self._doc is None or self._doc["status"] != "sealed":
+            return
+        self._doc["status"] = "failed"
+        if any(r["id"] == self._doc["id"] for r in self._rounds):
+            self._set_entry({"id": self._doc["id"], "status": "failed",
+                             "started_at": self._doc["started_at"]})
 
     async def reveal_round(
         self,
@@ -324,18 +348,24 @@ class Store:
         scores: Mapping[str, float],
         verdicts: Mapping[str, Verdicts | None],
         real_verdicts: Mapping[str, float],
-        headline: Headline,
+        headline: Headline | None,
         cost: float,
         signed_list: dict,
         *,
         unavailable: Collection[str],
         miners: Mapping[str, tuple[int, str]],
     ) -> None:
-        """Overwrite rounds/<id>.json with the full reveal, then index.json and the buyer list."""
+        """Overwrite rounds/<id>.json with the full reveal, then index.json and the buyer list.
+
+        `headline` None means no sealed verdict opened: the round publishes headline null and
+        no_valid_verdicts true, and the index headline keeps the last valid one. The entry
+        becomes "revealed" only once the round document is written; if that write fails it
+        becomes "failed" and the error propagates (no index or buyer-list write)."""
         assert self._doc is not None and self._doc["id"] == plan.round_id, "no staged round"
-        head = asdict(headline)
+        head = asdict(headline) if headline is not None else None
         cost = round(cost, 6)
-        self._doc.update(
+        doc = dict(self._doc)
+        doc.update(
             status="revealed",
             plan=plan.model_dump(mode="json"),
             unavailable=sorted(unavailable),
@@ -353,11 +383,19 @@ class Store:
             headline=head,
             cost_usd=cost,
         )
-        self._headline = head
-        self._set_entry({"id": plan.round_id, "status": "revealed",
-                         "started_at": self._doc["started_at"], "headline": head,
-                         "cost_usd": cost})
-        await self._put_round()
+        entry = {"id": plan.round_id, "status": "revealed", "started_at": doc["started_at"],
+                 "headline": head, "cost_usd": cost}
+        if head is None:
+            doc["no_valid_verdicts"] = entry["no_valid_verdicts"] = True
+        try:
+            await self._blob.put_json(f"rounds/{plan.round_id}.json", doc)
+        except BaseException:
+            self.abort_round()
+            raise
+        self._doc = doc
+        if head is not None:
+            self._headline = head
+        self._set_entry(entry)
         await self._put_index()
         await self._blob.put_json("verdicts/latest.json", signed_list)
 

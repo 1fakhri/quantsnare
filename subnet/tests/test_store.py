@@ -336,3 +336,77 @@ async def test_retries_are_charged_to_the_budget():
     with pytest.raises(st.StoreError):
         await client.put_json("a.json", {})
     assert budget.used() == st.MAX_ATTEMPTS
+
+
+# ---- fix round 1: failed rounds, reveal-write failure, no valid verdicts, lagged incentive ---
+
+async def test_failed_round_is_marked_failed_with_no_extra_write(blob, wallet):
+    store = make_store(blob)
+    first = a_plan(1)
+    await run_pre_reveal(store, first)  # the one pre-reveal PUT happened, then the round died
+    store.abort_round()
+    assert len(blob.puts) == 1, "abort_round must not write"
+    second = a_plan(2)
+    await run_pre_reveal(store, second)
+    await reveal(store, second, wallet)
+    rounds = blob.doc("index.json")["rounds"]
+    assert [(r["id"], r["status"]) for r in rounds] == [(2, "revealed"), (1, "failed")]
+    store.abort_round()  # a revealed round is never turned into a failed one
+    assert store._rounds[0]["status"] == "revealed"
+
+
+class FailRoundReveal(FakeBlob):
+    """Refuses the second write of rounds/<id>.json (the reveal) with a 403."""
+
+    def handler(self, req):
+        if req.method == "PUT" and req.url.params["pathname"].startswith("rounds/") and any(
+                r.url.params["pathname"] == req.url.params["pathname"] for r, _ in self.puts):
+            return httpx.Response(403, json={"error": {"code": "forbidden"}})
+        return super().handler(req)
+
+
+async def test_reveal_write_failure_never_advertises_revealed(wallet):
+    blob = FailRoundReveal()
+    store = make_store(blob)
+    plan = a_plan(1)
+    await run_pre_reveal(store, plan)
+    with pytest.raises(st.StoreError):
+        await reveal(store, plan, wallet)
+    assert [r.url.params["pathname"] for r, _ in blob.puts] == ["rounds/1.json"]  # no index
+    assert store._rounds[0] == {"id": 1, "status": "failed",
+                                "started_at": store._rounds[0]["started_at"]}
+    second = a_plan(2)
+    store.start_round(2, [e.label for e in second.endpoints], 1)
+    store.record_plan_commit("00" * 32, 99)
+    await store.set_status("paused_credit")  # the next index write carries the failed entry
+    rounds = blob.doc("index.json")["rounds"]
+    assert [(r["id"], r["status"]) for r in rounds] == [(2, "paused_credit"), (1, "failed")]
+    assert blob.doc("rounds/1.json")["status"] == "sealed"
+
+
+async def test_round_with_no_valid_verdicts_has_null_headline(blob, wallet):
+    store = make_store(blob)
+    first = a_plan(1)
+    await run_pre_reveal(store, first)
+    await reveal(store, first, wallet)  # a normal round: caught 80%
+    plan = a_plan(2)
+    await run_pre_reveal(store, plan)
+    await store.reveal_round(plan, {"5MinerA": 0.0}, {"5MinerA": None}, {}, None, 0.01,
+                             {"payload_json": "{}", "signature_hex": "", "validator_ss58": "v"},
+                             unavailable=set(), miners={"5MinerA": (3, "reference")})
+    doc = blob.doc("rounds/2.json")
+    assert doc["headline"] is None and doc["no_valid_verdicts"] is True
+    index = blob.doc("index.json")
+    entry = index["rounds"][0]
+    assert entry["id"] == 2 and entry["headline"] is None and entry["no_valid_verdicts"] is True
+    assert index["headline"]["caught_pct"] == 80.0  # the last valid headline, never "caught 0%"
+    assert "no_valid_verdicts" not in index["rounds"][1]
+
+
+async def test_incentive_rerecorded_for_a_round_replaces_it(blob, wallet):
+    store = make_store(blob)
+    store.record_incentive(4, {"reference": 0.1})
+    store.record_incentive(4, {"reference": 0.7})
+    store.record_incentive(5, {"reference": 0.8})
+    assert store._incentive == {"reference": [{"round_id": 4, "value": 0.7},
+                                              {"round_id": 5, "value": 0.8}]}
