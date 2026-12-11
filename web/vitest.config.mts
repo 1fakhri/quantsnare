@@ -10,7 +10,9 @@ export default defineConfig({
     },
   },
   test: {
+    // node by default; component and page tests opt into jsdom with a docblock
     environment: "node",
-    include: ["lib/**/*.test.ts", "app/**/*.test.ts"],
+    include: ["lib/**/*.test.ts", "app/**/*.test.{ts,tsx}", "components/**/*.test.tsx"],
+    setupFiles: ["./vitest.setup.ts"],
   },
 });

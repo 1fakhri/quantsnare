@@ -29,6 +29,13 @@
  * Never add a short `revalidate`, a cache-busting query, a client-side poll, or a fetch of a
  * round id the index does not list as revealed.
  *
+ * Page cadence: app/page.tsx re-renders at most every 300 s (`export const revalidate`). That only
+ * re-runs the render (fresh relative times, staleness, the reveal clock); the fetches below keep
+ * their own revalidate, so a page re-render is served from the data cache and costs no Blob read.
+ *
+ * Known-truth lookback (Task 12): at most 5 revealed round documents per data-cache period, each
+ * cached 24 h like any revealed round, so it adds nothing beyond the "old rounds" line above.
+ *
  * Errors: a 404 is null; a malformed document is null plus a console warning; an unreachable store
  * (network error, 5xx) throws FeedUnavailableError, so ISR keeps serving the last good page and a
  * first render falls back to the error boundary instead of caching an error page.
@@ -48,6 +55,7 @@ import {
   type Series,
   type SignedVerdictList,
 } from "./schema";
+import { knownTruthRows, type KnownTruthRow } from "./board";
 import { isLocalNetwork, kindRank } from "./status";
 
 export const LATEST_TAG = "latest";
@@ -72,7 +80,13 @@ function blobBase(): string {
 
 const MALFORMED = Symbol("malformed");
 
-async function readJson(path: string, tags: string[], revalidate: number): Promise<unknown> {
+/**
+ * Reads one public document: its parsed JSON, null for a 404, MALFORMED for unparseable bytes.
+ * Throws FeedUnavailableError when the store can't be reached.
+ */
+export type DocReader = (path: string, tags: string[], revalidate: number) => Promise<unknown>;
+
+const blobRead: DocReader = async (path, tags, revalidate) => {
   let res: Response;
   try {
     res = await fetch(`${blobBase()}/${path}`, { next: { tags, revalidate } });
@@ -87,7 +101,7 @@ async function readJson(path: string, tags: string[], revalidate: number): Promi
   } catch {
     return MALFORMED;
   }
-}
+};
 
 function validate<T>(path: string, raw: unknown, schema: ZodType<T>): T | null {
   if (raw === null) return null;
@@ -102,9 +116,15 @@ function validate<T>(path: string, raw: unknown, schema: ZodType<T>): T | null {
   return parsed.data;
 }
 
-async function getIndex(): Promise<PublicIndex | null> {
-  return validate("index.json", await readJson("index.json", [LATEST_TAG], LATEST_S), IndexSchema);
-}
+/** Why a round has no document to show. */
+export type RoundMiss = "not_found" | "failed" | "sealed" | "paused_credit" | "older_than_window";
+export type RoundLookup = { round: RevealedRound; reason: null } | { round: null; reason: RoundMiss };
+
+/** Known-truth lookback result: the newest round (of at most 5 read) with a declared-fp4 target. */
+export type KnownTruth =
+  | { roundId: number; rows: KnownTruthRow[]; scanned: number }
+  | { roundId: null; rows: []; scanned: number };
+export const KNOWN_TRUTH_MAX_ROUNDS = 5;
 
 function toRoundId(id: number | string): number | null {
   const n = typeof id === "string" ? (/^\d{1,15}$/.test(id) ? Number(id) : NaN) : id;
@@ -114,104 +134,148 @@ function toRoundId(id: number | string): number | null {
 /** Newest first, whatever order the index happens to hold. */
 const byIdDesc = (index: PublicIndex) => [...index.rounds].sort((a, b) => b.id - a.id);
 
-/** Why a round has no document to show. */
-export type RoundMiss = "not_found" | "failed" | "sealed" | "paused_credit" | "older_than_window";
-export type RoundLookup = { round: RevealedRound; reason: null } | { round: null; reason: RoundMiss };
-
 /**
- * Reads rounds/<id>.json only when the index lists `id` as revealed; everything else is answered
- * from the index without a Blob read (Next caches only 200s, so fetching unlisted ids would let
- * any visitor spend the read quota).
+ * The data layer over one document source. The app uses the Blob feed below; dev-only UI-gate
+ * fixtures (lib/devFixtures.ts) use an in-memory map with exactly the same validation.
  */
-async function readRound(id: number, index: PublicIndex | null): Promise<RoundLookup> {
-  if (!index) return { round: null, reason: "not_found" };
-  const entry = index.rounds.find((r) => r.id === id);
-  if (!entry) {
-    const older = index.rounds.length > 0 && id < Math.min(...index.rounds.map((r) => r.id));
-    return { round: null, reason: older ? "older_than_window" : "not_found" };
+export function makeFeed(read: DocReader) {
+  async function getIndex(): Promise<PublicIndex | null> {
+    return validate("index.json", await read("index.json", [LATEST_TAG], LATEST_S), IndexSchema);
   }
-  if (entry.status !== "revealed") return { round: null, reason: entry.status };
-  const path = `rounds/${id}.json`;
-  const round = validate(path, await readJson(path, [roundTag(id)], REVEALED_S), RoundSchema);
-  if (!round) return { round: null, reason: "not_found" };
-  if (round.id !== id) {
-    console.warn(`[data] ignoring ${path}: it holds round ${round.id}`);
-    return { round: null, reason: "not_found" };
+
+
+
+  /**
+   * Reads rounds/<id>.json only when the index lists `id` as revealed; everything else is answered
+   * from the index without a Blob read (Next caches only 200s, so fetching unlisted ids would let
+   * any visitor spend the read quota).
+   */
+  async function readRound(id: number, index: PublicIndex | null): Promise<RoundLookup> {
+    if (!index) return { round: null, reason: "not_found" };
+    const entry = index.rounds.find((r) => r.id === id);
+    if (!entry) {
+      const older = index.rounds.length > 0 && id < Math.min(...index.rounds.map((r) => r.id));
+      return { round: null, reason: older ? "older_than_window" : "not_found" };
+    }
+    if (entry.status !== "revealed") return { round: null, reason: entry.status };
+    const path = `rounds/${id}.json`;
+    const round = validate(path, await read(path, [roundTag(id)], REVEALED_S), RoundSchema);
+    if (!round) return { round: null, reason: "not_found" };
+    if (round.id !== id) {
+      console.warn(`[data] ignoring ${path}: it holds round ${round.id}`);
+      return { round: null, reason: "not_found" };
+    }
+    // a CDN copy that still predates the reveal: never shown as revealed, never with a plan
+    if (round.status !== "revealed") return { round: null, reason: "sealed" };
+    return { round, reason: null };
   }
-  // a CDN copy that still predates the reveal: never shown as revealed, never with a plan
-  if (round.status !== "revealed") return { round: null, reason: "sealed" };
-  return { round, reason: null };
-}
 
-/** A round with the reason it is missing. Invalid ids are "not_found" without any fetch. */
-export async function lookupRound(id: number | string): Promise<RoundLookup> {
-  const n = toRoundId(id);
-  if (n === null) return { round: null, reason: "not_found" };
-  return readRound(n, await getIndex());
-}
-
-/** One revealed round document, or null (see lookupRound for why). */
-export async function getRound(id: number | string): Promise<PublicRound | null> {
-  return (await lookupRound(id)).round;
-}
-
-/** The newest revealed round. A round in progress has no document: see Scoreboard.inProgress. */
-export async function getLatestRound(): Promise<PublicRound | null> {
-  const index = await getIndex();
-  const entry = index && byIdDesc(index).find((r) => r.status === "revealed");
-  return entry ? (await readRound(entry.id, index)).round : null;
-}
-
-async function getSignedVerdicts(): Promise<SignedVerdictList | null> {
-  const path = "verdicts/latest.json";
-  const env = validate(path, await readJson(path, [LATEST_TAG], LATEST_S), SignedEnvelopeSchema);
-  if (!env) return null;
-  let raw: unknown;
-  try {
-    raw = JSON.parse(env.payload_json);
-  } catch {
-    raw = MALFORMED;
+  /** A round with the reason it is missing. Invalid ids are "not_found" without any fetch. */
+  async function lookupRound(id: number | string): Promise<RoundLookup> {
+    const n = toRoundId(id);
+    if (n === null) return { round: null, reason: "not_found" };
+    return readRound(n, await getIndex());
   }
-  const payload = validate(`${path} payload_json`, raw, VerdictPayloadSchema);
-  return payload
-    ? { payloadJson: env.payload_json, signatureHex: env.signature_hex, validatorSs58: env.validator_ss58, payload }
-    : null;
+
+  /** One revealed round document, or null (see lookupRound for why). */
+  async function getRound(id: number | string): Promise<PublicRound | null> {
+    return (await lookupRound(id)).round;
+  }
+
+  /** The newest revealed round. A round in progress has no document: see Scoreboard.inProgress. */
+  async function getLatestRound(): Promise<PublicRound | null> {
+    const index = await getIndex();
+    const entry = index && byIdDesc(index).find((r) => r.status === "revealed");
+    return entry ? (await readRound(entry.id, index)).round : null;
+  }
+
+  async function getSignedVerdicts(): Promise<SignedVerdictList | null> {
+    const path = "verdicts/latest.json";
+    const env = validate(path, await read(path, [LATEST_TAG], LATEST_S), SignedEnvelopeSchema);
+    if (!env) return null;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(env.payload_json);
+    } catch {
+      raw = MALFORMED;
+    }
+    const payload = validate(`${path} payload_json`, raw, VerdictPayloadSchema);
+    return payload
+      ? { payloadJson: env.payload_json, signatureHex: env.signature_hex, validatorSs58: env.validator_ss58, payload }
+      : null;
+  }
+
+  /** null when index.json does not exist yet (no round has been published) or is malformed. */
+  async function getScoreboard(): Promise<Scoreboard | null> {
+    const index = await getIndex();
+    if (!index) return null;
+    const ordered = byIdDesc(index);
+    const newestRevealed = ordered.find((r) => r.status === "revealed");
+    const [lookup, verdicts] = await Promise.all([
+      newestRevealed ? readRound(newestRevealed.id, index) : Promise.resolve(null),
+      getSignedVerdicts(),
+    ]);
+    const latestRevealed = lookup?.round ?? null;
+    const newest = ordered[0];
+    const inProgress: SealedEntry | null = newest?.status === "sealed" ? newest : null;
+    return {
+      index,
+      status: index.status,
+      // paused_credit overwrites "local_chain" in status, so the network decides too
+      localChain: index.status === "local_chain" || isLocalNetwork(index.network),
+      headline: index.headline,
+      latestRevealed,
+      inProgress,
+      noValidVerdicts: latestRevealed !== null && latestRevealed.headline === null,
+      verdicts,
+    };
+  }
+
+  /**
+   * Incentive per miner kind, in the fixed kind order (which also fixes palette slots).
+   * Lagged: point {round_id: N} was read at the start of round N + 1 (see `Series`).
+   */
+  async function getIncentiveSeries(): Promise<Series[]> {
+    const index = await getIndex();
+    if (!index) return [];
+    return Object.entries(index.incentive)
+      .map(([kind, points]) => ({ kind, points: [...points].sort((a, b) => a.round_id - b.round_id) }))
+      .sort((a, b) => kindRank(a.kind) - kindRank(b.kind) || a.kind.localeCompare(b.kind));
+  }
+
+  /** A revealed round listed in `index`, or null (no read unless the index lists it as revealed). */
+  async function getRevealedRound(id: number, index: PublicIndex): Promise<RevealedRound | null> {
+    return (await readRound(id, index)).round;
+  }
+
+  /**
+   * Targets declaring fp4 in the latest revealed round, else the newest earlier revealed round
+   * that sampled one. Reads at most KNOWN_TRUTH_MAX_ROUNDS round documents in all (the latest
+   * one is reused from the scoreboard), each cached 24 h.
+   */
+  async function findKnownTruth(sb: Scoreboard): Promise<KnownTruth> {
+    const candidates = byIdDesc(sb.index)
+      .filter((r) => r.status === "revealed")
+      .slice(0, KNOWN_TRUTH_MAX_ROUNDS);
+    let scanned = 0;
+    for (const entry of candidates) {
+      const round =
+        sb.latestRevealed?.id === entry.id ? sb.latestRevealed : (await readRound(entry.id, sb.index)).round;
+      scanned += 1;
+      if (!round) continue;
+      const rows = knownTruthRows(round);
+      if (rows.length) return { roundId: round.id, rows, scanned };
+    }
+    return { roundId: null, rows: [], scanned };
+  }
+
+  return { getScoreboard, getRound, lookupRound, getLatestRound, getIncentiveSeries, getRevealedRound, findKnownTruth };
 }
 
-/** null when index.json does not exist yet (no round has been published) or is malformed. */
-export async function getScoreboard(): Promise<Scoreboard | null> {
-  const index = await getIndex();
-  if (!index) return null;
-  const ordered = byIdDesc(index);
-  const newestRevealed = ordered.find((r) => r.status === "revealed");
-  const [lookup, verdicts] = await Promise.all([
-    newestRevealed ? readRound(newestRevealed.id, index) : Promise.resolve(null),
-    getSignedVerdicts(),
-  ]);
-  const latestRevealed = lookup?.round ?? null;
-  const newest = ordered[0];
-  const inProgress: SealedEntry | null = newest?.status === "sealed" ? newest : null;
-  return {
-    index,
-    status: index.status,
-    // paused_credit overwrites "local_chain" in status, so the network decides too
-    localChain: index.status === "local_chain" || isLocalNetwork(index.network),
-    headline: index.headline,
-    latestRevealed,
-    inProgress,
-    noValidVerdicts: latestRevealed !== null && latestRevealed.headline === null,
-    verdicts,
-  };
-}
+export type Feed = ReturnType<typeof makeFeed>;
 
-/**
- * Incentive per miner kind, in the fixed kind order (which also fixes palette slots).
- * Lagged: point {round_id: N} was read at the start of round N + 1 (see `Series`).
- */
-export async function getIncentiveSeries(): Promise<Series[]> {
-  const index = await getIndex();
-  if (!index) return [];
-  return Object.entries(index.incentive)
-    .map(([kind, points]) => ({ kind, points: [...points].sort((a, b) => a.round_id - b.round_id) }))
-    .sort((a, b) => kindRank(a.kind) - kindRank(b.kind) || a.kind.localeCompare(b.kind));
-}
+/** The production feed: the public Blob documents. */
+export const blobFeed: Feed = makeFeed(blobRead);
+export const { getScoreboard, getRound, lookupRound, getLatestRound, getIncentiveSeries, getRevealedRound, findKnownTruth } =
+  blobFeed;
+

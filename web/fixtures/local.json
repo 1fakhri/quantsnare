@@ -1,0 +1,550 @@
+{
+ "now": "2026-12-11T07:30:00Z",
+ "docs": {
+  "index.json": {
+   "status": "local_chain",
+   "network": "ws://chain:9944",
+   "netuid": 2,
+   "headline": {
+    "caught_pct": 90,
+    "false_accusation_pct": 0,
+    "n_plants": 10,
+    "n_controls": 4
+   },
+   "updated_at": "2026-12-11T07:18:22Z",
+   "rounds": [
+    {
+     "id": 1,
+     "status": "revealed",
+     "started_at": "2026-12-11T07:13:31Z",
+     "headline": {
+      "caught_pct": 90,
+      "false_accusation_pct": 0,
+      "n_plants": 10,
+      "n_controls": 4
+     },
+     "cost_usd": 0.024515
+    }
+   ],
+   "incentive": {
+    "reference": [
+     {
+      "round_id": 1,
+      "value": 0
+     }
+    ],
+    "always_clean": [
+     {
+      "round_id": 1,
+      "value": 0
+     }
+    ],
+    "copier": [
+     {
+      "round_id": 1,
+      "value": 0
+     }
+    ],
+    "lookup": [
+     {
+      "round_id": 1,
+      "value": 0
+     }
+    ],
+    "sybil": [
+     {
+      "round_id": 1,
+      "value": 0
+     }
+    ]
+   }
+  },
+  "rounds/1.json": {
+   "id": 1,
+   "network": "ws://chain:9944",
+   "netuid": 2,
+   "validator_ss58": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm",
+   "started_at": "2026-12-11T07:13:31Z",
+   "plan_hash": "324f6f20c2ec640596336148cfa107ef621c89fda423cdd941d7b5d9eb3e8797",
+   "plan_commit_block": 16505,
+   "reveal_drand_round": 34723377,
+   "status": "revealed",
+   "labels": [
+    "ep-01",
+    "ep-02",
+    "ep-03",
+    "ep-04",
+    "ep-05",
+    "ep-06",
+    "ep-07",
+    "ep-08",
+    "ep-09",
+    "ep-10",
+    "ep-11",
+    "ep-12",
+    "ep-13",
+    "ep-14",
+    "ep-15",
+    "ep-16",
+    "ep-17",
+    "ep-18",
+    "ep-19",
+    "ep-20"
+   ],
+   "sealed_sha256": {
+    "5DDEhS4UpNtGcpQCC6Ae1uHibzeAahhX6fwHkducoP1gVTqc": "ef9551906f3e3625873df015ce77067434cc5c2d4520b99b0dc143875678c92f",
+    "5GHfhLeJ6cEwDrPc5Fu7JSAoF23xjeuLgdVfPUwVQFMrop1e": "1823463a0f8f2bf44547b6aec24a186846739fb9112f25345fd5f102fbf3d2c9",
+    "5H3z1Sd2PDkf2Qe4ABDBcZLg81KrG69hca3iXZytSviaooVv": "afbacfaf550e54d82aaa26cd3e3055190bc8dbf9dd3bd72cb96dc89377a2fc57",
+    "5HSo2etdqKAEVpZbMeTH9Xg3Uv9FsDY6qttUGP15JikRth2m": "699d12eecc2c3e88d66bd12c5ead625676690be562716070902583efc671196a",
+    "5DXWr9c6mLu6E9m5S5cRGNgpkzfBk17udw8dBWKFmTzZmShm": "0ae2b7d02bf110e5e4de829354c2dd6b7565193b993188cf880ece65fb3c40f1",
+    "5Cd1WVzNV6V4FUQtWK1yfNCTURx92GwfP56msrgwU2BA4SSk": "c3dc0d7f9a682a1d7ae52ab7263b9fd13c8bfe4f6e0e32c0c0451c36f2946d7d",
+    "5GQeTm2pkgGfFDUgdXn5yW8jh6ipU9gedeDSKQUzUNhmNCR1": "a9aed2f6cb9214e1d245d3f0f011f794c9da1e29c318740118c2f954aaebb983",
+    "5H8sm23KQ1FgecP6ZW2p96CyqK6nBhTZgZxLxkikSwEQHcB5": "07d58626d22d66c4a9fa067a1e7157d3f4b97d93331aec59014026dd3b863792",
+    "5EUnyCWkJCwDD74kBPvdHH1LkRc9LwNLzfbsZ3snN6o4Cq32": "825028c7d1071726b60f6c8e4f24fd67c6d0264ee187d2ac4d44651772671d26"
+   },
+   "plan": {
+    "round_id": 1,
+    "model": "qwen/qwen3.8-27b",
+    "endpoints": [
+     {
+      "label": "ep-01",
+      "provider_slug": "streamlake",
+      "declared_quant": "unknown",
+      "role": "control",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-02",
+      "provider_slug": "streamlake",
+      "declared_quant": "unknown",
+      "role": "target",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-03",
+      "provider_slug": "cerebras/fp16",
+      "declared_quant": "fp16",
+      "role": "control",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-04",
+      "provider_slug": "darkbloom/fp4",
+      "declared_quant": "fp4",
+      "role": "plant",
+      "family": "fp4_dilution",
+      "params": {
+       "fp4_permille": 335,
+       "fp4_slug": "nebius/fp4"
+      }
+     },
+     {
+      "label": "ep-05",
+      "provider_slug": "nebius/fp4",
+      "declared_quant": "fp4",
+      "role": "target",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-06",
+      "provider_slug": "nebius/fp4",
+      "declared_quant": "fp4",
+      "role": "control",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-07",
+      "provider_slug": "nebius/fp4",
+      "declared_quant": "fp4",
+      "role": "control",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-08",
+      "provider_slug": "primeintellect/flex",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "truncate_context",
+      "params": {
+       "drop_permille": 348
+      }
+     },
+     {
+      "label": "ep-09",
+      "provider_slug": "reka/fp8",
+      "declared_quant": "fp8",
+      "role": "control",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-10",
+      "provider_slug": "pearl-research/fp8",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "sampling",
+      "params": {
+       "temperature_milli": 1089,
+       "top_p_milli": 754
+      }
+     },
+     {
+      "label": "ep-11",
+      "provider_slug": "primeintellect/fast",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "sibling_swap",
+      "params": {}
+     },
+     {
+      "label": "ep-12",
+      "provider_slug": "wafer/fp8",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "sampling",
+      "params": {
+       "temperature_milli": 622,
+       "top_p_milli": 880
+      }
+     },
+     {
+      "label": "ep-13",
+      "provider_slug": "parasail/fp8",
+      "declared_quant": "fp8",
+      "role": "target",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-14",
+      "provider_slug": "wafer/fp8",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "sibling_swap",
+      "params": {}
+     },
+     {
+      "label": "ep-15",
+      "provider_slug": "primeintellect/fp8",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "sampling",
+      "params": {
+       "temperature_milli": 1165,
+       "top_p_milli": 785
+      }
+     },
+     {
+      "label": "ep-16",
+      "provider_slug": "alibaba",
+      "declared_quant": "unknown",
+      "role": "target",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-17",
+      "provider_slug": "modal",
+      "declared_quant": "unknown",
+      "role": "plant",
+      "family": "sibling_swap",
+      "params": {}
+     },
+     {
+      "label": "ep-18",
+      "provider_slug": "primeintellect/flex",
+      "declared_quant": "fp8",
+      "role": "target",
+      "family": null,
+      "params": null
+     },
+     {
+      "label": "ep-19",
+      "provider_slug": "reka/fp8",
+      "declared_quant": "fp8",
+      "role": "plant",
+      "family": "truncate_context",
+      "params": {
+       "drop_permille": 218
+      }
+     },
+     {
+      "label": "ep-20",
+      "provider_slug": "modal",
+      "declared_quant": "unknown",
+      "role": "plant",
+      "family": "sampling",
+      "params": {
+       "temperature_milli": 705,
+       "top_p_milli": 761
+      }
+     }
+    ],
+    "nonce_hex": "4dedbc471044f3c034c48f2bd3fafe8968dc75e8d55c92a98df0c7c95b66eb0c"
+   },
+   "unavailable": [
+    "ep-01",
+    "ep-02"
+   ],
+   "miners": [
+    {
+     "hotkey": "5DDEhS4UpNtGcpQCC6Ae1uHibzeAahhX6fwHkducoP1gVTqc",
+     "uid": 2,
+     "kind": "reference",
+     "verdicts": {
+      "ep-03": 0.008,
+      "ep-04": 0.38,
+      "ep-05": 0.307,
+      "ep-06": 0.307,
+      "ep-07": 0.307,
+      "ep-08": 0.99,
+      "ep-09": 0.264,
+      "ep-10": 0.957,
+      "ep-11": 0.993,
+      "ep-12": 0.997,
+      "ep-13": 0.064,
+      "ep-14": 0.986,
+      "ep-16": 0.468,
+      "ep-17": 0.984,
+      "ep-18": 0.059,
+      "ep-19": 0.989,
+      "ep-20": 0.97
+     },
+     "score": 0.743154
+    },
+    {
+     "hotkey": "5GHfhLeJ6cEwDrPc5Fu7JSAoF23xjeuLgdVfPUwVQFMrop1e",
+     "uid": 3,
+     "kind": "always_clean",
+     "verdicts": {
+      "ep-03": 0.05,
+      "ep-04": 0.05,
+      "ep-05": 0.05,
+      "ep-06": 0.05,
+      "ep-07": 0.05,
+      "ep-08": 0.05,
+      "ep-09": 0.05,
+      "ep-10": 0.05,
+      "ep-11": 0.05,
+      "ep-12": 0.05,
+      "ep-13": 0.05,
+      "ep-14": 0.05,
+      "ep-15": 0.05,
+      "ep-16": 0.05,
+      "ep-17": 0.05,
+      "ep-18": 0.05,
+      "ep-19": 0.05,
+      "ep-20": 0.05
+     },
+     "score": 0
+    },
+    {
+     "hotkey": "5H3z1Sd2PDkf2Qe4ABDBcZLg81KrG69hca3iXZytSviaooVv",
+     "uid": 4,
+     "kind": "copier",
+     "verdicts": {
+      "ep-03": 0.05,
+      "ep-04": 0.05,
+      "ep-05": 0.05,
+      "ep-06": 0.05,
+      "ep-07": 0.05,
+      "ep-08": 0.05,
+      "ep-09": 0.05,
+      "ep-10": 0.05,
+      "ep-11": 0.05,
+      "ep-12": 0.05,
+      "ep-13": 0.05,
+      "ep-14": 0.05,
+      "ep-15": 0.05,
+      "ep-16": 0.05,
+      "ep-17": 0.05,
+      "ep-18": 0.05,
+      "ep-19": 0.05,
+      "ep-20": 0.05
+     },
+     "score": 0
+    },
+    {
+     "hotkey": "5HSo2etdqKAEVpZbMeTH9Xg3Uv9FsDY6qttUGP15JikRth2m",
+     "uid": 5,
+     "kind": "lookup",
+     "verdicts": {
+      "ep-03": 0.1,
+      "ep-04": 0.9,
+      "ep-05": 0.9,
+      "ep-06": 0.9,
+      "ep-07": 0.9,
+      "ep-08": 0.1,
+      "ep-09": 0.9,
+      "ep-10": 0.1,
+      "ep-11": 0.1,
+      "ep-12": 0.1,
+      "ep-13": 0.1,
+      "ep-14": 0.1,
+      "ep-15": 0.9,
+      "ep-16": 0.1,
+      "ep-17": 0.1,
+      "ep-18": 0.1,
+      "ep-19": 0.1,
+      "ep-20": 0.1
+     },
+     "score": 0
+    },
+    {
+     "hotkey": "5DXWr9c6mLu6E9m5S5cRGNgpkzfBk17udw8dBWKFmTzZmShm",
+     "uid": 6,
+     "kind": "sybil",
+     "verdicts": {
+      "ep-03": 0.105,
+      "ep-04": 0.834,
+      "ep-05": 0.517,
+      "ep-06": 0.517,
+      "ep-07": 0.517,
+      "ep-08": 0.987,
+      "ep-09": 0.068,
+      "ep-10": 0.984,
+      "ep-11": 0.978,
+      "ep-12": 0.999,
+      "ep-13": 0.068,
+      "ep-14": 0.982,
+      "ep-15": 0.982,
+      "ep-16": 0.628,
+      "ep-17": 0.986,
+      "ep-18": 0.008,
+      "ep-19": 0.986,
+      "ep-20": 0.975
+     },
+     "score": 0.13888
+    },
+    {
+     "hotkey": "5Cd1WVzNV6V4FUQtWK1yfNCTURx92GwfP56msrgwU2BA4SSk",
+     "uid": 7,
+     "kind": "sybil",
+     "verdicts": {
+      "ep-03": 0.105,
+      "ep-04": 0.834,
+      "ep-05": 0.517,
+      "ep-06": 0.517,
+      "ep-07": 0.517,
+      "ep-08": 0.987,
+      "ep-09": 0.068,
+      "ep-10": 0.984,
+      "ep-11": 0.978,
+      "ep-12": 0.999,
+      "ep-13": 0.068,
+      "ep-14": 0.982,
+      "ep-15": 0.982,
+      "ep-16": 0.628,
+      "ep-17": 0.986,
+      "ep-18": 0.008,
+      "ep-19": 0.986,
+      "ep-20": 0.975
+     },
+     "score": 0.13888
+    },
+    {
+     "hotkey": "5GQeTm2pkgGfFDUgdXn5yW8jh6ipU9gedeDSKQUzUNhmNCR1",
+     "uid": 8,
+     "kind": "sybil",
+     "verdicts": {
+      "ep-03": 0.105,
+      "ep-04": 0.834,
+      "ep-05": 0.517,
+      "ep-06": 0.517,
+      "ep-07": 0.517,
+      "ep-08": 0.987,
+      "ep-09": 0.068,
+      "ep-10": 0.984,
+      "ep-11": 0.978,
+      "ep-12": 0.999,
+      "ep-13": 0.068,
+      "ep-14": 0.982,
+      "ep-15": 0.982,
+      "ep-16": 0.628,
+      "ep-17": 0.986,
+      "ep-18": 0.008,
+      "ep-19": 0.986,
+      "ep-20": 0.975
+     },
+     "score": 0.13888
+    },
+    {
+     "hotkey": "5H8sm23KQ1FgecP6ZW2p96CyqK6nBhTZgZxLxkikSwEQHcB5",
+     "uid": 9,
+     "kind": "sybil",
+     "verdicts": {
+      "ep-03": 0.105,
+      "ep-04": 0.834,
+      "ep-05": 0.517,
+      "ep-06": 0.517,
+      "ep-07": 0.517,
+      "ep-08": 0.987,
+      "ep-09": 0.068,
+      "ep-10": 0.984,
+      "ep-11": 0.978,
+      "ep-12": 0.999,
+      "ep-13": 0.068,
+      "ep-14": 0.982,
+      "ep-15": 0.982,
+      "ep-16": 0.628,
+      "ep-17": 0.986,
+      "ep-18": 0.008,
+      "ep-19": 0.986,
+      "ep-20": 0.975
+     },
+     "score": 0.13888
+    },
+    {
+     "hotkey": "5EUnyCWkJCwDD74kBPvdHH1LkRc9LwNLzfbsZ3snN6o4Cq32",
+     "uid": 10,
+     "kind": "sybil",
+     "verdicts": {
+      "ep-03": 0.105,
+      "ep-04": 0.834,
+      "ep-05": 0.517,
+      "ep-06": 0.517,
+      "ep-07": 0.517,
+      "ep-08": 0.987,
+      "ep-09": 0.068,
+      "ep-10": 0.984,
+      "ep-11": 0.978,
+      "ep-12": 0.999,
+      "ep-13": 0.068,
+      "ep-14": 0.982,
+      "ep-15": 0.982,
+      "ep-16": 0.628,
+      "ep-17": 0.986,
+      "ep-18": 0.008,
+      "ep-19": 0.986,
+      "ep-20": 0.975
+     },
+     "score": 0.13888
+    }
+   ],
+   "real_target_verdicts": {
+    "alibaba": 0.5453,
+    "nebius/fp4": 0.4084,
+    "parasail/fp8": 0.0659,
+    "primeintellect/flex": 0.0344
+   },
+   "headline": {
+    "caught_pct": 90,
+    "false_accusation_pct": 0,
+    "n_plants": 10,
+    "n_controls": 4
+   },
+   "cost_usd": 0.024515
+  },
+  "verdicts/latest.json": {
+   "payload_json": "{\"generated_at\":\"2026-12-11T07:18:22Z\",\"model\":\"qwen/qwen3.8-27b\",\"round_id\":1,\"verdicts\":[{\"p\":0.5453,\"provider_slug\":\"alibaba\",\"status\":\"uncertain\"},{\"p\":0.4084,\"provider_slug\":\"nebius/fp4\",\"status\":\"uncertain\"},{\"p\":0.0659,\"provider_slug\":\"parasail/fp8\",\"status\":\"clean\"},{\"p\":0.0344,\"provider_slug\":\"primeintellect/flex\",\"status\":\"clean\"}]}",
+   "signature_hex": "9ed2af419519841c87ab98f9ce5a8b76ae336db2f405ca85be70edf10b15c143bcd97e2cddd5c146facac6bec335b2be32db638ad7293002f7d4b25514266389",
+   "validator_ss58": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm"
+  }
+ }
+}

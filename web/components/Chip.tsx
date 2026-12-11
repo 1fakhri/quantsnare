@@ -3,7 +3,8 @@ import type { VerdictStatus } from "@/lib/schema";
 import { STATUS_LABEL } from "@/lib/status";
 import { cn } from "@/lib/cn";
 
-const LOOK = {
+/** Icon and surfaces per status; reused by the endpoint strip tiles. */
+export const STATUS_LOOK = {
   flagged: { Icon: WarningOctagon, surface: "bg-flagged-tint", mark: "text-flagged" },
   clean: { Icon: CheckCircle, surface: "bg-clean-tint", mark: "text-clean" },
   uncertain: { Icon: Question, surface: "bg-uncertain-tint", mark: "text-uncertain" },
@@ -19,7 +20,7 @@ type ChipProps = {
 
 /** Verdict chip: tint + icon + label + number. Colour is never the only cue. */
 export function Chip({ status, p, className }: ChipProps) {
-  const { Icon, surface, mark } = LOOK[status];
+  const { Icon, surface, mark } = STATUS_LOOK[status];
   return (
     <span
       className={cn(

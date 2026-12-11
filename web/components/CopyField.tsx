@@ -13,6 +13,8 @@ type CopyFieldProps = {
   buttonLabel?: string;
   /** Accent fill: only for the screen's one primary action. */
   primary?: boolean;
+  /** Beside the button, e.g. a ghost link to the next step. */
+  secondary?: React.ReactNode;
   className?: string;
 };
 
@@ -23,7 +25,7 @@ const COPIED_MS = 1600;
  * If the clipboard API is refused, the value is selected so Ctrl/Cmd+C still works.
  * Keyboard: the button is a native <button>; the value region is focusable for scrolling.
  */
-export function CopyField({ value, label, buttonLabel = "Copy", primary = false, className }: CopyFieldProps) {
+export function CopyField({ value, label, buttonLabel = "Copy", primary = false, secondary, className }: CopyFieldProps) {
   const [state, setState] = useState<"idle" | "copied" | "selected">("idle");
   const valueRef = useRef<HTMLPreElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -62,7 +64,7 @@ export function CopyField({ value, label, buttonLabel = "Copy", primary = false,
       >
         {value}
       </pre>
-      <div className="border-t border-line p-2">
+      <div className="flex flex-col gap-2 border-t border-line p-2 sm:flex-row sm:items-center">
         <button
           type="button"
           onClick={copy}
@@ -75,6 +77,7 @@ export function CopyField({ value, label, buttonLabel = "Copy", primary = false,
           )}
           <span>{state === "copied" ? "Copied" : state === "selected" ? "Selected: press Ctrl+C" : buttonLabel}</span>
         </button>
+        {secondary}
         <span aria-live="polite" className="sr-only">
           {state === "copied" ? "Copied to clipboard" : state === "selected" ? "Clipboard blocked; the text is selected" : ""}
         </span>

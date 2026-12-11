@@ -1,0 +1,35 @@
+import { describe, expect, it } from "vitest";
+import { modelDisplayName, pct, relTime, shortHash, shortKey, usd, utc } from "./format";
+
+describe("format", () => {
+  it("usd: 4 significant digits under $0.01, trailing zeros dropped", () => {
+    expect(usd(0.0049)).toBe("$0.0049");
+    expect(usd(0.00612875)).toBe("$0.006129");
+    expect(usd(0.000123456)).toBe("$0.0001235");
+    expect(usd(0.024515)).toBe("$0.0245");
+    expect(usd(1.5)).toBe("$1.50");
+    expect(usd(0)).toBe("$0");
+  });
+
+  it("pct: whole numbers without decimals, else one decimal", () => {
+    expect(pct(90)).toBe("90%");
+    expect(pct(86.66666)).toBe("86.7%");
+    expect(pct(0)).toBe("0%");
+  });
+
+  it("relTime: compact relative time", () => {
+    const now = Date.parse("2026-12-11T10:00:00Z");
+    expect(relTime("2026-12-11T09:59:40Z", now)).toBe("just now");
+    expect(relTime("2026-12-11T09:55:00Z", now)).toBe("5 min ago");
+    expect(relTime("2026-12-11T07:00:00Z", now)).toBe("3 h ago");
+    expect(relTime("2026-12-08T10:00:00Z", now)).toBe("3 d ago");
+  });
+
+  it("utc, shortKey, shortHash, modelDisplayName", () => {
+    expect(utc("2026-12-11T07:18:22Z")).toBe("2026-12-11 07:18 UTC");
+    expect(shortKey("5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm")).toBe("5DRtzz…5Qm");
+    expect(shortHash("324f6f20c2ec640596336148cfa107ef621c89fda423cdd941d7b5d9eb3e8797")).toBe("324f6f20…8797");
+    expect(modelDisplayName("qwen/qwen3.8-27b")).toBe("Qwen3.8-27B");
+    expect(modelDisplayName("qwen/qwen3.8-flash")).toBe("Qwen3.8-flash");
+  });
+});

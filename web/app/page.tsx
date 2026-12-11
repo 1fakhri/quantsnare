@@ -1,264 +1,336 @@
-import { Chip } from "@/components/Chip";
+import { Check, LockSimple, X } from "@phosphor-icons/react/dist/ssr";
+import { STATUS_LOOK } from "@/components/Chip";
 import { CopyField } from "@/components/CopyField";
 import { EmptyState } from "@/components/EmptyState";
+import { EndpointStrip } from "@/components/EndpointStrip";
 import { ErrorBanner } from "@/components/ErrorBanner";
-import { LiveDot } from "@/components/LiveDot";
-import { Panel } from "@/components/Panel";
+import { FirstRunHint } from "@/components/FirstRunHint";
+import { HeroNumber } from "@/components/HeroNumber";
+import { HowItWorks } from "@/components/HowItWorks";
+import { IncentivePreview } from "@/components/IncentivePreview";
+import { KnownTruth } from "@/components/KnownTruth";
+import { RoundClock } from "@/components/RoundClock";
+import { SiteFooter } from "@/components/SiteFooter";
 import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
-import { getScoreboard } from "@/lib/data";
-import type { IndexEntry, Scoreboard, SealedEntry } from "@/lib/schema";
-import { ignoreListSnippet } from "@/lib/status";
+import { VerdictTable } from "@/components/VerdictTable";
+import { controlClass } from "@/components/styles";
+import {
+  costPerVerdict,
+  DEFAULT_LABELS,
+  heroFigures,
+  incentiveShares,
+  indexIsStale,
+  pooledHeadline,
+  railValues,
+  roundClock,
+  stripModel,
+  verdictRows,
+  type Clock,
+  type StripModel,
+} from "@/lib/board";
+import { blobFeed, type Feed } from "@/lib/data";
+import { fixtureFeed, fixturesEnabled } from "@/lib/devFixtures";
+import { modelDisplayName, relTime } from "@/lib/format";
+import type { Scoreboard } from "@/lib/schema";
+import { ignoreListSnippet, STATUS_LABEL } from "@/lib/status";
 
 /*
- * Foundation page (Task 11): the tokens, primitives and data layer rendering the live Blob
- * documents. Task 12 replaces it with the full scoreboard (endpoint strip, rail, chart).
+ * Re-render at most every 5 min so relative times, staleness and the reveal clock stay current.
+ * The Blob fetches keep their own revalidate (lib/data.ts), so a re-render reads the data cache,
+ * not the store: this costs no Blob operations.
  */
+export const revalidate = 300;
 
-const pct = (n: number) => `${Number.isInteger(n) ? n.toFixed(0) : n.toFixed(1)}%`;
-const usd = (n: number) => `$${n < 0.01 ? n.toFixed(4) : n.toFixed(2)}`;
-const utc = (iso: string) => `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
-const shortKey = (ss58: string) => `${ss58.slice(0, 6)}…${ss58.slice(-4)}`;
+const DEFAULT_MODEL = "qwen/qwen3.8-27b";
+const CONTAINER = "mx-auto max-w-[1240px] px-6 md:px-10";
 
-const ENTRY_LABEL: Record<IndexEntry["status"], string> = {
-  sealed: "Verdicts sealed",
-  revealed: "Revealed",
-  paused_credit: "Paused",
-  failed: "Round failed",
-};
+/** Dev-only `?fixture=`; in production searchParams is never read, so the route stays static. */
+async function pickFeed(searchParams: PageProps<"/">["searchParams"]): Promise<Feed> {
+  if (!fixturesEnabled()) return blobFeed;
+  const { fixture } = await searchParams;
+  return (typeof fixture === "string" && (await fixtureFeed(fixture))) || blobFeed;
+}
 
-export default async function Home() {
-  const sb = await getScoreboard();
+export default async function Home({ searchParams }: PageProps<"/">) {
+  const feed = await pickFeed(searchParams);
+  const sb = await feed.getScoreboard();
+  const nowMs = Date.now();
+  if (!sb) return <NoRoundsYet nowMs={nowMs} />;
+
+  const hero = heroFigures(sb.index);
+  const heroRound = hero
+    ? hero.entry.id === sb.latestRevealed?.id
+      ? sb.latestRevealed
+      : await feed.getRevealedRound(hero.entry.id, sb.index)
+    : null;
+  const knownTruth = await feed.findKnownTruth(sb);
+  const perVerdict = heroRound ? costPerVerdict(heroRound) : null;
+
   return (
-    <div className="mx-auto max-w-[1240px] px-6 md:px-10">
-      <SiteHeader
-        badge={sb?.localChain ? <LocalChainBadge /> : undefined}
-        meta={sb ? `netuid ${sb.index.netuid}` : undefined}
-      />
-      <main>{sb ? <Board sb={sb} /> : <NoRoundsYet />}</main>
-    </div>
+    <Board
+      sb={sb}
+      nowMs={nowMs}
+      hero={
+        hero && {
+          roundId: hero.entry.id,
+          caughtPct: hero.entry.headline.caught_pct,
+          falseAccusationPct: hero.entry.headline.false_accusation_pct,
+          nPlants: hero.entry.headline.n_plants,
+          nControls: hero.entry.headline.n_controls,
+        }
+      }
+      fallbackFrom={hero?.fallbackFrom ?? (sb.noValidVerdicts ? sb.latestRevealed?.id ?? null : null)}
+      cost={
+        heroRound && perVerdict !== null
+          ? { perVerdict, usd: heroRound.cost_usd, verdicts: Object.keys(heroRound.real_target_verdicts).length }
+          : null
+      }
+      knownTruth={knownTruth}
+    />
   );
 }
 
-function Headline() {
+/* ------------------------------------------------------------------ shared pieces */
+
+function Headline({ model }: { model: string }) {
   return (
-    <h1 className="mt-4 max-w-[20ch] text-h1 font-semibold tracking-tight text-balance text-fg-1">
-      Which endpoints are really serving Qwen3.8-27B?
+    <h1 className="mt-4 max-w-[18ch] text-h2 font-semibold sm:text-h1 tracking-tight text-balance text-fg-1">
+      Which endpoints are really serving {modelDisplayName(model)}?
     </h1>
   );
 }
 
-function NoRoundsYet() {
+function Section({ id, title, lede, children }: { id: string; title: string; lede: React.ReactNode; children: React.ReactNode }) {
   return (
-    <section className="grid gap-12 py-16 md:py-24 lg:grid-cols-12 lg:gap-10">
-      <div className="lg:col-span-7">
-        <p className="eyebrow">qwen/qwen3.8-27b · 20 endpoints per round</p>
-        <Headline />
+    <section aria-labelledby={id} className="grid grid-cols-1 gap-6 border-t border-line py-16 md:py-24 lg:grid-cols-12 lg:gap-10">
+      <div className="lg:col-span-4">
+        <h2 id={id} className="text-h3 font-medium tracking-tight text-fg-1">
+          {title}
+        </h2>
+        <p className="mt-3 max-w-[42ch] text-pretty text-meta text-fg-2">{lede}</p>
       </div>
-      <EmptyState
-        className="lg:col-span-5"
-        title="No verdicts yet"
-        body="The first reveal lands after round 1. Each round plants known faults among 20 anonymized endpoints, seals every miner's verdicts, then reveals the plan so anyone can check the score."
-      />
+      <div className="min-w-0 lg:col-span-8">{children}</div>
     </section>
   );
 }
 
-function Board({ sb }: { sb: Scoreboard }) {
-  const { index, latestRevealed, headline, verdicts } = sb;
-  const model = latestRevealed?.plan.model ?? verdicts?.payload.model ?? "qwen/qwen3.8-27b";
-  const nEndpoints = sb.inProgress?.labels?.length ?? latestRevealed?.labels.length ?? 20;
-  const rounds = [...index.rounds].sort((a, b) => b.id - a.id);
-  const newest = rounds[0];
-  const headlineRound = rounds.find((r) => r.status === "revealed" && r.headline)?.id;
-  const rows = [...(verdicts?.payload.verdicts ?? [])].sort((a, b) => b.p - a.p);
-  // the signed status is authoritative (p is rounded after classification)
-  const flagged = rows.filter((v) => v.status === "flagged").length;
-  const running = sb.status !== "paused_credit";
-
+function StripLegend() {
+  const item = "inline-flex items-center gap-1.5";
   return (
-    <>
-      {sb.status === "paused_credit" && (
-        <ErrorBanner
-          tone="notice"
-          className="mt-6"
-          title="Rounds are paused: the audit credit ran out."
-          detail={`The verdicts below are from round ${latestRevealed?.id ?? "—"} and stay valid. New rounds start once credit is topped up.`}
-        />
-      )}
-
-      <section className="grid gap-12 py-16 md:py-24 lg:grid-cols-12 lg:gap-10">
-        <div className="flex flex-col lg:col-span-7">
-          <p className="eyebrow">
-            {model} · {nEndpoints} endpoints · {sb.localChain ? "local chain" : index.network} · netuid{" "}
-            {index.netuid}
-          </p>
-          <Headline />
-
-          <div className="mt-10">
-            {headline ? (
-              <>
-                <p className="flex items-baseline gap-3 font-mono text-hero font-medium tracking-tight tabular-nums text-fg-1">
-                  {pct(headline.caught_pct)}
-                  <span className="font-sans text-h3 font-medium tracking-normal text-fg-2">caught</span>
-                </p>
-                <p className="mt-4 max-w-[56ch] text-pretty text-lead text-fg-2">
-                  of {headline.n_plants} planted faults, at{" "}
-                  <span className="font-mono tabular-nums text-fg-1">{pct(headline.false_accusation_pct)}</span>{" "}
-                  false accusations on {headline.n_controls} honest controls
-                  {latestRevealed && (
-                    <>
-                      {" "}
-                      · <span className="font-mono tabular-nums">{usd(latestRevealed.cost_usd)}</span> audit cost
-                    </>
-                  )}
-                </p>
-              </>
-            ) : (
-              <>
-                <p className="font-mono text-hero font-medium text-fg-3">
-                  <span aria-hidden>—</span>
-                  <span className="sr-only">No headline yet</span>
-                </p>
-                <p className="mt-4 text-lead text-fg-2">No round has produced valid verdicts yet.</p>
-              </>
-            )}
-            {sb.noValidVerdicts && latestRevealed && (
-              <p className="mt-3 text-meta text-fg-3">
-                Round {latestRevealed.id} opened no verdicts
-                {headline && headlineRound !== undefined ? `; this headline is from round ${headlineRound}.` : "."}
-              </p>
-            )}
-          </div>
-
-          <div className="mt-10 max-w-xl">
-            <CopyField
-              primary
-              label="OpenRouter request · provider"
-              buttonLabel="Copy OpenRouter ignore list"
-              value={ignoreListSnippet(sb)}
-            />
-            <p className="mt-3 text-meta text-fg-3">
-              {flagged === 0
-                ? "Nothing is flagged in the latest signed list, so the ignore list is empty. Uncertain verdicts (0.3–0.6) are never added."
-                : `Skips the ${flagged} flagged endpoint${flagged === 1 ? "" : "s"} (P(degraded) ≥ 0.6). Uncertain verdicts are never added.`}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-col gap-6 lg:col-span-5">
-          {newest && (
-            <p
-              aria-live="polite"
-              className="inline-flex h-8 w-fit items-center gap-2 rounded-pill border border-line bg-surface-1 px-3 font-mono text-label text-fg-2"
-            >
-              <LiveDot live={running && newest.status === "sealed"} />
-              Round {newest.id} · {ENTRY_LABEL[newest.status].toLowerCase()}
-              {!running && " · paused"}
-            </p>
-          )}
-
-          {sb.inProgress && <InProgress round={sb.inProgress} />}
-
-          <Panel title="Real-provider verdicts" aside={verdicts ? `round ${verdicts.payload.round_id} · signed` : undefined} flush>
-            {rows.length ? (
-              <table className="w-full text-meta">
-                <caption className="sr-only">
-                  P(degraded) per real provider endpoint from the validator&apos;s signed list
-                </caption>
-                <thead>
-                  <tr className="border-b border-line">
-                    <th scope="col" className="eyebrow px-5 py-2.5 text-left font-normal">
-                      Provider endpoint
-                    </th>
-                    <th scope="col" className="eyebrow px-5 py-2.5 text-right font-normal">
-                      P(degraded)
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((v) => (
-                    <tr key={v.provider_slug} className="border-b border-line last:border-0 hover:bg-surface-2">
-                      <td className="px-5 py-3 font-mono text-fg-1">{v.provider_slug}</td>
-                      <td className="px-5 py-3 text-right">
-                        <Chip status={v.status} p={v.p} />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            ) : (
-              <p className="p-5 text-meta text-fg-2">
-                {verdicts ? "The latest signed list has no real-provider verdicts." : "No signed verdict list is published yet."}
-              </p>
-            )}
-          </Panel>
-
-          <Panel title="Recent rounds" flush>
-            <ol>
-              {rounds.slice(0, 6).map((r) => (
-                <li key={r.id} className="flex items-center justify-between gap-4 border-b border-line px-5 py-3 last:border-0">
-                  <span className="flex items-center gap-3">
-                    <span className="font-mono text-meta tabular-nums text-fg-1">Round {r.id}</span>
-                    {r.status === "sealed" ? <Chip status="sealed" /> : <span className="text-meta text-fg-2">{ENTRY_LABEL[r.status]}</span>}
-                  </span>
-                  <span className="font-mono text-meta tabular-nums text-fg-2">
-                    {r.status !== "revealed"
-                      ? utc(r.started_at)
-                      : r.headline
-                        ? `${pct(r.headline.caught_pct)} caught`
-                        : "no valid verdicts"}
-                  </span>
-                </li>
-              ))}
-            </ol>
-          </Panel>
-        </div>
-      </section>
-
-      <footer className="flex flex-wrap gap-x-8 gap-y-2 border-t border-line py-8 font-mono text-label text-fg-3">
-        <span>netuid {index.netuid}</span>
-        {(latestRevealed?.validator_ss58 ?? verdicts?.validatorSs58) && (
-          <span title={latestRevealed?.validator_ss58 ?? verdicts?.validatorSs58}>
-            validator {shortKey(latestRevealed?.validator_ss58 ?? verdicts!.validatorSs58)}
-          </span>
-        )}
-        <span>data updated {utc(index.updated_at)}</span>
-        <span>built with Claude Code</span>
-      </footer>
-    </>
+    <ul aria-label="Legend" className="mt-4 flex flex-wrap gap-x-4 gap-y-2 text-label text-fg-3">
+      {(["flagged", "uncertain", "clean"] as const).map((s) => {
+        const { Icon, mark } = STATUS_LOOK[s];
+        return (
+          <li key={s} className={item}>
+            <Icon aria-hidden weight="regular" className={`size-3.5 ${mark}`} />
+            {STATUS_LABEL[s]}
+            <span className="font-mono">{s === "flagged" ? "≥ 0.6" : s === "clean" ? "≤ 0.3" : "0.3–0.6"}</span>
+          </li>
+        );
+      })}
+      <li className={item}>
+        <Check aria-hidden weight="bold" className="size-3 text-fg-1" />
+        <X aria-hidden weight="bold" className="size-3 text-fg-1" />
+        vs planted truth
+      </li>
+      <li className={item}>
+        <LockSimple aria-hidden weight="regular" className="size-3.5" />
+        sealed
+      </li>
+    </ul>
   );
 }
 
-/** Minimal in-progress state from the round's sealed index entry. Task 12 designs it properly. */
-function InProgress({ round }: { round: SealedEntry }) {
-  const block = round.plan_commit_block;
-  const drand = round.reveal_drand_round;
-  const sealedCount = Object.keys(round.sealed_sha256 ?? {}).length;
+const RAIL_LEDE = "Every round is committed before it runs and opened after, so anyone can re-check the score.";
+
+/* ------------------------------------------------------------------ empty (no index.json yet) */
+
+function NoRoundsYet({ nowMs }: { nowMs: number }) {
+  const strip: StripModel = { mode: "empty", roundId: null, tiles: DEFAULT_LABELS.map((label) => ({ label, state: "sealed" })) };
   return (
-    <Panel title="Round in progress" aside={<Chip status="sealed" />}>
-      <p className="text-body text-fg-1">
-        Round <span className="font-mono tabular-nums">{round.id}</span> sealed: plan hash committed
-        {block != null ? (
-          <>
-            {" "}at block <span className="font-mono tabular-nums">{block}</span>
-          </>
-        ) : null}
-        {drand != null ? (
-          <>
-            , reveals at drand round <span className="font-mono tabular-nums">{drand}</span>
-          </>
-        ) : null}
-        .
-      </p>
-      {round.plan_hash && (
-        <p className="mt-3 truncate font-mono text-label text-fg-3" title={round.plan_hash}>
-          plan sha256 {round.plan_hash}
-        </p>
-      )}
-      <p className="mt-1 text-meta text-fg-2">
-        {sealedCount} miner verdict set{sealedCount === 1 ? "" : "s"} sealed · providers and roles stay hidden until
-        the reveal
-      </p>
-    </Panel>
+    <div className={CONTAINER}>
+      <SiteHeader />
+      <main>
+        <section className="grid grid-cols-1 gap-12 pt-12 pb-16 md:pt-16 md:pb-24 xl:grid-cols-12 xl:gap-10">
+          <div className="xl:col-span-7">
+            <p className="eyebrow">{DEFAULT_MODEL} · 20 endpoints per round</p>
+            <Headline model={DEFAULT_MODEL} />
+            <EmptyState
+              className="mt-10 max-w-xl"
+              title="No verdicts yet"
+              body="The first reveal lands after round 1. Each round plants known faults among 20 anonymized endpoints, seals every miner's verdicts, then reveals the plan so anyone can check the score."
+              action={
+                <a href="/judge" className={controlClass("ghost")}>
+                  Verify it yourself →
+                </a>
+              }
+            />
+          </div>
+          <div className="flex flex-col gap-4 xl:col-span-5">
+            <RoundClock clock={{ kind: "none" }} stale={false} paused={false} />
+            <EndpointStrip strip={strip} />
+          </div>
+        </section>
+        <section aria-labelledby="how" className="border-t border-line py-16 md:py-24">
+          <h2 id="how" className="text-h3 font-medium tracking-tight text-fg-1">
+            How it works
+          </h2>
+          <p className="mt-3 mb-10 max-w-[60ch] text-meta text-fg-2">{RAIL_LEDE}</p>
+          <HowItWorks values={null} />
+        </section>
+      </main>
+      <SiteFooter nowMs={nowMs} />
+    </div>
   );
+}
+
+/* ------------------------------------------------------------------ the scoreboard */
+
+type BoardProps = {
+  sb: Scoreboard;
+  nowMs: number;
+  hero: React.ComponentProps<typeof HeroNumber>["hero"];
+  fallbackFrom: number | null;
+  cost: React.ComponentProps<typeof HeroNumber>["cost"];
+  knownTruth: React.ComponentProps<typeof KnownTruth>["kt"];
+};
+
+function clockNote(clock: Clock, shownRound: number | null): string | null {
+  const showing = shownRound !== null ? ` Showing round ${shownRound}.` : "";
+  if (clock.kind === "no_reveal") return `Round ${clock.roundId} didn't reveal: the validator may be offline.${showing}`;
+  if (clock.kind === "did_not_complete") return `Round ${clock.roundId} did not complete.${showing}`;
+  return null;
+}
+
+function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth }: BoardProps) {
+  const { index, latestRevealed, verdicts } = sb;
+  const model = latestRevealed?.plan.model ?? verdicts?.payload.model ?? DEFAULT_MODEL;
+  const clock = roundClock(sb, nowMs);
+  const strip = stripModel(sb, clock);
+  const stale = indexIsStale(index, nowMs);
+  const paused = sb.status === "paused_credit";
+  const nEndpoints = (clock.kind === "sealed" ? sb.inProgress?.labels?.length : latestRevealed?.labels.length) || 20;
+  const rows = verdictRows(sb);
+  const flagged = rows.filter((v) => v.status === "flagged").length;
+  const note = clockNote(clock, strip.mode === "revealed" ? strip.roundId : null);
+  const newest = [...index.rounds].sort((a, b) => b.id - a.id)[0];
+  const roles = latestRevealed && strip.mode === "revealed" ? countRoles(latestRevealed.plan.endpoints) : null;
+  const validator = verdicts?.validatorSs58 ?? latestRevealed?.validator_ss58 ?? null;
+
+  return (
+    <div className={CONTAINER}>
+      <SiteHeader badge={sb.localChain ? <LocalChainBadge /> : undefined} meta={`netuid ${index.netuid}`} />
+      <main>
+        {paused && (
+          <ErrorBanner
+            tone="notice"
+            className="mt-6"
+            title="Rounds are paused: the audit credit ran out."
+            detail={`The verdicts below are from round ${latestRevealed?.id ?? "—"} and stay valid. New rounds start once credit is topped up.`}
+          />
+        )}
+
+        <section className="grid grid-cols-1 gap-12 pt-12 pb-16 md:pt-16 md:pb-24 xl:grid-cols-12 xl:gap-10">
+          <div className="flex min-w-0 flex-col xl:col-span-7">
+            <p className="eyebrow">
+              {model} · {nEndpoints} endpoints per round · {sb.localChain ? "local chain" : "testnet"} netuid {index.netuid}
+            </p>
+            <Headline model={model} />
+            <div className="mt-10">
+              <HeroNumber hero={hero} cost={cost} pooled={pooledHeadline(index)} fallbackFrom={fallbackFrom} />
+            </div>
+            <div className="mt-10 max-w-xl">
+              <CopyField
+                primary
+                label="OpenRouter request · provider"
+                buttonLabel="Copy OpenRouter ignore list"
+                value={ignoreListSnippet(sb)}
+                secondary={
+                  <a href="/judge" className={controlClass("ghost", "w-full sm:w-auto")}>
+                    Verify it yourself →
+                  </a>
+                }
+              />
+              <p className="mt-3 text-meta text-fg-3">
+                {flagged === 0
+                  ? "Nothing is flagged in the latest signed list, so the ignore list is empty. Uncertain verdicts (0.3–0.6) are never added."
+                  : `Skips the ${flagged} flagged endpoint${flagged === 1 ? "" : "s"} (P(degraded) ≥ 0.6). Uncertain verdicts are never added.`}
+              </p>
+              <FirstRunHint />
+            </div>
+          </div>
+
+          <div className="flex min-w-0 flex-col xl:col-span-5">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+              <RoundClock
+                clock={clock}
+                startedAgo={newest ? relTime(newest.started_at, nowMs) : undefined}
+                stale={stale}
+                paused={paused}
+              />
+              {roles && (
+                <p className="font-mono text-label text-fg-3">
+                  {roles.target} targets · {roles.control} controls · {roles.plant} plants
+                </p>
+              )}
+            </div>
+            {note && (
+              <p className="mt-3 rounded-control border border-line-strong bg-surface-2 px-3 py-2 text-meta text-fg-1">{note}</p>
+            )}
+            <EndpointStrip strip={strip} className="mt-4" />
+            {strip.mode !== "empty" && <StripLegend />}
+          </div>
+        </section>
+
+        <Section
+          id="verdicts"
+          title="Real-provider verdicts"
+          lede={
+            <>
+              P(degraded) for each real OpenRouter endpoint in round {verdicts?.payload.round_id ?? "—"}, from the
+              validator&apos;s signed list. Expand a row for each miner&apos;s answer.
+            </>
+          }
+        >
+          <VerdictTable
+            rows={rows}
+            roundId={verdicts?.payload.round_id ?? null}
+            validatorSs58={verdicts?.validatorSs58 ?? null}
+            nowMs={nowMs}
+          />
+        </Section>
+
+        <Section
+          id="known-truth"
+          title="Known-truth check"
+          lede="An endpoint that honestly declares fp4 isn't serving the BF16 weights the model is listed with, so the network should flag it. Real rows only."
+        >
+          <KnownTruth kt={knownTruth} latestRoundId={latestRevealed?.id ?? null} />
+        </Section>
+
+        <section aria-labelledby="how" className="border-t border-line py-16 md:py-24">
+          <h2 id="how" className="text-h3 font-medium tracking-tight text-fg-1">
+            How it works
+          </h2>
+          <p className="mt-3 mb-10 max-w-[60ch] text-meta text-fg-2">{RAIL_LEDE}</p>
+          <HowItWorks values={railValues(sb, clock)} />
+        </section>
+
+        <Section
+          id="incentive"
+          title="Incentive"
+          lede="Who earns: each miner kind's share of the subnet's incentive. Honest detection should take the most; copying and always-clean should take nothing."
+        >
+          <IncentivePreview shares={incentiveShares(index)} />
+        </Section>
+      </main>
+      <SiteFooter netuid={index.netuid} validatorSs58={validator} updatedAt={index.updated_at} nowMs={nowMs} stale={stale} />
+    </div>
+  );
+}
+
+function countRoles(endpoints: { role: "target" | "control" | "plant" }[]) {
+  const c = { target: 0, control: 0, plant: 0 };
+  for (const e of endpoints) c[e.role] += 1;
+  return c;
 }

@@ -7,8 +7,11 @@ import {
   getIncentiveSeries,
   getLatestRound,
   getRound,
+  findKnownTruth,
+  getRevealedRound,
   getScoreboard,
   lookupRound,
+  makeFeed,
 } from "./data";
 
 const BASE = "https://store.public.blob.vercel-storage.com";
@@ -265,5 +268,80 @@ describe("getLatestRound / getIncentiveSeries", () => {
     expect(series[0].points).toEqual([{ round_id: 1, value: 0 }]);
     serve({});
     expect(await getIncentiveSeries()).toEqual([]);
+  });
+});
+
+describe("findKnownTruth (lookback for a declared-fp4 target)", () => {
+  /** n revealed rounds; the fp4 target exists only in the rounds listed in `withFp4`. */
+  function rounds(n: number, withFp4: number[]): Docs {
+    const docs: Docs = {};
+    const idx = clone(indexFixture) as { rounds: unknown[] };
+    idx.rounds = [];
+    for (let id = n; id >= 1; id--) {
+      const r = clone(roundFixture) as typeof roundFixture;
+      r.id = id;
+      r.plan.round_id = id;
+      if (!withFp4.includes(id)) {
+        r.plan.endpoints = r.plan.endpoints.map((e) =>
+          e.role === "target" && e.declared_quant === "fp4" ? { ...e, declared_quant: "fp8" } : e,
+        );
+      }
+      docs[`rounds/${id}.json`] = r;
+      idx.rounds.push({ id, status: "revealed", started_at: r.started_at, headline: r.headline, cost_usd: r.cost_usd });
+    }
+    docs["index.json"] = idx;
+    docs["verdicts/latest.json"] = verdictsFixture;
+    return docs;
+  }
+  const roundReads = () => urls().filter((u) => u.startsWith("rounds/"));
+
+  it("uses the latest revealed round when it sampled a declared-fp4 target (no extra read)", async () => {
+    serve(rounds(3, [3]));
+    const sb = (await getScoreboard())!;
+    const kt = await findKnownTruth(sb);
+    expect(kt.roundId).toBe(3);
+    expect(kt.rows.map((r) => r.slug)).toEqual(["nebius/fp4"]);
+    expect(roundReads()).toEqual(["rounds/3.json"]);
+  });
+
+  it("looks back through earlier revealed rounds until one is found", async () => {
+    serve(rounds(6, [3]));
+    const kt = await findKnownTruth((await getScoreboard())!);
+    expect(kt.roundId).toBe(3);
+    expect(roundReads()).toEqual(["rounds/6.json", "rounds/5.json", "rounds/4.json", "rounds/3.json"]);
+  });
+
+  it("reads at most 5 round documents in all, then reports none found", async () => {
+    serve(rounds(8, [1]));
+    const kt = await findKnownTruth((await getScoreboard())!);
+    expect(kt).toEqual({ roundId: null, rows: [], scanned: 5 });
+    expect(roundReads()).toHaveLength(5);
+  });
+
+  it("skips rounds that are not revealed without reading them", async () => {
+    const docs = rounds(2, [1]);
+    (docs["index.json"] as { rounds: unknown[] }).rounds.unshift({ id: 3, status: "failed", started_at: "x" });
+    serve(docs);
+    const kt = await findKnownTruth((await getScoreboard())!);
+    expect(kt.roundId).toBe(1);
+    expect(roundReads()).toEqual(["rounds/2.json", "rounds/1.json"]);
+  });
+});
+
+describe("getRevealedRound / makeFeed", () => {
+  it("getRevealedRound reads a listed revealed round against a given index", async () => {
+    serve(ALL);
+    const sb = (await getScoreboard())!;
+    const r = await getRevealedRound(1, sb.index);
+    expect(r?.id).toBe(1);
+    expect(await getRevealedRound(9, sb.index)).toBeNull();
+  });
+
+  it("a feed over an in-memory document map (dev fixtures) never touches fetch", async () => {
+    serve({});
+    const feed = makeFeed(async (path) => (path in ALL ? ALL[path] : null));
+    const sb = await feed.getScoreboard();
+    expect(sb?.latestRevealed?.id).toBe(1);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
