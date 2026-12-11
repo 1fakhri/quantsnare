@@ -59,3 +59,30 @@ def test_error_never_leaks_secret_value(monkeypatch):
     with pytest.raises(ConfigError) as e:
         load_settings("validator")
     assert "vercel_blob_rw_real" not in str(e.value)
+
+
+def test_task10_settings_defaults(monkeypatch):
+    for k in ("QS_MIN_VALIDATOR_STAKE", "QS_MINER_KINDS_PATH", "QS_MINER_KIND",
+              "QS_COPIER_SOURCE_URL", "QS_REFERENCE_SECRET_PATH"):
+        monkeypatch.delenv(k, raising=False)
+    s = load_settings("miner")
+    assert s.min_validator_stake == 1000
+    assert s.miner_kind is None
+    assert s.reference_secret_path.endswith("/.bittensor/wallets/reference.secret")
+    assert s.miner_kinds_path.endswith("/.bittensor/wallets/miner_kinds.json")
+
+
+def test_copier_source_defaults_to_blob_base_url(monkeypatch):
+    monkeypatch.delenv("QS_COPIER_SOURCE_URL", raising=False)
+    monkeypatch.setenv("BLOB_BASE_URL", "https://abc.public.blob.vercel-storage.com")
+    assert load_settings("miner").copier_source_url == "https://abc.public.blob.vercel-storage.com"
+    monkeypatch.setenv("QS_COPIER_SOURCE_URL", "http://elsewhere")
+    assert load_settings("miner").copier_source_url == "http://elsewhere"
+
+
+def test_validator_needs_blob_base_url(monkeypatch):
+    for k, v in GOOD.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("BLOB_BASE_URL", "https://REPLACE-ME.public.blob.vercel-storage.com")
+    with pytest.raises(ConfigError, match="BLOB_BASE_URL"):
+        load_settings("validator")

@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Role = Literal["validator", "miner"]
 
-# Required secrets per role: settings field -> env var name.
+# Wallets (and every piece of local state) live here; `.wallets/` is mounted at this path.
+WALLETS_DIR = str(Path.home() / ".bittensor" / "wallets")
+
+# Required settings per role: settings field -> env var name.
 REQUIRED_SECRETS: dict[str, dict[str, str]] = {
     "validator": {
         "openrouter_api_key": "OPENROUTER_API_KEY",
         "blob_rw_token": "BLOB_READ_WRITE_TOKEN",
+        "blob_base_url": "BLOB_BASE_URL",
     },
     "miner": {},
 }
@@ -26,29 +30,45 @@ class ConfigError(RuntimeError):
     """A required setting is missing, empty or still the `.env.example` placeholder."""
 
 
+def _env(name: str) -> AliasChoices:
+    return AliasChoices(name)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore", populate_by_name=True
     )
 
-    network: str = Field("ws://chain:9944", validation_alias=AliasChoices("QS_NETWORK"))
-    netuid: int = Field(2, validation_alias=AliasChoices("QS_NETUID"))
-    wallet_name: str = Field("qs-validator", validation_alias=AliasChoices("QS_WALLET_NAME"))
-    hotkey: str = Field("default", validation_alias=AliasChoices("QS_HOTKEY"))
-    openrouter_api_key: Optional[str] = Field(
-        None, validation_alias=AliasChoices("OPENROUTER_API_KEY")
+    network: str = Field("ws://chain:9944", validation_alias=_env("QS_NETWORK"))
+    netuid: int = Field(2, validation_alias=_env("QS_NETUID"))
+    wallet_name: str = Field("qs-validator", validation_alias=_env("QS_WALLET_NAME"))
+    hotkey: str = Field("default", validation_alias=_env("QS_HOTKEY"))
+    openrouter_api_key: str | None = Field(None, validation_alias=_env("OPENROUTER_API_KEY"))
+    blob_rw_token: str | None = Field(None, validation_alias=_env("BLOB_READ_WRITE_TOKEN"))
+    blob_base_url: str | None = Field(None, validation_alias=_env("BLOB_BASE_URL"))
+    round_seconds: int = Field(300, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
+    public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
+    port: int = Field(8091, validation_alias=_env("QS_PORT"))
+    # validator: neurons with at least this much stake (alpha) are validators, the rest miners
+    min_validator_stake: float = Field(1000, validation_alias=_env("QS_MIN_VALIDATOR_STAKE"))
+    # validator: JSON {hotkey_ss58: kind} written by scripts/localnet_bootstrap.py
+    miner_kinds_path: str = Field(
+        f"{WALLETS_DIR}/miner_kinds.json", validation_alias=_env("QS_MINER_KINDS_PATH")
     )
-    blob_rw_token: Optional[str] = Field(
-        None, validation_alias=AliasChoices("BLOB_READ_WRITE_TOKEN")
-    )
-    blob_base_url: Optional[str] = Field(None, validation_alias=AliasChoices("BLOB_BASE_URL"))
-    round_seconds: int = Field(300, gt=0, validation_alias=AliasChoices("QS_ROUND_SECONDS"))
-    public_ip: Optional[str] = Field(None, validation_alias=AliasChoices("QS_PUBLIC_IP"))
-    port: int = Field(8091, validation_alias=AliasChoices("QS_PORT"))
+    # miner: strategy kind (reference | always_clean | copier | sybil | lookup)
+    miner_kind: str | None = Field(None, validation_alias=_env("QS_MINER_KIND"))
+    # miner (copier): public store to replay from; defaults to BLOB_BASE_URL
+    copier_source_url: str | None = Field(None, validation_alias=_env("QS_COPIER_SOURCE_URL"))
     # miner: file holding the persistent reference-suite secret (created on first start, 0600)
-    reference_secret_path: Optional[str] = Field(
-        None, validation_alias=AliasChoices("QS_REFERENCE_SECRET_PATH")
+    reference_secret_path: str = Field(
+        f"{WALLETS_DIR}/reference.secret", validation_alias=_env("QS_REFERENCE_SECRET_PATH")
     )
+
+    @model_validator(mode="after")
+    def _copier_default(self) -> Settings:
+        if not self.copier_source_url:
+            self.copier_source_url = self.blob_base_url
+        return self
 
 
 def _example_values() -> set[str]:

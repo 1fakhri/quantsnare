@@ -1,0 +1,292 @@
+"""Vercel Blob writer: request shape (as @vercel/blob sends it), document schemas, writer
+invariant, signed buyer list. Every HTTP call goes to an httpx.MockTransport."""
+
+import hashlib
+import json
+import logging
+import random
+
+import bittensor as bt
+import httpx
+import pytest
+from bittensor.sp_core import Keypair
+
+from quantsnare import store as st
+from quantsnare.mutations import load_families
+from quantsnare.plan import canonical_json, make_plan, plan_hash
+from quantsnare.protocol import Verdicts
+from quantsnare.scoring import Headline
+from quantsnare.types import ProviderInfo
+
+TOKEN = "vercel_blob_rw_STOREID123_secretpart"
+BASE = "https://storeid123.public.blob.vercel-storage.com"
+REGISTRY = [
+    ProviderInfo("cerebras/fp16", "Cerebras", "fp16", True),
+    ProviderInfo("together/fp8", "Together", "fp8", False),
+    ProviderInfo("fireworks", "Fireworks", "fp8", False),
+    ProviderInfo("deepinfra/fp4", "DeepInfra", "fp4", False),
+    ProviderInfo("novita/fp8", "Novita", "fp8", False),
+]
+
+
+class FakeBlob:
+    """Records PUTs; serves what was PUT back on the public base URL."""
+
+    def __init__(self, fail_status: int | None = None):
+        self.puts: list[tuple[httpx.Request, dict]] = []
+        self.docs: dict[str, bytes] = {}
+        self.fail_status = fail_status
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        if req.method == "PUT":
+            if self.fail_status:
+                return httpx.Response(self.fail_status, json={"error": {"code": "forbidden"}})
+            path = req.url.params["pathname"]
+            self.puts.append((req, json.loads(req.content)))
+            self.docs[path] = req.content
+            return httpx.Response(200, json={"url": f"{BASE}/{path}", "pathname": path})
+        if req.method == "GET" and req.url.host.endswith("blob.vercel-storage.com"):
+            path = req.url.path.lstrip("/")
+            if path in self.docs:
+                return httpx.Response(200, content=self.docs[path])
+            return httpx.Response(404, text="not found")
+        return httpx.Response(500)
+
+    def doc(self, path: str) -> dict:
+        return json.loads(self.docs[path])
+
+
+@pytest.fixture
+def blob():
+    return FakeBlob()
+
+
+def make_store(blob, network="ws://chain:9944", **kw):
+    http = httpx.AsyncClient(transport=httpx.MockTransport(blob.handler))
+    return st.Store(TOKEN, network=network, netuid=2, validator_ss58="5Validator",
+                    base_url=BASE, http=http, **kw)
+
+
+def a_plan(round_id=7):
+    return make_plan(round_id, REGISTRY, random.Random(1), load_families(include_withheld=False))
+
+
+@pytest.fixture
+def wallet(tmp_path):
+    w = bt.Wallet("v", "hk", path=str(tmp_path))
+    w.create_new_coldkey(use_password=False, suppress=True, on_mnemonic=lambda _m: None)
+    w.create_new_hotkey(use_password=False, suppress=True, on_mnemonic=lambda _m: None)
+    return w
+
+
+PRE_KEYS = {"id", "network", "netuid", "validator_ss58", "started_at", "plan_hash",
+            "plan_commit_block", "reveal_drand_round", "status", "labels", "sealed_sha256"}
+
+
+async def run_pre_reveal(store, plan):
+    store.start_round(plan.round_id, [e.label for e in plan.endpoints], 123456)
+    await store.record_plan_commit(plan_hash(plan), 42)
+    await store.record_sealed({"5MinerA": "ab" * 32, "5MinerB": "cd" * 32})
+
+
+async def test_put_matches_vercel_blob_sdk(blob):
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    req, _ = blob.puts[0]
+    assert req.method == "PUT"
+    assert str(req.url) == "https://vercel.com/api/blob/?pathname=rounds%2F7.json"
+    h = req.headers
+    assert h["authorization"] == f"Bearer {TOKEN}"
+    assert h["x-api-version"] == st.API_VERSION
+    assert h["x-vercel-blob-access"] == "public"
+    assert h["x-add-random-suffix"] == "0"
+    assert h["x-allow-overwrite"] == "1"
+    assert h["x-content-type"] == "application/json"
+    assert h["x-cache-control-max-age"] == "60"
+    assert h["x-vercel-blob-store-id"] == "STOREID123"
+
+
+async def test_pre_reveal_doc_has_no_secrets(blob):
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    assert blob.puts, "nothing was written"
+    forbidden = {p.slug for p in REGISTRY} | {p.name for p in REGISTRY}
+    forbidden |= {"target", "control", "plant", "params", "family", "role", "provider"}
+    forbidden |= {f.name for f in load_families(include_withheld=True)}
+    for _req, body in blob.puts:
+        text = json.dumps(body)
+        for word in forbidden:
+            assert word not in text, f"{word!r} leaked into a pre-reveal write"
+    doc = blob.doc("rounds/7.json")
+    assert set(doc) == PRE_KEYS
+    assert doc["status"] == "sealed"
+    assert doc["plan_hash"] == plan_hash(plan) and doc["plan_commit_block"] == 42
+    assert doc["reveal_drand_round"] == 123456
+    assert doc["labels"] == [f"ep-{i:02d}" for i in range(1, 21)]
+    assert doc["sealed_sha256"] == {"5MinerA": "ab" * 32, "5MinerB": "cd" * 32}
+    assert doc["validator_ss58"] == "5Validator" and doc["netuid"] == 2
+    index = blob.doc("index.json")
+    assert index["rounds"][0] == {"id": 7, "status": "sealed",
+                                  "started_at": doc["started_at"]}
+
+
+async def reveal(store, plan, wallet):
+    labels = [e.label for e in plan.endpoints]
+    verdicts = {"5MinerA": Verdicts(round_id=plan.round_id, p={labels[0]: 0.9, labels[1]: 0.1}),
+                "5MinerB": None}
+    scores = {"5MinerA": 0.5, "5MinerB": 0.0}
+    real = {"together/fp8": 0.72, "novita/fp8": 0.2}
+    signed = st.signed_verdict_list(wallet, model=plan.model, round_id=plan.round_id,
+                                    real_verdicts=real)
+    store.record_incentive(plan.round_id, {"reference": 0.6, "sybil": 0.4})
+    await store.reveal_round(
+        plan, scores, verdicts, real, Headline(80.0, 10.0, 10, 5), 0.0123, signed,
+        unavailable={labels[2]}, miners={"5MinerA": (3, "reference"), "5MinerB": (4, "sybil")},
+    )
+    return signed
+
+
+async def test_revealed_doc_schema_and_plan_hash(blob, wallet):
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    await reveal(store, plan, wallet)
+    doc = blob.doc("rounds/7.json")
+    assert set(doc) == PRE_KEYS | {"plan", "unavailable", "miners", "real_target_verdicts",
+                                   "headline", "cost_usd"}
+    assert doc["status"] == "revealed"
+    canon = json.dumps(doc["plan"], sort_keys=True, separators=(",", ":")).encode()
+    assert canon == canonical_json(plan)
+    assert hashlib.sha256(canon).hexdigest() == doc["plan_hash"]
+    assert doc["unavailable"] == [plan.endpoints[2].label]
+    a, b = doc["miners"]
+    assert set(a) == {"hotkey", "uid", "kind", "verdicts", "score"}
+    assert a == {"hotkey": "5MinerA", "uid": 3, "kind": "reference",
+                 "verdicts": {plan.endpoints[0].label: 0.9, plan.endpoints[1].label: 0.1},
+                 "score": 0.5}
+    assert b["verdicts"] == {} and b["score"] == 0.0 and b["kind"] == "sybil"
+    assert doc["real_target_verdicts"] == {"together/fp8": 0.72, "novita/fp8": 0.2}
+    assert doc["headline"] == {"caught_pct": 80.0, "false_accusation_pct": 10.0,
+                               "n_plants": 10, "n_controls": 5}
+    assert doc["cost_usd"] == 0.0123
+
+
+async def test_index_schema_and_local_chain_status(blob, wallet):
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    await reveal(store, plan, wallet)
+    index = blob.doc("index.json")
+    assert set(index) == {"status", "network", "netuid", "headline", "updated_at", "rounds",
+                          "incentive"}
+    assert index["status"] == "local_chain"
+    assert index["headline"]["caught_pct"] == 80.0
+    r = index["rounds"][0]
+    assert r["id"] == 7 and r["status"] == "revealed" and r["cost_usd"] == 0.0123
+    assert r["headline"]["n_plants"] == 10
+    assert index["incentive"] == {"reference": [{"round_id": 7, "value": 0.6}],
+                                  "sybil": [{"round_id": 7, "value": 0.4}]}
+
+
+async def test_index_running_on_public_network_and_paused_credit(blob):
+    store = make_store(blob, network="test")
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    assert blob.doc("index.json")["status"] == "running"
+    await store.set_status("paused_credit")
+    index = blob.doc("index.json")
+    assert index["status"] == "paused_credit"
+    assert index["rounds"][0]["status"] == "paused_credit"
+    assert blob.doc("rounds/7.json")["status"] == "paused_credit"
+    assert set(blob.doc("rounds/7.json")) == PRE_KEYS
+
+
+async def test_index_keeps_last_50_newest_first_and_survives_restart(blob, wallet):
+    store = make_store(blob)
+    for rid in range(1, 53):
+        store.start_round(rid, ["ep-01"], 1)
+        await store.record_plan_commit("00" * 32, rid)
+    rounds = blob.doc("index.json")["rounds"]
+    assert len(rounds) == 50 and rounds[0]["id"] == 52 and rounds[-1]["id"] == 3
+    again = make_store(blob)
+    await again.load()
+    assert again.last_round_id == 52
+    again.start_round(53, ["ep-01"], 1)
+    await again.record_plan_commit("00" * 32, 53)
+    assert [r["id"] for r in blob.doc("index.json")["rounds"][:2]] == [53, 52]
+
+
+async def test_load_with_no_index_starts_empty(blob):
+    store = make_store(blob)
+    await store.load()
+    assert store.last_round_id == 0
+
+
+def test_signed_verdict_list_verifies_with_hotkey(wallet):
+    real = {"b/fp8": 0.61, "a/fp4": 0.3, "c": 0.45}
+    signed = st.signed_verdict_list(wallet, model="qwen/qwen3.8-27b", round_id=9,
+                                    real_verdicts=real)
+    assert set(signed) == {"payload_json", "signature_hex", "validator_ss58"}
+    assert signed["validator_ss58"] == wallet.hotkey.ss58_address
+    kp = Keypair(ss58_address=wallet.hotkey.ss58_address)
+    assert kp.verify(signed["payload_json"].encode(), bytes.fromhex(signed["signature_hex"]))
+    payload = json.loads(signed["payload_json"])
+    assert signed["payload_json"] == json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    assert set(payload) == {"model", "round_id", "generated_at", "verdicts"}
+    assert payload["round_id"] == 9 and payload["model"] == "qwen/qwen3.8-27b"
+    assert payload["verdicts"] == [
+        {"provider_slug": "a/fp4", "p": 0.3, "status": "clean"},
+        {"provider_slug": "b/fp8", "p": 0.61, "status": "flagged"},
+        {"provider_slug": "c", "p": 0.45, "status": "uncertain"},
+    ]
+
+
+async def test_verdicts_latest_written_at_reveal(blob, wallet):
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    assert "verdicts/latest.json" not in blob.docs
+    signed = await reveal(store, plan, wallet)
+    assert blob.doc("verdicts/latest.json") == signed
+
+
+async def test_store_error_never_carries_token(caplog):
+    blob = FakeBlob(fail_status=403)
+    store = make_store(blob)
+    caplog.set_level(logging.DEBUG)
+    store.start_round(1, ["ep-01"], 1)
+    with pytest.raises(st.StoreError) as e:
+        await store.record_plan_commit("00" * 32, 1)
+    assert "secretpart" not in str(e.value) and "secretpart" not in caplog.text
+    assert "403" in str(e.value)
+
+
+async def test_transient_5xx_is_retried():
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return httpx.Response(503, json={"error": {"code": "service_unavailable"}})
+        return httpx.Response(200, json={"url": "u", "pathname": "p"})
+
+    client = st.BlobClient(TOKEN, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                           backoff_s=0)
+    assert await client.put_json("x.json", {"a": 1}) == "u"
+    assert calls["n"] == 3
+
+
+async def test_delete_uses_sdk_shape():
+    seen = {}
+
+    def handler(req):
+        seen.update(method=req.method, url=str(req.url), body=json.loads(req.content),
+                    auth=req.headers["authorization"])
+        return httpx.Response(200, json={})
+
+    client = st.BlobClient(TOKEN, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    await client.delete([f"{BASE}/_selftest/x.json"])
+    assert seen == {"method": "POST", "url": "https://vercel.com/api/blob/delete",
+                    "body": {"urls": [f"{BASE}/_selftest/x.json"]}, "auth": f"Bearer {TOKEN}"}
