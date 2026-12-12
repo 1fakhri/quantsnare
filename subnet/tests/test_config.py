@@ -155,3 +155,13 @@ def test_set_spend_cap_settings(monkeypatch):
     monkeypatch.setenv("QS_SET_SPEND_CAP_USD", "0.2")
     with pytest.raises(ValueError, match="QS_SET_SPEND_CAP_USD"):
         Settings()
+
+
+def test_health_timeout_setting(monkeypatch):
+    monkeypatch.delenv("QS_HEALTH_TIMEOUT_S", raising=False)
+    assert Settings().health_timeout_s == 20
+    monkeypatch.setenv("QS_HEALTH_TIMEOUT_S", "5.5")
+    assert Settings().health_timeout_s == 5.5
+    monkeypatch.setenv("QS_HEALTH_TIMEOUT_S", "0")
+    with pytest.raises(ValueError):
+        Settings()

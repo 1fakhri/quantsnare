@@ -67,14 +67,56 @@ class FakeRouter:
         self.presend_error = False  # raise ValueError as body validation does, before sending
         self.calls: list[dict] = []
         self.registry_calls = 0
+        # pre-round health check: health calls are kept apart from probe calls. `fail_slugs`
+        # pass the health check and fail mid-round; `dead` fail everything.
+        self.health_calls: list[dict] = []
+        self.dead: set[str] = set()
+        self.health_hang: set[str] = set()  # never answer (the health timeout must drop them)
+        self.health_malformed: set[str] = set()  # 200 with an empty body
+        self.health_credit = False
+        self.health_cost = 0.0
+        self.health_delay = 0.0
+        self.health_inflight = self.health_max_inflight = 0
 
     async def fetch_registry(self, model):
         self.registry_calls += 1
         return self.registry
 
+    @staticmethod
+    def is_health(messages, max_tokens) -> bool:
+        probe = getattr(vmod, "HEALTH_MESSAGES", None)
+        return probe is not None and [dict(m) for m in messages] == [dict(m) for m in probe] \
+            and max_tokens == vmod.HEALTH_MAX_TOKENS
+
+    async def _health(self, slug, model, messages, max_tokens, temperature, top_p, extra):
+        self.events.append(("health", slug))
+        self.health_calls.append({"slug": slug, "model": model, "messages": messages,
+                                  "max_tokens": max_tokens, "temperature": temperature,
+                                  "top_p": top_p, "extra": extra})
+        self.health_inflight += 1
+        self.health_max_inflight = max(self.health_max_inflight, self.health_inflight)
+        try:
+            if self.health_delay:
+                await asyncio.sleep(self.health_delay)
+            if slug in self.health_hang:
+                await asyncio.sleep(3600)
+            if self.health_credit:
+                raise CreditExhausted("402")
+            if slug in self.dead:
+                raise EndpointUnavailable("down")
+            if slug in self.health_malformed:
+                return ChatResult(text="", tokens=[], logprobs=[], cost_usd=self.health_cost)
+            return ChatResult(text="Hi", tokens=["Hi"], logprobs=[[("Hi", -0.1)]],
+                              cost_usd=self.health_cost)
+        finally:
+            self.health_inflight -= 1
+
     async def chat(self, slug, model, messages, *, max_tokens, temperature=0, top_p=None,
                    extra=None, api_key, prices=None):
         assert api_key == "sk-or-test"
+        if self.is_health(messages, max_tokens):
+            return await self._health(slug, model, messages, max_tokens, temperature, top_p,
+                                      extra)
         self.events.append(("chat", slug))
         self.calls.append({"slug": slug, "model": model, "messages": messages,
                            "max_tokens": max_tokens, "prices": prices})
@@ -84,7 +126,7 @@ class FakeRouter:
             raise ValueError("max_tokens 99 exceeds the cap of 64")
         if self.delay:
             await asyncio.sleep(self.delay)
-        if slug in self.fail_slugs:
+        if slug in self.fail_slugs or slug in self.dead:
             raise EndpointUnavailable("down")
         return ChatResult(text=f"out-{len(messages)}", tokens=["out"], logprobs=[[("out", -0.1)]],
                           cost_usd=self.cost(max_tokens) if callable(self.cost) else self.cost)
@@ -220,7 +262,7 @@ class Env:
     def __init__(self, tmp_path, wallet, miners, *, fail_slugs=(), credit_after=None,
                  kinds=None, extra_neurons=(), round_seconds=300, seed=3, blob_cap=1500,
                  call_cost=0.0001, round_cap=0.15, set_cap=0.02, fallback_per_1k=0.004,
-                 registry=None, router_delay=0.0):
+                 registry=None, router_delay=0.0, health_timeout=20.0):
         self.events: list = []
         self.tmp = tmp_path
         tmp_path.mkdir(parents=True, exist_ok=True)
@@ -243,6 +285,7 @@ class Env:
             miner_kinds_path=str(kinds_path), min_validator_stake=1000,
             blob_max_writes_30d=blob_cap, round_spend_cap_usd=round_cap,
             set_spend_cap_usd=set_cap, fallback_price_per_1k_usd=fallback_per_1k,
+            health_timeout_s=health_timeout,
         )
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self.route))
         self.state_path = tmp_path / "state.json"
@@ -1305,3 +1348,221 @@ def test_idle_hotkeys_queue_behind_the_sets_just_probed(tmp_path, wallet, seed):
     assert v.state.rotation["h"] == 4 and all(v.state.rotation[x] == 4.5 for x in idle)
     members = {("H",): ["h"], **{(x,): [x] for x in idle}}
     assert ("H",) in v._pick_sets(members, 5, registered=registered)
+
+
+# ---- pre-round provider health check ------------------------------------------------------
+# (round 2, 2026-12-12: akashml/fp8 was drawn 4 times and every call failed)
+
+LIVE = [p.slug for p in REGISTRY if p.supports_logprobs]
+
+
+def plan_slugs(env) -> set[str]:
+    return {e.provider_slug for e in env.validator.plan.endpoints}
+
+
+@pytest.mark.parametrize("seed", range(5))
+async def test_dead_provider_is_never_drawn(tmp_path, wallet, seed):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], seed=seed)
+    env.router.dead = {"together/fp8"}
+    out = await env.validator.run_round()
+    assert out.status == "revealed"
+    assert "together/fp8" not in plan_slugs(env)
+    assert out.unavailable == set()  # nothing drawn was dead
+    # every logprob-capable provider is checked once, all before the plan commit
+    assert sorted(c["slug"] for c in env.router.health_calls) == sorted(LIVE)
+    kinds = [e[0] for e in env.events]
+    assert max(i for i, k in enumerate(kinds) if k == "health") < kinds.index("commit")
+    assert out.health == {"checked": len(LIVE), "dropped": ["together/fp8"]}
+    doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    assert doc["health"] == out.health
+
+
+async def test_dead_provider_is_drawn_again_once_healthy(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    env.router.dead = {"together/fp8"}
+    first = await env.validator.run_round()
+    assert "together/fp8" not in plan_slugs(env)
+    assert first.health["dropped"] == ["together/fp8"]
+    env.router.dead = set()
+    env.chain.head += 500
+    second = await env.validator.run_round()
+    assert second.round_id == 2 and second.health == {"checked": len(LIVE), "dropped": []}
+    assert "together/fp8" in plan_slugs(env)
+    assert sum(c["slug"] == "together/fp8" for c in env.router.health_calls) == 2  # re-checked
+
+
+async def test_timeout_and_malformed_reply_are_dropped(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], health_timeout=0.2)
+    env.router.health_hang = {"novita/fp8"}
+    env.router.health_malformed = {"fireworks"}
+    t0 = time.monotonic()
+    out = await env.validator.run_round()
+    assert out.status == "revealed"
+    assert out.health["dropped"] == ["fireworks", "novita/fp8"]
+    assert not plan_slugs(env) & {"fireworks", "novita/fp8"}
+    assert time.monotonic() - t0 < 10  # the hung provider was cut at the health timeout
+
+
+def test_healthy_pool_stand_in_is_the_next_fp16_or_bf16_endpoint():
+    registry = [ProviderInfo("cerebras/fp16", "Cerebras", "fp16", True),
+                ProviderInfo("a/fp8", "A", "fp8", False),
+                ProviderInfo("b/bf16", "B", "bf16", False),
+                ProviderInfo("c/fp16", "C", "fp16", False)]
+    assert vmod.healthy_pool(registry, set()) == registry
+    pool = vmod.healthy_pool(registry, {"cerebras/fp16"})
+    assert [(p.slug, p.is_reference) for p in pool] == [
+        ("a/fp8", False), ("b/bf16", True), ("c/fp16", False)]
+    pool = vmod.healthy_pool(registry, {"cerebras/fp16", "b/bf16"})
+    assert [p.slug for p in pool if p.is_reference] == ["c/fp16"]
+    with pytest.raises(vmod.ReferenceUnavailable):  # fp8 never stands in for the reference
+        vmod.healthy_pool(registry, {"cerebras/fp16", "b/bf16", "c/fp16"})
+    assert issubclass(vmod.ReferenceUnavailable, ValueError)
+
+
+async def test_dead_reference_uses_an_fp16_or_bf16_stand_in(tmp_path, wallet, monkeypatch):
+    seen = []
+    real_make_plan = vmod.make_plan
+
+    def spy(round_id, registry, *a, **kw):
+        seen.append(registry)
+        return real_make_plan(round_id, registry, *a, **kw)
+
+    monkeypatch.setattr(vmod, "make_plan", spy)
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    env.router.dead = {"cerebras/fp16"}
+    out = await env.validator.run_round()
+    assert out.status == "revealed"
+    assert [p.slug for p in seen[0] if p.is_reference] == ["parasail/bf16"]
+    assert "cerebras/fp16" not in plan_slugs(env)
+    assert "parasail/bf16" in plan_slugs(env)
+    assert out.health["dropped"] == ["cerebras/fp16"]
+
+
+async def test_dead_reference_without_stand_in_fails_the_round_cleanly(tmp_path, wallet, caplog):
+    no_alt = [p for p in REGISTRY if p.slug != "parasail/bf16"]
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], registry=no_alt)
+    env.router.dead = {"cerebras/fp16"}
+    with (caplog.at_level("ERROR", logger="quantsnare.validator"),
+          pytest.raises(vmod.ReferenceUnavailable)):
+        await env.validator.run_round()
+    assert any(r.levelname == "ERROR" and "reference" in r.getMessage()
+               and "health" in r.getMessage() for r in caplog.records)
+    # nothing more: no commit, no miner call, no probe, no write; the round id is not used up
+    assert env.chain.commitment is None and env.router.calls == []
+    assert not any(e[0] == "miner" for e in env.events) and env.blob.puts == []
+    assert env.validator.state.last_round_id == 0 and env.validator.plan is None
+    env.router.dead = set()
+    out = await env.validator.run_round()
+    assert out.round_id == 1 and out.status == "revealed"
+
+
+async def test_health_spend_counts_in_cost_usd(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    env.router.health_cost = 0.00001
+    out = await env.validator.run_round()
+    health = len(LIVE) * 0.00001
+    probes = 0.0001 * len(env.router.calls)
+    assert out.cost_usd == pytest.approx(probes + health)
+    doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    assert doc["cost_usd"] == pytest.approx(probes + health)
+    assert env.blob.doc("index.json")["rounds"][0]["cost_usd"] == pytest.approx(probes + health)
+
+
+async def test_health_spend_counts_in_the_round_cap(tmp_path, wallet):
+    """The health check's held total starts the round-level held total: a probe that fits the
+    round cap alone is refused once the health spend is in."""
+    env = spend_env(tmp_path, wallet, [], set_cap=0.02, round_cap=0.02)
+    v = env.validator
+    plan = make_plan(1, PRICED, random.Random(1), v.families)
+    suite = ProbeSuite(probes=[Probe(id="a", messages=[{"role": "user", "content": "s"}],
+                                     max_tokens=12)])
+    keys = [vmod.probe_keys(suite)]
+    unique = {keys[0][0]: ([{"role": "user", "content": "s"}], 12)}
+    p_in, p_out = vmod.uniform_prices(PRICED, 0.004 / 1000)
+    whole = 20 * vmod.worst_case_usd(unique[keys[0][0]][0], 12, p_in, p_out,
+                                      vmod.max_family_overhead(v.families))
+    assert whole <= 0.02  # fits on its own
+    _r, cost, refused, _s = await v._run_probes(plan, PRICED, unique, keys)
+    assert not refused and cost > 0
+    _r, cost, refused, _s = await v._run_probes(plan, PRICED, unique, keys,
+                                                held_before=0.02 - whole / 2)
+    assert len(refused) == 20 and cost == 0
+
+    # and the round passes its measured health spend in as that starting total
+    env2 = Env(tmp_path / "b", wallet, [FakeMiner(hk(1), "oracle")])
+    env2.router.health_cost = 0.00002
+    held = []
+    real_run = env2.validator._run_probes
+
+    async def spy(*a, **kw):
+        held.append(kw.get("held_before"))
+        return await real_run(*a, **kw)
+
+    env2.validator._run_probes = spy
+    await env2.validator.run_round()
+    assert held == [pytest.approx(len(LIVE) * 0.00002)]
+
+
+async def test_health_check_that_cannot_fit_the_round_cap_sends_nothing(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], set_cap=1e-6, round_cap=1e-6)
+    with pytest.raises(ValueError, match="round cap"):
+        await env.validator.run_round()
+    assert env.router.health_calls == [] and env.router.calls == []
+    assert env.chain.commitment is None
+
+
+async def test_health_concurrency_is_capped_at_eight(tmp_path, wallet):
+    many = [REGISTRY[0]] + [ProviderInfo(f"p{i}/fp8", f"P{i}", "fp8", False) for i in range(11)]
+    env = Env(tmp_path, wallet, [], registry=many)
+    env.router.health_delay = 0.05
+    dropped, cost = await env.validator._health_check(many)
+    assert dropped == set() and cost == 0
+    assert len(env.router.health_calls) == 12
+    assert env.router.health_max_inflight == vmod.HEALTH_CONCURRENCY == 8
+
+
+async def test_health_probe_carries_no_plan_information(tmp_path, wallet, monkeypatch):
+    """The health check runs before any plan exists and sends every provider the same request:
+    the HTTP bodies differ only in the pinned provider and name no label, role or family."""
+    import quantsnare.openrouter as orr
+
+    bodies = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "Hi"}, "logprobs": {"content": [
+                {"token": "Hi", "logprob": -0.1, "top_logprobs": [{"token": "Hi", "logprob": -0.1}]}
+            ]}}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 1, "cost": 0.000001}})
+
+    monkeypatch.setattr(orr, "_transport", httpx.MockTransport(handler))
+    env = Env(tmp_path, wallet, [])
+    v = env.validator
+    v.router = orr
+    live = [p for p in REGISTRY if p.supports_logprobs]
+    dropped, cost = await v._health_check(live)
+    assert v.plan is None and dropped == set()
+    assert cost == pytest.approx(len(live) * 0.000001)
+    assert sorted(b["provider"]["order"][0] for b in bodies) == sorted(LIVE)
+    for b in bodies:  # pinned, no fallback: the only per-provider field
+        assert b["provider"] == {"order": [b["provider"]["order"][0]], "allow_fallbacks": False}
+    rest = [{k: val for k, val in b.items() if k != "provider"} for b in bodies]
+    assert all(r == rest[0] for r in rest)  # identical for every provider
+    assert rest[0] == {"model": vmod.MODEL, "messages": [dict(m) for m in vmod.HEALTH_MESSAGES],
+                       "max_tokens": 1, "temperature": 0, "logprobs": True, "top_logprobs": 5,
+                       "reasoning": {"enabled": False}}
+    text = json.dumps(rest[0])
+    forbidden = {"target", "control", "plant", "params", "family", "ep-"}
+    forbidden |= {f.name for f in load_families(include_withheld=True)}
+    for word in forbidden:
+        assert word not in text, word
+
+
+async def test_credit_exhausted_in_health_check_pauses(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1))])
+    env.router.health_credit = True
+    out = await env.validator.run_round()
+    assert out.status == "paused_credit" and env.validator.paused
+    assert env.chain.commitment is None and env.router.calls == []
+    assert env.blob.doc("index.json")["status"] == "paused_credit"

@@ -68,6 +68,9 @@ class Settings(BaseSettings):
     # ($0.99/M) and every price for the sibling flash model ($0.5/M).
     fallback_price_per_1k_usd: float = Field(
         0.001, gt=0, validation_alias=_env("QS_FALLBACK_PRICE_PER_1K_USD"))
+    # validator: per-call timeout of the pre-round provider health check (one max_tokens-1 call
+    # per registry endpoint before the plan is drawn; a failing endpoint sits the round out)
+    health_timeout_s: float = Field(20, gt=0, validation_alias=_env("QS_HEALTH_TIMEOUT_S"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
     # miners: callers need validator_permit and at least this much stake (alpha)

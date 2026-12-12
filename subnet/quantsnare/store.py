@@ -26,8 +26,10 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
   rounds/<id>.json      written only at reveal: PRE_REVEAL_KEYS + the full reveal
                         (plan, plan_canonical = the exact canonical_json(plan) string whose
                         sha256 is plan_hash, unavailable, miners, real_target_verdicts,
-                        headline, cost_usd, spend = {per_set_cap, round_cap, sets_total,
-                        sets_probed, sets_refused_calls}). miners[] = {hotkey, uid, kind, verdicts, score,
+                        headline, cost_usd (health checks included), spend = {per_set_cap,
+                        round_cap, sets_total, sets_probed, sets_refused_calls}, health =
+                        {checked, dropped: [provider_slug, ...]}: the pre-round provider
+                        health check). miners[] = {hotkey, uid, kind, verdicts, score,
                         ema (EMA after this round), weight (normalized weight set this round,
                         0 when weights were skipped), unprobed: true when the miner's probe set
                         was not picked this round (not scored; score 0, EMA untouched)}
@@ -417,6 +419,7 @@ class Store:
         weights: Mapping[int, float] | None = None,
         spend: Mapping[str, float | int] | None = None,
         unprobed: Collection[str] = (),
+        health: Mapping[str, object] | None = None,
     ) -> None:
         """Overwrite rounds/<id>.json with the full reveal, then index.json and the buyer list.
 
@@ -431,7 +434,10 @@ class Store:
 
         `spend` ({per_set_cap, round_cap, sets_total, sets_probed, sets_refused_calls}) is
         recorded as the document's spend. Miners in `unprobed` (their probe set was not picked
-        this round; not scored, EMA untouched) carry unprobed: true."""
+        this round; not scored, EMA untouched) carry unprobed: true.
+
+        `health` ({checked, dropped}) is the pre-round provider health check: how many registry
+        endpoints were checked and the slugs left out of this round's draw (sorted)."""
         assert self._doc is not None and self._doc["id"] == plan.round_id, "no staged round"
         head = asdict(headline) if headline is not None else None
         cost = round(cost, 6)
@@ -467,6 +473,9 @@ class Store:
             doc["no_valid_verdicts"] = entry["no_valid_verdicts"] = True
         if spend is not None:
             doc["spend"] = dict(spend)
+        if health is not None:
+            doc["health"] = {"checked": int(health["checked"]),
+                             "dropped": sorted(health["dropped"])}
         try:
             await self._blob.put_json(f"rounds/{plan.round_id}.json", doc)
         except BaseException:

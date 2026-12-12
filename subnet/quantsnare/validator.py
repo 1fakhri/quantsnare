@@ -2,6 +2,12 @@
 
 One round, in order:
   1. registry     logprob-capable endpoints of the model (OpenRouter, public)
+  1b. health      one identical minimal call per registry endpoint (max_tokens 1, temperature 0,
+                  QS_HEALTH_TIMEOUT_S, <= 8 at once), before any plan exists: an endpoint that
+                  errors, times out or answers malformed sits this round out (re-checked next
+                  round). A dead reference hands over to the next fp16/bf16 endpoint; with none,
+                  the round fails before the commit (ReferenceUnavailable) and spends nothing
+                  more. Health spend is in cost_usd and starts the round's held total.
   2. plan         20 anonymised endpoints: targets, controls, planted mutations
   3. commit       sha256 of the canonical plan on chain, before any provider is called
   4. probes       POST /probes to every miner (parallel, 10 s, <= 64 KB reply)
@@ -35,7 +41,8 @@ floor(QS_ROUND_SPEND_CAP_USD / QS_SET_SPEND_CAP_USD) sets are probed per round, 
 (oldest last-probed first, random tiebreak; see _pick_sets); miners whose set was not picked are
 not scored that round (no score, EMA untouched, `unprobed: true` in the document). The round
 document records spend = {per_set_cap, round_cap, sets_total, sets_probed, sets_refused_calls}.
-Each round starts again from $0.
+Each round starts again from $0; the pre-round health check spends first (in cost_usd and in the
+round-level held total), and the round document records health = {checked, dropped}.
 
 A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
 run_forever from starting new rounds (the process stays alive). Any other per-miner or
@@ -47,6 +54,7 @@ index write) and is re-raised to run_forever, which logs it and waits for the ne
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
@@ -92,6 +100,12 @@ STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5
 KEEPALIVE_POLL_S = 12.0
 EXTERNAL = "external"
+# Pre-round provider health check: the same request for every endpoint, before any plan exists.
+HEALTH_MESSAGES: tuple[dict[str, str], ...] = ({"role": "user", "content": "Hi"},)
+HEALTH_MAX_TOKENS = 1
+HEALTH_CONCURRENCY = 8
+# Declared quantizations that may stand in for a reference that failed its health check.
+REFERENCE_STAND_IN_QUANTS = ("fp16", "bf16")
 
 Opener = Callable[[str, float], Awaitable[bytes]]
 ProbeKey = tuple[str, int]  # (canonical {messages, max_tokens}, occurrence within the suite)
@@ -99,6 +113,27 @@ ProbeKey = tuple[str, int]  # (canonical {messages, max_tokens}, occurrence with
 
 class MinerError(Exception):
     """A miner answered badly (status, size, timeout, shape). Never fatal to the round."""
+
+
+class ReferenceUnavailable(ValueError):
+    """The reference failed its health check and no fp16/bf16 endpoint can stand in."""
+
+
+def healthy_pool(registry: list[ProviderInfo], dropped: set[str]) -> list[ProviderInfo]:
+    """The registry minus the endpoints that failed the health check. When every reference is
+    among them, the first healthy endpoint (registry order) declaring fp16 or bf16 becomes the
+    reference for this round; with none, ReferenceUnavailable. An empty clean pool is left to
+    make_plan's ValueError."""
+    pool = [p for p in registry if p.slug not in dropped]
+    refs = [p for p in registry if p.is_reference]
+    if refs and all(r.slug in dropped for r in refs):
+        stand_in = next((p for p in pool if p.declared_quant in REFERENCE_STAND_IN_QUANTS), None)
+        if stand_in is None:
+            raise ReferenceUnavailable(
+                f"reference {', '.join(r.slug for r in refs)} failed its health check and no "
+                f"healthy {'/'.join(REFERENCE_STAND_IN_QUANTS)} endpoint can stand in")
+        pool = [dataclasses.replace(p, is_reference=True) if p is stand_in else p for p in pool]
+    return pool
 
 
 @dataclass
@@ -119,6 +154,7 @@ class RoundOutcome:
     # {per_set_cap, round_cap, sets_total, sets_probed, sets_refused_calls}
     spend: dict[str, float | int] = field(default_factory=dict)
     unprobed: set[str] = field(default_factory=set)  # miners whose probe set was not picked
+    health: dict[str, Any] = field(default_factory=dict)  # {checked, dropped}
 
 
 def prompt_token_bound(messages: list[dict]) -> int:
@@ -400,6 +436,64 @@ class Validator:
                         "registry's prices, above the $%.4f set cap: some probes may be "
                         "refused", whole, cap)
 
+    async def _health_check(self, registry: list[ProviderInfo]) -> tuple[set[str], float]:
+        """(slugs that failed, spend in USD). One identical minimal call per endpoint
+        (HEALTH_MESSAGES, max_tokens 1, temperature 0), HEALTH_CONCURRENCY at once, each cut at
+        QS_HEALTH_TIMEOUT_S. It runs before the plan exists and is the same for every
+        endpoint, so it carries no label information. An error, a timeout or an empty
+        (malformed) reply fails the endpoint for this round.
+
+        Spend: all calls are reserved up front at one uniform worst case (uniform_prices, as
+        the probes); if they cannot fit the round cap the check raises ValueError and sends
+        nothing. Each call then settles like a probe: measured cost when it returns, the
+        reservation when it failed after it may have been sent, nothing when it never left.
+        The settled total is returned; the round adds it to cost_usd and starts the round-level
+        held total from it. CreditExhausted propagates once every call has finished."""
+        p_in, p_out = uniform_prices(registry, self.settings.fallback_price_per_1k_usd / 1000)
+        messages = [dict(m) for m in HEALTH_MESSAGES]
+        w = worst_case_usd(messages, HEALTH_MAX_TOKENS, p_in, p_out)
+        cap = self.settings.round_spend_cap_usd
+        if w * len(registry) > cap:
+            raise ValueError(f"health check of {len(registry)} endpoints would reserve "
+                             f"${w * len(registry):.6f}, above the ${cap:.4f} round cap")
+        prices = {p.slug: (p.price_in, p.price_out) for p in registry}
+        key = self.settings.openrouter_api_key or ""
+        timeout = self.settings.health_timeout_s
+        sem = asyncio.Semaphore(HEALTH_CONCURRENCY)
+
+        async def check(p: ProviderInfo) -> tuple[float, str | None]:
+            """(settled cost, failure reason or None)."""
+            async with sem:
+                try:
+                    async with asyncio.timeout(timeout):
+                        res = await self.router.chat(
+                            p.slug, self.model, [dict(m) for m in messages],
+                            max_tokens=HEALTH_MAX_TOKENS, temperature=0, api_key=key,
+                            prices=prices.get(p.slug))
+                except CreditExhausted:
+                    raise
+                except Exception as exc:  # timeouts, transport and provider errors
+                    return (w if _sent(exc) else 0.0), _brief(exc)
+            if res.cost_usd > w:
+                log.warning("health call to %s cost $%.6f, above its $%.6f reservation", p.slug,
+                            res.cost_usd, w)
+            if res.status != "ok" or not (res.text or res.tokens):
+                return res.cost_usd, "malformed reply (no content)"
+            return res.cost_usd, None
+
+        outcomes = await asyncio.gather(*(check(p) for p in registry), return_exceptions=True)
+        for o in outcomes:
+            if isinstance(o, BaseException):
+                raise o  # CreditExhausted (everything else is caught per endpoint)
+        dropped: set[str] = set()
+        cost = 0.0
+        for p, (c, why) in zip(registry, outcomes, strict=True):
+            cost += c
+            if why is not None:
+                dropped.add(p.slug)
+                log.warning("health check: %s left out of this round (%s)", p.slug, why)
+        return dropped, cost
+
     def _pick_sets(self, members: dict[tuple, list[str]], round_id: int, *,
                    registered: set[str]) -> set[tuple]:
         """Fair rotation over probe sets (review (b)). Each hotkey carries a rotation mark: the
@@ -439,10 +533,13 @@ class Validator:
 
     async def _run_probes(
         self, plan: RoundPlan, registry: list[ProviderInfo], unique: dict[ProbeKey, tuple],
-        probe_sets: list[list[ProbeKey]] | None = None,
+        probe_sets: list[list[ProbeKey]] | None = None, *, held_before: float = 0.0,
     ) -> tuple[dict[tuple[str, ProbeKey], ProbeResult | Unavailable], float,
                set[tuple[str, ProbeKey]], int]:
-        """(results, spend in USD, calls refused for spend, sets with a refused probe).
+        """(results, probe spend in USD, calls refused for spend, sets with a refused probe).
+
+        `held_before` is what the round already holds before any probe (the settled health
+        check): the round-level held total starts from it, so the hard round cap covers both.
 
         Spend cap (security review L-1). Each probe set has a fixed budget, set_spend_cap_usd.
         A probe is admitted or refused WHOLE, on all endpoints at once, when its first call is
@@ -479,7 +576,7 @@ class Validator:
             for pk in dict.fromkeys(pks):
                 askers.setdefault(pk, []).append(i)
         held = [0.0] * len(sets)  # settled spend + outstanding reservations, per set
-        round_held = 0.0
+        round_held = held_before  # the health check's settled spend comes first
         cost = 0.0
         per_call: dict[ProbeKey, float] = {}
         payer_of: dict[ProbeKey, int | None] = {}  # admitted probe -> paying set; None = refused
@@ -616,8 +713,9 @@ class Validator:
             log.warning("spend cap: %d of %d probe sets hit their $%.4f budget; %d calls not "
                         "sent ($%.4f measured)", len(refused_sets), len(sets), budget,
                         len(refused), cost)
-        if cost > round_cap + 1e-9:  # cannot happen: every probe fits the round held total
-            log.error("round spend $%.4f passed the $%.4f round cap", cost, round_cap)
+        if held_before + cost > round_cap + 1e-9:  # cannot happen: every probe fits round_held
+            log.error("round spend $%.4f passed the $%.4f round cap", held_before + cost,
+                      round_cap)
         return results, cost, refused, len(refused_sets)
 
     # ---- the round --------------------------------------------------------------------
@@ -633,7 +731,29 @@ class Validator:
         registry = [p for p in await self.router.fetch_registry(self.model) if p.supports_logprobs]
         round_id = previous + 1
         self._check_reference_fits(registry, round_id)
-        plan = make_plan(round_id, registry, self.rng, self.families, model=self.model)
+        try:
+            dropped, health_cost = await self._health_check(registry)
+        except CreditExhausted:
+            log.error("round %d: OpenRouter credit exhausted in the health check; pausing (no "
+                      "new rounds)", round_id)
+            self.paused = True
+            await self._publish("paused status", self.store.set_status("paused_credit"))
+            return RoundOutcome(round_id, "paused_credit")
+        health = {"checked": len(registry), "dropped": sorted(dropped)}
+        if dropped:
+            log.warning("round %d: health check left %d of %d endpoints out of the draw: %s",
+                        round_id, len(dropped), len(registry), health["dropped"])
+        try:
+            pool = healthy_pool(registry, dropped)
+        except ReferenceUnavailable as exc:
+            log.error("round %d skipped before the commit: %s; nothing more is spent this round "
+                      "($%.6f on health checks)", round_id, exc, health_cost)
+            raise
+        if [p.slug for p in pool if p.is_reference] != [p.slug for p in registry
+                                                         if p.is_reference]:
+            log.warning("round %d: reference failed its health check; %s stands in", round_id,
+                        next(p.slug for p in pool if p.is_reference))
+        plan = make_plan(round_id, pool, self.rng, self.families, model=self.model)
         self.plan = plan
         digest = plan_hash(plan)
         block = await self.chain.commit_plan_hash(netuid, digest)
@@ -646,7 +766,8 @@ class Validator:
         log.info("round %d: plan %s committed at block %d, reveal drand round %d",
                  round_id, digest[:12], block, reveal_round)
         try:
-            return await self._finish_round(plan, registry, digest, reveal_round)
+            return await self._finish_round(plan, registry, digest, reveal_round,
+                                            health=health, health_cost=health_cost)
         except CreditExhausted:
             log.error("round %d: OpenRouter credit exhausted; pausing (no new rounds)", round_id)
             self.paused = True
@@ -673,7 +794,8 @@ class Validator:
             log.warning("could not read incentive (%s)", _brief(exc))
 
     async def _finish_round(self, plan: RoundPlan, registry: list[ProviderInfo], digest: str,
-                            reveal_round: int) -> RoundOutcome:
+                            reveal_round: int, *, health: dict[str, Any] | None = None,
+                            health_cost: float = 0.0) -> RoundOutcome:
         netuid = self.settings.netuid
         round_id = plan.round_id
         neurons = await self.chain.miners(netuid)
@@ -707,8 +829,9 @@ class Validator:
             for pk, probe in zip(keys_of[hk], suite.probes, strict=True):
                 unique.setdefault(pk, ([m.model_dump() for m in probe.messages], probe.max_tokens))
         probe_sets = [order_of[canon] for canon in members if canon in picked]
-        results, cost, refused, refused_sets = await self._run_probes(
-            plan, registry, unique, probe_sets)
+        results, probe_cost, refused, refused_sets = await self._run_probes(
+            plan, registry, unique, probe_sets, held_before=health_cost)
+        cost = health_cost + probe_cost
         spend = {"per_set_cap": self.settings.set_spend_cap_usd,
                  "round_cap": self.settings.round_spend_cap_usd, "sets_total": len(members),
                  "sets_probed": len(probe_sets), "sets_refused_calls": refused_sets}
@@ -761,7 +884,7 @@ class Validator:
         await self._publish("reveal", self.store.reveal_round(
             plan, scores, verdicts, real, head, cost, signed, unavailable=unavailable,
             miners=meta, ema=self.state.ema, weights=weights if weights_set else {},
-            spend=spend, unprobed=unprobed))
+            spend=spend, unprobed=unprobed, health=health))
         if head is None:
             log.warning("round %d revealed with no valid verdicts (none opened), $%.4f",
                         round_id, cost)
@@ -770,7 +893,8 @@ class Validator:
                      round_id, head.caught_pct, head.false_accusation_pct, cost)
         return RoundOutcome(round_id, "revealed", reveal_round, digest, scores, dict(self.state.ema),
                             weights, weights_set, head, cost, unavailable, verdicts,
-                            {hk: kind for hk, (_uid, kind) in meta.items()}, spend, unprobed)
+                            {hk: kind for hk, (_uid, kind) in meta.items()}, spend, unprobed,
+                            dict(health or {}))
 
     async def _refresh_registered(self, netuid: int) -> None:
         """Re-read the metagraph for the reveal-time index (best effort: on failure the

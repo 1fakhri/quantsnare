@@ -623,3 +623,20 @@ async def test_registered_hotkeys_absent_until_set_and_kept_across_restart(blob,
     await again.load()
     await again.set_status("paused_credit")  # an index write before any metagraph read
     assert blob.doc("index.json")["registered_hotkeys"] == ["5Amy"]
+
+
+async def test_health_is_written_only_at_reveal(blob, wallet):
+    """The pre-round health check result lives in the round document, written at reveal only:
+    never in the seal-time index write, never in the index entry."""
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    assert all("health" not in json.dumps(body) for _req, body in blob.puts)
+    signed = st.signed_verdict_list(wallet, model=plan.model, round_id=plan.round_id,
+                                    real_verdicts={})
+    health = {"checked": 6, "dropped": ["novita/fp8", "akashml/fp8"]}
+    await store.reveal_round(plan, {}, {}, {}, None, 0.01, signed, unavailable=set(), miners={},
+                             health=health)
+    doc = blob.doc("rounds/7.json")
+    assert doc["health"] == {"checked": 6, "dropped": ["akashml/fp8", "novita/fp8"]}  # sorted
+    assert all("health" not in r for r in blob.doc("index.json")["rounds"])

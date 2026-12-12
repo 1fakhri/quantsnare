@@ -35,3 +35,23 @@ describe("RoundSchema: spend cap fields (validator L-1 fix)", () => {
     expect(RoundSchema.safeParse(bad).success).toBe(false);
   });
 });
+
+describe("RoundSchema: pre-round provider health check", () => {
+  it("parses a round without health (older documents)", () => {
+    const parsed = RoundSchema.parse(round1);
+    if (parsed.status !== "revealed") throw new Error("not revealed");
+    expect(parsed.health).toBeUndefined();
+  });
+
+  it("keeps health {checked, dropped}", () => {
+    const health = { checked: 9, dropped: ["akashml/fp8"] };
+    const parsed = RoundSchema.parse({ ...round1, health });
+    if (parsed.status !== "revealed") throw new Error("not revealed");
+    expect(parsed.health).toEqual(health);
+  });
+
+  it("rejects a malformed health object", () => {
+    expect(RoundSchema.safeParse({ ...round1, health: { checked: "9", dropped: [] } }).success).toBe(false);
+    expect(RoundSchema.safeParse({ ...round1, health: { checked: 9, dropped: [1] } }).success).toBe(false);
+  });
+});

@@ -134,6 +134,12 @@ const SpendSchema = z.object({
   sets_refused_calls: z.number().int().nonnegative(),
 });
 
+/** Pre-round provider health check: endpoints checked, and those left out of this round's draw. */
+const HealthSchema = z.object({
+  checked: z.number().int().nonnegative(),
+  dropped: z.array(z.string()),
+});
+
 const MinerSchema = z
   .object({
     hotkey: z.string(),
@@ -174,6 +180,8 @@ const RevealedRoundSchema = z.object({
   cost_usd: z.number().nonnegative(),
   /** Spend cap accounting (absent on rounds written before it). */
   spend: SpendSchema.optional(),
+  /** Pre-round provider health check (absent on rounds written before it). */
+  health: HealthSchema.optional(),
 });
 
 export const RoundSchema = z.discriminatedUnion("status", [
