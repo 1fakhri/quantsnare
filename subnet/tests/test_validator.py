@@ -14,7 +14,7 @@ import pytest
 from bittensor import timelock
 from bittensor.sp_core import Keypair
 
-from quantsnare import auth, cli
+from quantsnare import auth, cli, scoring
 from quantsnare import validator as vmod
 from quantsnare.config import Settings
 from quantsnare.mutations import load_families
@@ -459,6 +459,13 @@ async def test_revealed_doc_carries_each_miners_ema_and_weight(tmp_path, wallet)
         assert m["weight"] == pytest.approx(out1.weights.get(m["uid"], 0.0), abs=1e-6)
     assert by_hk[hk(1)]["weight"] > 0
     assert sum(m["weight"] for m in doc["miners"]) == pytest.approx(1.0, abs=1e-5)
+    # independent of the wiring: each weight is its hotkey's EMA over the sum of the published EMAs
+    # (to_weights normalizes the EMA over the registered hotkeys, which are the document's miners)
+    ema_total = sum(out1.ema[m["hotkey"]] for m in doc["miners"])
+    assert ema_total > 0
+    for m in doc["miners"]:
+        assert m["weight"] == pytest.approx(out1.ema[m["hotkey"]] / ema_total, abs=1e-5)
+        assert m["weight"] == pytest.approx(m["ema"] / sum(x["ema"] for x in doc["miners"]), abs=1e-5)
     # weights skipped (rate limit): every weight is 0, the EMA still moves
     env.chain.head += 50
     out2 = await env.validator.run_round()
@@ -478,6 +485,10 @@ async def test_weights_skipped_when_all_zero_and_errors_never_crash(tmp_path, wa
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "garbage")])
     out = await env.validator.run_round()
     assert out.status == "revealed" and out.weights == {} and env.chain.weights == []
+    # all-zero EMA: to_weights gives {} and the document publishes every weight as 0, never a share
+    assert scoring.to_weights({hk(1): 0.0}, {hk(1): 1}) == {}
+    zero_doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    assert [(m["ema"], m["weight"]) for m in zero_doc["miners"]] == [(0.0, 0.0)] * len(zero_doc["miners"])
     # no verdict opened: headline null and no_valid_verdicts, never "caught 0%" (M6)
     assert out.headline is None
     doc = env.blob.doc(f"rounds/{out.round_id}.json")
