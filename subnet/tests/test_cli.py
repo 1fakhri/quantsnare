@@ -55,3 +55,91 @@ async def test_fetch_json_notes():
     assert await cli._fetch_json(http, "https://x/garbage") == (200, None, "not JSON")
     assert (await cli._fetch_json(http, "https://x/down"))[0] == 0
     assert await cli._fetch_json(http, "https://x/ok") == (200, {"ok": 1}, "")
+
+
+# ---- verify reads through the site proxy (security gate 1, M-1 follow-up) ------------------
+
+STORE = "https://secret-store.public.blob.vercel-storage.com"
+
+
+class _FakeChain:
+    def __init__(self, wallet):
+        self.connected_to = None
+
+    async def connect(self, network):
+        self.connected_to = network
+
+    async def close(self):
+        pass
+
+    async def plan_commitment(self, netuid, hotkey, block=None):
+        return None, None
+
+
+def _verify_env(monkeypatch, tmp_path):
+    """run_verify with a recording MockTransport and a fake chain. Returns the requested URLs."""
+    import quantsnare.chain
+
+    seen: list[str] = []
+
+    def route(req: httpx.Request) -> httpx.Response:
+        seen.append(str(req.url))
+        return httpx.Response(404)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(cli.httpx, "AsyncClient",
+                        lambda *a, **kw: real_client(transport=httpx.MockTransport(route)))
+    monkeypatch.setattr(quantsnare.chain, "Chain", _FakeChain)
+    monkeypatch.setattr(cli, "VERIFY_WAIT_S", 0)
+    monkeypatch.chdir(tmp_path)  # no stray .env
+    monkeypatch.delenv("QS_VERIFY_BASE_URL", raising=False)
+    monkeypatch.setenv("BLOB_BASE_URL", STORE)  # set, but verify must not use it
+    return seen
+
+
+async def test_verify_defaults_to_the_site_proxy(monkeypatch, tmp_path, capsys):
+    seen = _verify_env(monkeypatch, tmp_path)
+    assert cli.SITE_DATA_URL == "https://quantsnare.vercel.app/data"
+    assert await cli.run_verify(3) == 2  # 404: not revealed yet
+    assert seen == ["https://quantsnare.vercel.app/data/rounds/3.json"]
+    out = capsys.readouterr().out
+    assert "quantsnare.vercel.app/data/rounds/3.json" in out
+    assert "blob.vercel-storage.com" not in out and "secret-store" not in out
+
+
+async def test_verify_needs_no_store_url(monkeypatch, tmp_path):
+    seen = _verify_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("BLOB_BASE_URL", raising=False)
+    assert await cli.run_verify(5) == 2  # no SystemExit for a missing BLOB_BASE_URL
+    assert seen == ["https://quantsnare.vercel.app/data/rounds/5.json"]
+
+
+async def test_verify_base_url_env_override(monkeypatch, tmp_path):
+    seen = _verify_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("QS_VERIFY_BASE_URL", "http://localhost:3000/data/")
+    await cli.run_verify(2)
+    assert seen == ["http://localhost:3000/data/rounds/2.json"]
+
+
+async def test_verify_base_url_flag_beats_env(monkeypatch, tmp_path):
+    seen = _verify_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("QS_VERIFY_BASE_URL", "http://localhost:3000/data")
+    await cli.run_verify(2, base_url="https://mirror.example/data")
+    assert seen == ["https://mirror.example/data/rounds/2.json"]
+
+
+def test_verify_argparse_passes_base_url(monkeypatch):
+    got = {}
+
+    async def fake_run_verify(round_id, validator=None, base_url=None):
+        got.update(round_id=round_id, validator=validator, base_url=base_url)
+        return 0
+
+    monkeypatch.setattr(cli, "run_verify", fake_run_verify)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["verify", "--round", "4", "--base-url", "https://mirror.example/data"])
+    assert e.value.code == 0
+    assert got == {"round_id": 4, "validator": None, "base_url": "https://mirror.example/data"}
+    with pytest.raises(SystemExit):
+        cli.main(["verify", "--round", "4"])
+    assert got["base_url"] is None

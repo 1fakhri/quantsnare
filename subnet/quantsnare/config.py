@@ -14,6 +14,10 @@ Role = Literal["validator", "miner"]
 # Wallets (and every piece of local state) live here; `.wallets/` is mounted at this path.
 WALLETS_DIR = str(Path.home() / ".bittensor" / "wallets")
 
+# The public documents (index.json, rounds/<id>.json) as the site proxies them: `quantsnare
+# verify` reads here by default, so it never needs the Blob store origin.
+SITE_DATA_URL = "https://quantsnare.vercel.app/data"
+
 # Required settings per role: settings field -> env var name.
 REQUIRED_SECRETS: dict[str, dict[str, str]] = {
     "validator": {
@@ -47,6 +51,8 @@ class Settings(BaseSettings):
     openrouter_api_key: str | None = Field(None, validation_alias=_env("OPENROUTER_API_KEY"))
     blob_rw_token: str | None = Field(None, validation_alias=_env("BLOB_READ_WRITE_TOKEN"))
     blob_base_url: str | None = Field(None, validation_alias=_env("BLOB_BASE_URL"))
+    # verify: where the public documents are read (unset = SITE_DATA_URL, the site proxy)
+    verify_base_url: str | None = Field(None, validation_alias=_env("QS_VERIFY_BASE_URL"))
     round_seconds: int = Field(7200, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
     # validator: no new provider probe is sent once a round's measured OpenRouter spend (USD)
     # reaches this; unprobed endpoints become unavailable and the round is marked spend_capped

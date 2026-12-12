@@ -6,9 +6,11 @@
   quantsnare miners                      local demo: every hotkey of QS_WALLET_NAME that the
                                          kinds file labels, one uvicorn app each on
                                          QS_PORT, QS_PORT+1, ... in this one process
-  quantsnare verify --round N [--validator SS58]
+  quantsnare verify --round N [--validator SS58] [--base-url URL]
                                          recompute the revealed plan's sha256 and compare it
-                                         with the validator's on-chain commitment
+                                         with the validator's on-chain commitment; the round
+                                         document is read through the site proxy
+                                         (https://quantsnare.vercel.app/data) by default
   quantsnare blob-selftest               one PUT, public GET and delete of _selftest/<random>.json
                                          (manual only; charged to the 30-day write budget)
 """
@@ -29,7 +31,7 @@ from pathlib import Path
 
 import httpx
 
-from .config import WALLETS_DIR, Settings, load_settings
+from .config import SITE_DATA_URL, WALLETS_DIR, Settings, load_settings
 
 log = logging.getLogger("quantsnare.cli")
 
@@ -85,7 +87,7 @@ async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.Async
     block. Otherwise (a newer round replaced it) the chain state at plan_commit_block is read;
     a node that pruned that state gives UNVERIFIABLE, never MISMATCH. `validator`, if given,
     must equal the document's validator_ss58. "Not revealed yet" is retried for up to `wait_s`
-    (the Blob CDN caches documents for 60 s).
+    (the site proxy and the Blob CDN cache documents).
     """
     base = base_url.rstrip("/")
     url = f"{base}/rounds/{round_id}.json"
@@ -334,18 +336,20 @@ async def run_blob_selftest() -> int:
     return 0
 
 
-async def run_verify(round_id: int, validator: str | None = None) -> int:
+async def run_verify(round_id: int, validator: str | None = None,
+                     base_url: str | None = None) -> int:
+    """Documents come through the site proxy (SITE_DATA_URL) unless --base-url or
+    QS_VERIFY_BASE_URL says otherwise; the store origin is never needed or printed."""
     from .chain import Chain
 
     settings = Settings()
-    if not settings.blob_base_url:
-        raise SystemExit("BLOB_BASE_URL is required")
+    base = (base_url or settings.verify_base_url or SITE_DATA_URL).strip()
     chain = Chain(None)
     await chain.connect(settings.network)
     try:
         async with httpx.AsyncClient() as http:
-            return await verify_round(round_id, base_url=settings.blob_base_url, chain=chain,
-                                      http=http, validator=validator)
+            return await verify_round(round_id, base_url=base, chain=chain, http=http,
+                                      validator=validator, wait_s=VERIFY_WAIT_S)
     finally:
         await chain.close()
 
@@ -366,6 +370,9 @@ def main(argv: list[str] | None = None) -> None:
     pf.add_argument("--round", type=int, required=True, dest="round_id")
     pf.add_argument("--validator", metavar="SS58",
                     help="expected validator hotkey; any other signer is a MISMATCH")
+    pf.add_argument("--base-url", metavar="URL",
+                    help=f"where to read rounds/<id>.json (default QS_VERIFY_BASE_URL, else "
+                         f"{SITE_DATA_URL})")
     sub.add_parser("blob-selftest", help="manual Blob API check (PUT, GET, delete)")
     args = p.parse_args(argv)
 
@@ -384,7 +391,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "blob-selftest":
         sys.exit(asyncio.run(run_blob_selftest()))
     elif args.cmd == "verify":
-        sys.exit(asyncio.run(run_verify(args.round_id, args.validator)))
+        sys.exit(asyncio.run(run_verify(args.round_id, args.validator, args.base_url)))
 
 
 if __name__ == "__main__":
