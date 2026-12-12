@@ -73,6 +73,7 @@ class FakeRouter:
         self.dead: set[str] = set()
         self.health_hang: set[str] = set()  # never answer (the health timeout must drop them)
         self.health_malformed: set[str] = set()  # 200 with an empty body
+        self.health_presend: set[str] = set()  # fail before sending (body validation)
         self.health_credit = False
         self.health_cost = 0.0
         self.health_delay = 0.0
@@ -102,6 +103,8 @@ class FakeRouter:
                 await asyncio.sleep(3600)
             if self.health_credit:
                 raise CreditExhausted("402")
+            if slug in self.health_presend:
+                raise ValueError("max_tokens 0 is below the minimum")  # never left
             if slug in self.dead:
                 raise EndpointUnavailable("down")
             if slug in self.health_malformed:
@@ -783,6 +786,8 @@ async def test_keepalive_resubmits_ema_weights_every_interval(tmp_path, wallet):
 async def test_keepalive_skips_zero_weights_and_never_raises(tmp_path, wallet):
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
     v = env.validator
+    now = [0.0]
+    v.clock = lambda: now[0]
     assert not await v.keep_alive(250) and env.chain.weights == []  # no EMA yet: {} -> skip
     v.state.ema = {hk(1): 0.4}
     env.chain.weights_error = RuntimeError("chain says no")
@@ -791,6 +796,7 @@ async def test_keepalive_skips_zero_weights_and_never_raises(tmp_path, wallet):
     env.chain.block_error = RuntimeError("node down")
     assert not await v.keep_alive(250)
     env.chain.block_error = None
+    now[0] += 12  # past the first retry delay after the failed set
     env.chain.miners_error = RuntimeError("metagraph down")
     assert not await v.keep_alive(250)
     env.chain.miners_error = None
@@ -798,6 +804,72 @@ async def test_keepalive_skips_zero_weights_and_never_raises(tmp_path, wallet):
     assert env.chain.weights == [{2: 1.0}]
     env.chain.hp = RuntimeError("no hyperparameters")
     assert await v._keepalive_interval() == 105  # falls back to the rate limit + 5
+
+
+async def test_keepalive_backs_off_exponentially_when_set_weights_keeps_failing(tmp_path, wallet):
+    """Task 10 minor: a keep-alive whose set_weights keeps failing is retried after 12 s, 24 s,
+    48 s, ... (doubling from the poll), never more often, and never less often than once per
+    keep-alive interval; a success resets the backoff."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    v = env.validator
+    now = [0.0]
+    v.clock = lambda: now[0]
+    v.state.ema = {hk(1): 0.4}
+    attempts = []
+    real_set = env.chain.set_weights
+
+    async def counting(netuid, weights):
+        attempts.append(env.chain.head)
+        return await real_set(netuid, weights)
+
+    env.chain.set_weights = counting
+    env.chain.weights_error = RuntimeError("chain says no")
+
+    async def poll(t, blocks=1):
+        now[0] = t
+        env.chain.head += blocks
+        return await v.keep_alive(250)
+
+    assert not await poll(0)
+    assert len(attempts) == 1
+    for t in (5, 11.9):  # within 12 s of the first failure: no attempt
+        assert not await poll(t)
+    assert len(attempts) == 1
+    assert not await poll(12)  # retry 1
+    assert len(attempts) == 2
+    assert not await poll(35)  # next delay is 24 s (from t=12): not yet
+    assert len(attempts) == 2
+    assert not await poll(36)
+    assert len(attempts) == 3
+    for t in (40, 60, 83):  # delay now 48 s: retry at t=84
+        assert not await poll(t)
+    assert len(attempts) == 3
+    assert not await poll(84)
+    assert len(attempts) == 4
+    # capped at the keep-alive interval: after many failures the time delay is long, but a
+    # full interval of blocks since the last failed attempt always allows another try
+    for _ in range(6):
+        now[0] += 10_000
+        env.chain.head += 250
+        await v.keep_alive(250)
+    n = len(attempts)
+    now[0] += 1  # far inside the (huge) time backoff ...
+    assert not await poll(now[0], blocks=249)
+    assert len(attempts) == n
+    assert not await poll(now[0] + 1, blocks=1)  # ... but 250 blocks since the last try
+    assert len(attempts) == n + 1
+    # success resets: the next failure starts again at 12 s
+    env.chain.weights_error = None
+    env.chain.head += 250
+    assert await v.keep_alive(250)
+    env.chain.weights_error = RuntimeError("chain says no")
+    t0 = now[0]
+    assert not await poll(t0 + 1, blocks=250)
+    k = len(attempts)
+    assert not await poll(t0 + 12, blocks=1)
+    assert len(attempts) == k
+    assert not await poll(t0 + 13, blocks=1)
+    assert len(attempts) == k + 1
 
 
 async def test_between_rounds_keeps_weights_alive(tmp_path, wallet):
@@ -1372,7 +1444,8 @@ async def test_dead_provider_is_never_drawn(tmp_path, wallet, seed):
     assert sorted(c["slug"] for c in env.router.health_calls) == sorted(LIVE)
     kinds = [e[0] for e in env.events]
     assert max(i for i, k in enumerate(kinds) if k == "health") < kinds.index("commit")
-    assert out.health == {"checked": len(LIVE), "dropped": ["together/fp8"]}
+    assert out.health == {"checked": len(LIVE), "dropped": ["together/fp8"],
+                          "reference": "cerebras/fp16"}  # the usual reference was used
     doc = env.blob.doc(f"rounds/{out.round_id}.json")
     assert doc["health"] == out.health
 
@@ -1386,7 +1459,8 @@ async def test_dead_provider_is_drawn_again_once_healthy(tmp_path, wallet):
     env.router.dead = set()
     env.chain.head += 500
     second = await env.validator.run_round()
-    assert second.round_id == 2 and second.health == {"checked": len(LIVE), "dropped": []}
+    assert second.round_id == 2 and second.health == {"checked": len(LIVE), "dropped": [],
+                                                      "reference": "cerebras/fp16"}
     assert "together/fp8" in plan_slugs(env)
     assert sum(c["slug"] == "together/fp8" for c in env.router.health_calls) == 2  # re-checked
 
@@ -1436,6 +1510,9 @@ async def test_dead_reference_uses_an_fp16_or_bf16_stand_in(tmp_path, wallet, mo
     assert "cerebras/fp16" not in plan_slugs(env)
     assert "parasail/bf16" in plan_slugs(env)
     assert out.health["dropped"] == ["cerebras/fp16"]
+    # health review I1: the round document names the reference the round actually used
+    assert out.health["reference"] == "parasail/bf16"
+    assert env.blob.doc(f"rounds/{out.round_id}.json")["health"]["reference"] == "parasail/bf16"
 
 
 async def test_dead_reference_without_stand_in_fails_the_round_cleanly(tmp_path, wallet, caplog):
@@ -1501,6 +1578,30 @@ async def test_health_spend_counts_in_the_round_cap(tmp_path, wallet):
     env2.validator._run_probes = spy
     await env2.validator.run_round()
     assert held == [pytest.approx(len(LIVE) * 0.00002)]
+
+
+async def test_failed_health_calls_settle_like_probes(tmp_path, wallet):
+    """Health review M1: a dead provider (failed after it may have been sent) keeps its whole
+    reservation, every other call costs what it measured, and a call that failed before sending
+    costs nothing."""
+    c = 0.00001
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    env.router.health_cost = c
+    live = [p for p in REGISTRY if p.supports_logprobs]
+    p_in, p_out = vmod.uniform_prices(live, env.settings.fallback_price_per_1k_usd / 1000)
+    w = vmod.worst_case_usd([dict(m) for m in vmod.HEALTH_MESSAGES], vmod.HEALTH_MAX_TOKENS,
+                            p_in, p_out)
+    assert w > c  # the reservation is a visible, distinct amount
+    env.router.dead = {"together/fp8"}
+    dropped, cost = await env.validator._health_check(live)
+    assert dropped == {"together/fp8"}
+    assert cost == pytest.approx((len(live) - 1) * c + w)
+
+    env.router.dead = set()
+    env.router.health_presend = {"novita/fp8"}
+    dropped, cost = await env.validator._health_check(live)
+    assert dropped == {"novita/fp8"}  # still sits the round out
+    assert cost == pytest.approx((len(live) - 1) * c + 0.0)  # but never left: adds 0
 
 
 async def test_health_check_that_cannot_fit_the_round_cap_sends_nothing(tmp_path, wallet):

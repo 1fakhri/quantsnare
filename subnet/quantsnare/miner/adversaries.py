@@ -11,12 +11,14 @@ by default, max_tokens 16), identical every round.
 Copier's source contract (the Task 10 writer produces exactly this; keys not listed are ignored):
   GET {source_url}/index.json
       {"status": str, "headline": str,
-       "rounds": [{"id": int, "status": "sealed" | "revealed" | "paused_credit", ...}, ...], ...}
+       "rounds": [{"id": int,
+                   "status": "sealed" | "revealed" | "paused_credit" | "failed", ...}, ...], ...}
   GET {source_url}/rounds/{id}.json
       {"status": "revealed",
        "miners": [{"hotkey": str, "uid": int, "kind": str,
                    "verdicts": {label: p}, "score": float}, ...], ...}
-Only a round that index.json AND its own document both mark "revealed" is ever used. The labels
+Only a round that index.json AND its own document both mark "revealed" is ever used ("failed": the
+round errored before its reveal and never is). The labels
 are reshuffled every round, so the replayed verdicts are noise: that is the point of the demo.
 
 Lookup table: quantsnare/miner/lookup_table.json, built live by scripts/build_lookup_table.py:

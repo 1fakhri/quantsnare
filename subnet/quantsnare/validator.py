@@ -22,7 +22,9 @@ Chain incentive is read at the start of the next round and recorded for the prev
 Between rounds run_forever keeps the validator active: it re-submits the current EMA weights
 every max(weights_rate_limit + 5, activity_cutoff // 2) blocks (subnet hyperparameters), so the
 chain never drops it as inactive during a long QS_ROUND_SECONDS gap. No Blob writes and no
-OpenRouter calls; all-zero EMA means skip; failures are logged, never raised.
+OpenRouter calls; all-zero EMA means skip; failures are logged, never raised. A keep-alive whose
+set_weights keeps failing backs off: retried after 12 s, 24 s, 48 s, ... (doubling from the poll),
+capped at the keep-alive interval (a full interval of blocks since the last try always allows one).
 
 Probe dedupe: probes are keyed by the canonical JSON of {messages, max_tokens} plus their
 occurrence index within the asking miner's suite. Identical probes from different miners
@@ -42,7 +44,8 @@ floor(QS_ROUND_SPEND_CAP_USD / QS_SET_SPEND_CAP_USD) sets are probed per round, 
 not scored that round (no score, EMA untouched, `unprobed: true` in the document). The round
 document records spend = {per_set_cap, round_cap, sets_total, sets_probed, sets_refused_calls}.
 Each round starts again from $0; the pre-round health check spends first (in cost_usd and in the
-round-level held total), and the round document records health = {checked, dropped}.
+round-level held total), and the round document records health = {checked, dropped,
+reference} (reference: the slug the round actually audited against, the stand-in or the usual one).
 
 A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
 run_forever from starting new rounds (the process stays alive). Any other per-miner or
@@ -157,7 +160,7 @@ class RoundOutcome:
     # {per_set_cap, round_cap, sets_total, sets_probed, sets_refused_calls}
     spend: dict[str, float | int] = field(default_factory=dict)
     unprobed: set[str] = field(default_factory=set)  # miners whose probe set was not picked
-    health: dict[str, Any] = field(default_factory=dict)  # {checked, dropped}
+    health: dict[str, Any] = field(default_factory=dict)  # {checked, dropped, reference}
 
 
 def prompt_token_bound(messages: list[dict]) -> int:
@@ -303,6 +306,7 @@ class Validator:
         margin_s: float = MARGIN_S,
         weights_retry_s: float = 2.0,
         keepalive_poll_s: float = KEEPALIVE_POLL_S,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.settings = settings
         self.chain = chain
@@ -318,6 +322,12 @@ class Validator:
         self.margin_s = margin_s
         self.weights_retry_s = weights_retry_s
         self.keepalive_poll_s = keepalive_poll_s
+        self.clock = clock
+        # keep-alive backoff after failed set_weights: consecutive failures, the earliest clock
+        # time of the next try, and the head block of the last failed try (the interval cap)
+        self._ka_failures = 0
+        self._ka_retry_at = 0.0
+        self._ka_failed_block = 0
         self.state = ValidatorState(Path(state_path) if state_path else None)
         self.budget = WriteBudget(settings.blob_max_writes_30d, self.state.blob_writes,
                                   on_change=self.state.save)
@@ -752,10 +762,14 @@ class Validator:
             log.error("round %d skipped before the commit: %s; nothing more is spent this round "
                       "($%.6f on health checks)", round_id, exc, health_cost)
             raise
+        reference = next((p.slug for p in pool if p.is_reference), None)
         if [p.slug for p in pool if p.is_reference] != [p.slug for p in registry
                                                          if p.is_reference]:
             log.warning("round %d: reference failed its health check; %s stands in", round_id,
-                        next(p.slug for p in pool if p.is_reference))
+                        reference)
+        if reference is not None:
+            # published with the reveal only (store.reveal_round), like the rest of health
+            health["reference"] = reference
         plan = make_plan(round_id, pool, self.rng, self.families, model=self.model,
                          excluded=self.settings.excluded_clean_slugs)
         self.plan = plan
@@ -940,12 +954,20 @@ class Validator:
 
     async def keep_alive(self, interval: int) -> bool:
         """Re-submit the current EMA weights if `interval` blocks passed since the last set.
-        Returns whether weights were set. Never raises."""
+        Returns whether weights were set. Never raises.
+
+        Backoff: after k consecutive failed submissions the next try waits keepalive_poll_s x
+        2^(k-1) seconds (12 s, 24 s, 48 s, ...), capped at the keep-alive interval: once
+        `interval` blocks have passed since the last failed try, it is tried again whatever
+        the time. A successful set resets it."""
         try:
             head = await self.chain.block()
             last = self.state.last_weights_block
             if last is not None and 0 <= head - last < interval:
                 return False
+            if (self._ka_failures and self.clock() < self._ka_retry_at
+                    and 0 <= head - self._ka_failed_block < interval):
+                return False  # backing off after failed submissions
             neurons = await self.chain.miners(self.settings.netuid)
             uid_of = {n.hotkey: n.uid for n in neurons if n.hotkey != self.self_ss58}
             weights = scoring.to_weights(self.state.ema, uid_of)
@@ -953,7 +975,17 @@ class Validator:
                 return False
             log.info("weights keep-alive at block %d (last set %s, interval %d)",
                      head, last, interval)
-            return await self._set_weights(weights)
+            # past the interval gate the rate limit can't refuse it: False is a failed submission
+            if await self._set_weights(weights):
+                self._ka_failures = 0
+                return True
+            self._ka_failures += 1
+            delay = self.keepalive_poll_s * 2 ** min(self._ka_failures - 1, 20)
+            self._ka_retry_at = self.clock() + delay
+            self._ka_failed_block = head
+            log.warning("weights keep-alive failed %d time(s) in a row; next try in %.0f s or %d "
+                        "blocks, whichever comes first", self._ka_failures, delay, interval)
+            return False
         except Exception as exc:
             log.warning("weights keep-alive failed (%s); continuing", _brief(exc))
             return False

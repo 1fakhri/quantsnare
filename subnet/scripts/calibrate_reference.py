@@ -6,7 +6,8 @@
     uv run python scripts/calibrate_reference.py --rounds 5 --withheld --out DIR --collect-only
 
 Live mode: registry = fetch_registry filtered to logprob-capable endpoints; per round a seeded
-make_plan with the 5 documented families only (the withheld family stays a blind test), then
+make_plan with the 5 documented families only (the withheld family stays a blind test) and the
+validator's pools (QS_EXCLUDED_CLEAN_PROVIDERS out of controls and plant bases), then
 --suites reference suites, each from its own secret (suite_secret), against the same 20
 endpoints: the spread of verdicts across suites is the Sybil-vs-reference gap. Suite 0 is the
 legacy single-suite secret. Plants go through family.call, targets and controls through plain
@@ -49,6 +50,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from quantsnare import openrouter
+from quantsnare.config import Settings
 from quantsnare.miner import features as F
 from quantsnare.miner.reference import (
     COEFFS_PATH,
@@ -156,11 +158,15 @@ async def collect(args) -> None:
         sys.exit("OPENROUTER_API_KEY is not set")
     registry = [p for p in await openrouter.fetch_registry(MODEL) if p.supports_logprobs]
     families = load_families(include_withheld=args.withheld)
-    print(f"registry: {len(registry)} logprob endpoints; families: {[f.name for f in families]}")
+    # the validator's pools: owner-excluded providers are never controls or plant bases
+    excluded = Settings().excluded_clean_slugs
+    print(f"registry: {len(registry)} logprob endpoints; families: {[f.name for f in families]}; "
+          f"excluded clean providers: {sorted(excluded)}")
     out.mkdir(parents=True, exist_ok=True)
     spend, sem = Spend(args.budget), asyncio.Semaphore(CONCURRENCY)
     for i in range(args.start, args.start + args.rounds):
-        plan = make_plan(round_seed(args, i), registry, random.Random(round_seed(args, i)), families)
+        plan = make_plan(round_seed(args, i), registry, random.Random(round_seed(args, i)), families,
+                         excluded=excluded)
         for k in range(args.suites):
             try:
                 rec = await run_round(i, args.seed, plan, families, key, spend, sem, k)

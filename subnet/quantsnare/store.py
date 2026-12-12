@@ -28,8 +28,9 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
                         sha256 is plan_hash, unavailable, miners, real_target_verdicts,
                         headline, cost_usd (health checks included), spend = {per_set_cap,
                         round_cap, sets_total, sets_probed, sets_refused_calls}, health =
-                        {checked, dropped: [provider_slug, ...]}: the pre-round provider
-                        health check). miners[] = {hotkey, uid, kind, verdicts, score,
+                        {checked, dropped: [provider_slug, ...], reference: the slug the
+                        round audited against, a stand-in when the usual reference failed its
+                        check}: the pre-round provider health check). miners[] = {hotkey, uid, kind, verdicts, score,
                         ema (EMA after this round), weight (normalized weight set this round,
                         0 when weights were skipped), unprobed: true when the miner's probe set
                         was not picked this round (not scored; score 0, EMA untouched)}
@@ -436,8 +437,10 @@ class Store:
         recorded as the document's spend. Miners in `unprobed` (their probe set was not picked
         this round; not scored, EMA untouched) carry unprobed: true.
 
-        `health` ({checked, dropped}) is the pre-round provider health check: how many registry
-        endpoints were checked and the slugs left out of this round's draw (sorted)."""
+        `health` ({checked, dropped, reference}) is the pre-round provider health check: how many
+        registry endpoints were checked, the slugs left out of this round's draw (sorted) and the
+        reference the round actually used (the stand-in when the usual one failed; optional).
+        Written here only, never before the reveal."""
         assert self._doc is not None and self._doc["id"] == plan.round_id, "no staged round"
         head = asdict(headline) if headline is not None else None
         cost = round(cost, 6)
@@ -476,6 +479,8 @@ class Store:
         if health is not None:
             doc["health"] = {"checked": int(health["checked"]),
                              "dropped": sorted(health["dropped"])}
+            if health.get("reference"):
+                doc["health"]["reference"] = str(health["reference"])
         try:
             await self._blob.put_json(f"rounds/{plan.round_id}.json", doc)
         except BaseException:

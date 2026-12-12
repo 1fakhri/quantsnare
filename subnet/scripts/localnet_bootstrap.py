@@ -19,6 +19,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import bittensor as bt
 from bittensor.sp_core import Keypair
@@ -34,6 +35,20 @@ STAKE_TAO = 10_000
 MAX_ACTIVITY_CUTOFF_FACTOR = 50_000  # per-mille of tempo; the chain's upper bound
 # Demo miner kinds by hotkey index (miner-1 ...): the validator labels miners with these.
 DEMO_KINDS = ["reference", "always_clean", "copier", "lookup"] + ["sybil"] * 5
+
+
+def is_local_network(network: str) -> bool:
+    """Only a local dev chain: ws://chain:9944 (the compose service), or ws:// on 127.0.0.1 or
+    localhost (any port). The sudo call signs with //Alice, whose key is public: it must never be
+    sent anywhere else."""
+    try:
+        u = urlsplit(network)
+        host, port = u.hostname, u.port
+    except ValueError:
+        return False
+    if u.scheme != "ws" or u.username or u.password:
+        return False
+    return (host == "chain" and port == 9944) or host in ("127.0.0.1", "localhost")
 
 
 def _write_kinds(hotkeys: list[str]) -> None:
@@ -98,15 +113,20 @@ async def _burned_register(client: bt.Client, netuid: int, wallet: bt.Wallet, wh
 
 
 async def _raise_activity_cutoff(client: bt.Client, netuid: int, owner: bt.Wallet,
-                                alice: _DevWallet) -> None:
+                                alice: _DevWallet, network: str) -> None:
     """The default local cutoff (~138 blocks, 35 s) drops a validator that sets weights once
     per round as inactive almost at once. The owner can raise the factor to 50 tempos; past
     that only the validator's weights keep-alive helps. Owner admin calls are refused inside
     AdminFreezeWindow blocks before each epoch, and the local default window (10) equals the
     tempo (10), so they are always refused: Alice (the local chain's sudo key) first sets the
-    window to 0. Failure is logged, not fatal."""
+    window to 0. Failure is logged, not fatal. The sudo call is refused unless `network` is a
+    local chain (is_local_network)."""
     hp = await client.read("subnet_hyperparameters", netuid=netuid) or {}
     if int(hp.get("activity_cutoff_factor") or 0) >= MAX_ACTIVITY_CUTOFF_FACTOR:
+        return
+    if not is_local_network(network):
+        _log(f"refused: sudo AdminFreezeWindow=0 only runs on a local chain (ws://chain:9944, "
+             f"ws://127.0.0.1, ws://localhost), not {network}")
         return
     inner = await client.compose(bt.calls.AdminUtils.sudo_set_admin_freeze_window(window=0))
     sudo = bt.calls.Sudo.sudo(call=inner)
@@ -139,7 +159,7 @@ async def bootstrap(miners: int, network: str) -> dict:
             if mg is not None and prev["validator_hotkey"] in mg.hotkeys:
                 _log(f"reusing netuid={prev['netuid']}")
                 _write_kinds(prev["miner_hotkeys"])
-                await _raise_activity_cutoff(client, prev["netuid"], owner, alice)
+                await _raise_activity_cutoff(client, prev["netuid"], owner, alice, network)
                 return prev
 
         # Fund coldkeys from Alice.
@@ -176,7 +196,7 @@ async def bootstrap(miners: int, network: str) -> dict:
         await _run(client, bt.AddStake(hotkey_ss58=vhot, netuid=netuid, amount_tao=STAKE_TAO,
                                 slippage_protection=False),
                    validator, f"stake {STAKE_TAO} TAO on validator")
-        await _raise_activity_cutoff(client, netuid, owner, alice)
+        await _raise_activity_cutoff(client, netuid, owner, alice, network)
 
     out = {
         "netuid": netuid,

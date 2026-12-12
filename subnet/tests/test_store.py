@@ -640,3 +640,19 @@ async def test_health_is_written_only_at_reveal(blob, wallet):
     doc = blob.doc("rounds/7.json")
     assert doc["health"] == {"checked": 6, "dropped": ["akashml/fp8", "novita/fp8"]}  # sorted
     assert all("health" not in r for r in blob.doc("index.json")["rounds"])
+
+
+async def test_health_reference_is_written_at_reveal_only(blob, wallet):
+    """health.reference (the reference the round actually used, a stand-in when the usual one
+    failed its check) is part of the reveal: never in a seal-time write or an index entry."""
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    assert all("health" not in json.dumps(body) for _req, body in blob.puts)
+    signed = st.signed_verdict_list(wallet, model=plan.model, round_id=plan.round_id,
+                                    real_verdicts={})
+    health = {"checked": 6, "dropped": ["cerebras/fp16"], "reference": "parasail/bf16"}
+    await store.reveal_round(plan, {}, {}, {}, None, 0.01, signed, unavailable=set(), miners={},
+                             health=health)
+    assert blob.doc("rounds/7.json")["health"] == health
+    assert all("parasail/bf16" not in json.dumps(r) for r in blob.doc("index.json")["rounds"])

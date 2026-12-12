@@ -220,3 +220,25 @@ def test_v1_comparison_script_runs(tmp_path):
         assert {"lambda", "loro"} <= set(side)
         assert {"low_bit_target_mean_p", "false_accusation_at_0.6", "suite_sd_subnet_score",
                 "brier_skill", "plant_catch_at_0.6"} <= set(side["loro"])
+
+
+# --- polish batch 1: collect mode draws the validator's pools -----------------------------------
+
+async def test_collect_passes_the_excluded_clean_providers_to_make_plan(cal, fake_router, tmp_path,
+                                                                         monkeypatch):
+    """Newly collected rounds must match the validator's pools: an owner-excluded provider
+    (QS_EXCLUDED_CLEAN_PROVIDERS) is never a control or a plant base, only a target."""
+    monkeypatch.setenv("QS_EXCLUDED_CLEAN_PROVIDERS", "b/fp8")
+    seen = []
+    real = cal.make_plan
+
+    def spy(*a, **kw):
+        seen.append(kw.get("excluded"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(cal, "make_plan", spy)
+    await cal.collect(_args(cal, tmp_path, rounds=4, budget=1.0))
+    assert seen == [frozenset({"b/fp8"})] * 4
+    for f in tmp_path.glob("round_*.json.gz"):
+        meta = json.loads(gzip.decompress(f.read_bytes()))["meta"]
+        assert all(m["role"] == "target" for m in meta.values() if m["provider_slug"] == "b/fp8")

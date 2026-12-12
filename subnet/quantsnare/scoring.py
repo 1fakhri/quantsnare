@@ -48,7 +48,8 @@ def _clamp(x: float) -> float:
 
 def _items(plan: RoundPlan, unavailable: Collection[str], role: str | None = None):
     return [e for e in plan.endpoints
-            if e.role != "target" and e.label not in unavailable and (role is None or e.role == role)]
+            if e.role != "target" and e.label not in unavailable
+            and (role is None or e.role == role)]
 
 
 def _value(v: Verdicts, label: str) -> float:
@@ -56,14 +57,16 @@ def _value(v: Verdicts, label: str) -> float:
 
 
 def _digest(v: Verdicts, items) -> str:
-    canon = json.dumps([[e.label, _value(v, e.label)] for e in sorted(items, key=lambda e: e.label)],
-                       separators=(",", ":"))
+    pairs = [[e.label, _value(v, e.label)] for e in sorted(items, key=lambda e: e.label)]
+    canon = json.dumps(pairs, separators=(",", ":"))
     return hashlib.sha256(canon.encode()).hexdigest()
 
 
 def _brier_success(values: list[tuple[float, str]]) -> float:
-    total = sum((1.0 if role == "plant" else CONTROL_WEIGHT) * (p - (1.0 if role == "plant" else 0.0)) ** 2
-                for p, role in values)
+    total = sum(
+        (1.0 if role == "plant" else CONTROL_WEIGHT) * (p - (1.0 if role == "plant" else 0.0)) ** 2
+        for p, role in values
+    )
     return 1.0 - total / len(values)
 
 
@@ -92,8 +95,13 @@ def round_scores(
     return out
 
 
-def ema(prev: Mapping[str, float], cur: Mapping[str, float], alpha: float = 0.3) -> dict[str, float]:
-    return {hk: alpha * cur.get(hk, 0.0) + (1 - alpha) * prev.get(hk, 0.0) for hk in dict.fromkeys([*prev, *cur])}
+def ema(
+    prev: Mapping[str, float], cur: Mapping[str, float], alpha: float = 0.3
+) -> dict[str, float]:
+    return {
+        hk: alpha * cur.get(hk, 0.0) + (1 - alpha) * prev.get(hk, 0.0)
+        for hk in dict.fromkeys([*prev, *cur])
+    }
 
 
 def to_weights(ema_scores: Mapping[str, float], uid_of: Mapping[str, int]) -> dict[int, float]:
@@ -104,7 +112,11 @@ def to_weights(ema_scores: Mapping[str, float], uid_of: Mapping[str, int]) -> di
     return {uid: s / total for uid, s in picked.items()}
 
 
-def _weighted_p(labels: list[str], verdicts: Mapping[str, Verdicts | None], weight: Mapping[str, float]) -> float | None:
+def _weighted_p(
+    labels: list[str],
+    verdicts: Mapping[str, Verdicts | None],
+    weight: Mapping[str, float],
+) -> float | None:
     num = den = 0.0
     for hk, v in verdicts.items():
         w = weight.get(hk, 0.0)
@@ -142,7 +154,10 @@ def headline(
 ) -> Headline:
     def flagged_pct(role: str) -> tuple[float, int]:
         items = _items(plan, unavailable, role)
-        hits = sum(1 for e in items if (p := _weighted_p([e.label], verdicts, scores)) is not None and p >= FLAG_THRESHOLD)
+        hits = sum(
+            1 for e in items
+            if (p := _weighted_p([e.label], verdicts, scores)) is not None and p >= FLAG_THRESHOLD
+        )
         return (round(100.0 * hits / len(items), 1) if items else 0.0), len(items)
 
     caught, n_plants = flagged_pct("plant")
