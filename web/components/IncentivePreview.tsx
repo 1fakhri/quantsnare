@@ -6,11 +6,11 @@ import { kindBg } from "./KindDot";
 export function IncentivePreview({ shares }: { shares: IncentiveShares | null }) {
   return (
     <div className="overflow-hidden rounded-panel border border-line bg-surface-1">
-      <div className="flex min-h-12 items-center justify-between gap-4 border-b border-line px-5 py-3">
+      <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-line px-5 py-3">
         <h3 className="eyebrow">Incentive share{shares ? ` · round ${shares.roundId}` : ""}</h3>
         <a
           href="/miners"
-          className="-my-2 inline-flex min-h-11 items-center rounded-control text-meta text-fg-1 underline decoration-line-strong underline-offset-4 hover:decoration-fg-2"
+          className="-my-2 inline-flex min-h-11 items-center whitespace-nowrap rounded-control text-meta text-fg-1 underline decoration-line-strong underline-offset-4 hover:decoration-fg-2"
         >
           Incentive by round →
         </a>
@@ -19,8 +19,12 @@ export function IncentivePreview({ shares }: { shares: IncentiveShares | null })
         <>
           <ul className="flex flex-col gap-3 px-5 py-4">
             {shares.rows.map((r) => (
-              <li key={r.kind} className="grid grid-cols-[9.5rem_1fr_3.5rem] items-center gap-3 max-sm:grid-cols-[7.5rem_1fr_3.25rem]">
-                <span className="truncate text-meta text-fg-1">{r.label}</span>
+              <li
+                key={r.kind}
+                className="grid grid-cols-[9.5rem_1fr_3.5rem] items-center gap-3 max-sm:grid-cols-[1fr_3.25rem] max-sm:gap-y-1.5"
+              >
+                {/* below sm the label sits above its bar, never truncated */}
+                <span className="truncate text-meta text-fg-1 max-sm:col-span-2 max-sm:whitespace-normal">{r.label}</span>
                 <span aria-hidden className="h-2 rounded-pill bg-surface-2">
                   <span
                     className={cn("block h-full rounded-pill", kindBg(r.kind))}

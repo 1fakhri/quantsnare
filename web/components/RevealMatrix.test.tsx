@@ -13,6 +13,12 @@ const round = roundFixture as unknown as RevealedRound;
 const bodyRows = () => within(screen.getByRole("table")).getAllByRole("row").filter((r) => r.closest("tbody"));
 
 describe("RevealMatrix: sealed (before the reveal)", () => {
+  it("hatched cells carry no lock icon each (one per column header is enough)", () => {
+    const { container } = render(<RevealMatrix sealed={sealedMatrix(round.labels, round.sealed_sha256)} />);
+    expect(container.querySelectorAll("tbody svg")).toHaveLength(0);
+    expect(container.querySelectorAll("tbody .hatch").length).toBeGreaterThan(0);
+  });
+
   it("shows 20 labels with hatched cells and leaks nothing: no provider, role, family or verdict", () => {
     const { container } = render(<RevealMatrix sealed={sealedMatrix(round.labels, round.sealed_sha256)} />);
     expect(bodyRows()).toHaveLength(20);
@@ -37,8 +43,10 @@ describe("RevealMatrix: revealed", () => {
     render(<RevealMatrix revealed={revealedMatrix(round)} />);
     const table = screen.getByRole("table");
     expect(table.querySelector("caption")?.textContent).toMatch(/round 1/i);
-    expect(table.querySelectorAll('th[scope="col"]').length).toBe(1 + round.miners.length + 1);
-    expect(table.querySelectorAll('th[scope="colgroup"]').length).toBe(5); // reference, sybil, copier, lookup, always_clean
+    // the Network header twice: second and sticky below md, last at md and up (only one is displayed)
+    expect(table.querySelectorAll('th[scope="col"]').length).toBe(1 + round.miners.length + 2);
+    // reference, sybil (×2: "Sybil ×5" below md, the 5-column group at md+), copier, lookup, always_clean
+    expect(table.querySelectorAll('th[scope="colgroup"]').length).toBe(6);
     expect(table.querySelectorAll('tbody th[scope="row"]').length).toBe(20);
     expect(within(table).getByText(/5 copies/)).toBeTruthy();
   });
@@ -92,7 +100,8 @@ describe("RevealMatrix: revealed", () => {
     expect(network.textContent).toMatch(/no network verdict: no scoring miner answered/);
     expect(network.textContent).not.toMatch(/0\.5/);
     expect(network.querySelector("[title]")!.getAttribute("title")).not.toMatch(/0\.5/);
-    expect(ep03[0].querySelector("[title]")!.getAttribute("title")).toMatch(/P = 0\.5/);
+    const miner = ep03.find((td) => td.dataset.col === "1")!;
+    expect(miner.querySelector("[title]")!.getAttribute("title")).toMatch(/P = 0\.5/);
   });
 
   it("filter chips are real buttons with aria-pressed and filter the rows", () => {
@@ -126,5 +135,76 @@ describe("RevealMatrix: revealed", () => {
     expect(screen.getByTestId("matrix-readout").textContent).toMatch(/Reference detector/);
     fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
     expect(document.activeElement?.getAttribute("data-row")).toBe("1");
+  });
+});
+
+describe("RevealMatrix: UI gate 1 (pass A)", () => {
+  const cellsWith = (status: string) => [...document.querySelectorAll<HTMLElement>(`[data-status="${status}"]`)];
+
+  it("a non-hue cue on every cell, targets included: flagged a solid left bar, uncertain dotted, clean none (M4 + C1)", () => {
+    render(<RevealMatrix revealed={revealedMatrix(round)} />);
+    expect(cellsWith("flagged").length).toBeGreaterThan(0);
+    for (const el of cellsWith("flagged")) expect(el.dataset.bar).toBe("solid");
+    for (const el of cellsWith("uncertain")) expect(el.dataset.bar).toBe("dotted");
+    for (const el of cellsWith("clean")) expect(el.dataset.bar).toBeUndefined();
+    const target = bodyRows().find((r) => r.querySelector("th")?.textContent?.includes("target") && r.querySelector("[data-bar]"));
+    expect(target).toBeTruthy();
+  });
+
+  it("legend swatches have a 1 px border in the mark colour, and the legend defines a control (B2)", () => {
+    const { container } = render(<RevealMatrix revealed={revealedMatrix(round)} />);
+    const legend = screen.getByRole("list", { name: "Legend" });
+    expect(legend.querySelector("[data-swatch=flagged]")!.className).toContain("border-flagged");
+    expect(legend.querySelector("[data-swatch=uncertain]")!.className).toContain("border-uncertain");
+    expect(legend.querySelector("[data-swatch=clean]")!.className).toContain("border-clean");
+    expect(container.textContent).toContain("control = an fp16/fp8 endpoint, known to serve the reference-grade model");
+  });
+
+  it("the withheld-family tag is a neutral dashed chip, never the accent", () => {
+    render(<RevealMatrix revealed={revealedMatrix(round)} />);
+    const tag = screen.getByText("withheld family");
+    expect(tag.className).not.toContain("accent");
+    expect(tag.className).toContain("border-dashed");
+  });
+
+  it("column header numbers say what they are: score", () => {
+    render(<RevealMatrix revealed={revealedMatrix(round)} />);
+    const head = screen.getByRole("table").querySelector("thead")!;
+    expect(head.textContent).toContain("score 0.743");
+  });
+
+  it("below md: Network is the second sticky column, a scroll hint, and the 5 identical Sybils fold into one (M5)", () => {
+    const { container } = render(<RevealMatrix revealed={revealedMatrix(round)} />);
+    const firstRow = bodyRows()[0];
+    const second = firstRow.children[1] as HTMLElement;
+    expect(second.dataset.col).toBe(String(round.miners.length + 1)); // the network column
+    expect(second.className).toMatch(/md:hidden/);
+    expect(second.className).toMatch(/sticky/);
+    const last = firstRow.lastElementChild as HTMLElement;
+    expect(last.dataset.col).toBe(second.dataset.col);
+    expect(last.className).toMatch(/max-md:hidden/);
+    expect(screen.getByTestId("matrix-scroll-hint").textContent).toContain("Scroll for 9 miners →");
+    expect(screen.getByText("Sybil ×5").closest("th")!.className).toMatch(/md:hidden/);
+    const sybilCols = [...container.querySelectorAll<HTMLElement>("thead th[data-kind=sybil]")];
+    expect(sybilCols).toHaveLength(5);
+    expect(sybilCols.slice(1).every((th) => th.className.includes("max-md:hidden"))).toBe(true);
+    expect(screen.getByTestId("matrix-scroll-hint").textContent).toMatch(/Sybil ×5.*identical/);
+  });
+
+  it("Sybils that answered differently keep their own columns at every width", () => {
+    const r = JSON.parse(JSON.stringify(round)) as RevealedRound;
+    r.miners.find((m) => m.kind === "sybil")!.verdicts["ep-03"] = 0.99;
+    const { container } = render(<RevealMatrix revealed={revealedMatrix(r)} />);
+    expect(screen.queryByText("Sybil ×5")).toBeNull();
+    expect([...container.querySelectorAll("thead th[data-kind=sybil]")].some((th) => th.className.includes("max-md:hidden"))).toBe(false);
+  });
+
+  it("a 3-decimal P reads with its threshold in the readout", () => {
+    const r = JSON.parse(JSON.stringify(round)) as RevealedRound;
+    r.miners.find((m) => m.kind === "reference")!.verdicts["ep-03"] = 0.5996;
+    render(<RevealMatrix revealed={revealedMatrix(r)} />);
+    const cell = document.querySelector<HTMLElement>('[data-row="2"][data-col="1"]')!;
+    fireEvent.focus(cell);
+    expect(screen.getByTestId("matrix-readout").textContent).toContain("P 0.5996 (< 0.6)");
   });
 });

@@ -60,7 +60,7 @@ test.describe("scoreboard", () => {
   test("1440 px: asymmetric split, strip right of the hero", async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await open(page, "revealed");
-    const hero = await page.getByText("caught", { exact: true }).boundingBox();
+    const hero = await page.getByTestId("hero-fraction").boundingBox();
     const strip = await page.getByRole("list", { name: /Round 3 endpoints/ }).boundingBox();
     expect(hero && strip).toBeTruthy();
     expect(strip!.x).toBeGreaterThan(hero!.x + 400);
@@ -75,7 +75,7 @@ test.describe("scoreboard", () => {
       await noHorizontalScroll(page);
     }
     await open(page, "revealed");
-    const number = await page.getByText("caught", { exact: true }).boundingBox();
+    const number = await page.getByTestId("hero-fraction").boundingBox();
     const cta = await page.getByRole("button", { name: "Copy OpenRouter ignore list" }).boundingBox();
     const strip = await page.getByRole("list", { name: /Round 3 endpoints/ }).boundingBox();
     expect(number!.y).toBeLessThan(cta!.y);

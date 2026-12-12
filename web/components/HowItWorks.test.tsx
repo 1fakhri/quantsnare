@@ -11,8 +11,17 @@ describe("HowItWorks", () => {
     expect(container.textContent).toContain("no weights (no scoring miners)");
     expect(container.textContent).not.toContain("after the reveal");
   });
-  it("weights set", () => {
+  it("weights set only when the validator reported it", () => {
     const { container } = render(<HowItWorks values={{ ...base, weights: "set" }} />);
     expect(container.textContent).toContain("weights set");
+  });
+  it("weights computed from scores (inferred) never reads as set", () => {
+    const { container } = render(<HowItWorks values={{ ...base, weights: "computed" }} />);
+    expect(container.textContent).toContain("weights computed");
+    expect(container.textContent).not.toContain("weights set");
+  });
+  it("mobile: one left-rail vertical stepper, no zig-zag offsets", () => {
+    const { container } = render(<HowItWorks values={null} />);
+    for (const li of container.querySelectorAll("li")) expect(li.className).not.toContain("ml-auto");
   });
 });

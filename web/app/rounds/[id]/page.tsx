@@ -1,20 +1,22 @@
 import { ArrowLeft, CheckCircle, LockSimple, XCircle } from "@phosphor-icons/react/dist/ssr";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
+import { ControlNotice } from "@/components/ControlNotice";
 import { CostPanel } from "@/components/CostPanel";
 import { Panel } from "@/components/Panel";
 import { RelTime } from "@/components/RelTime";
 import { RevealMatrix } from "@/components/RevealMatrix";
 import { RoundStateNotice } from "@/components/RoundStateNotice";
+import { PlanFigures, PlanGuard, RevealedPill, VerifiedTimeline, VerifyStateProvider } from "@/components/RoundVerify";
 import { SealedClock } from "@/components/SealedClock";
 import { SiteFooter } from "@/components/SiteFooter";
-import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
+import { FixtureBadge, LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
 import { StatusTimeline } from "@/components/StatusTimeline";
 import { VerifyHash } from "@/components/VerifyHash";
-import { DEFAULT_LABELS, REVEAL_GRACE_MS, type Clock } from "@/lib/board";
+import { caughtCount, DEFAULT_LABELS, offGradeControls, REVEAL_GRACE_MS, roleCounts, type Clock } from "@/lib/board";
 import { cn } from "@/lib/cn";
 import { blobFeed, toRoundId } from "@/lib/data";
-import { feedFor, fixturesEnabled } from "@/lib/devFixtures";
+import { feedFor, feedSourceFor, fixturesEnabled } from "@/lib/devFixtures";
 import { drandRoundTimeMs } from "@/lib/drand";
 import { pct, shortKey } from "@/lib/format";
 import {
@@ -26,6 +28,7 @@ import {
   sealedTimeline,
 } from "@/lib/round";
 import type { PublicIndex, RevealedRound, SealedEntry } from "@/lib/schema";
+import { hashCheckCommand } from "@/lib/judgeDocs";
 import { isLocalNetwork, roundPhase } from "@/lib/status";
 
 /*
@@ -83,7 +86,7 @@ export default async function RoundPage({ params, searchParams }: PageProps<"/ro
   // one URL per round: "01", "1.0" or "abc" are not round ids (and cost no read)
   if (n === null || String(n) !== id) notFound();
 
-  const feed = await feedFor(searchParams);
+  const { feed, fixture } = await feedSourceFor(searchParams);
   const { index, lookup } = await feed.getRoundView(n);
   const nowMs = Date.now();
   const local = !!index && (index.status === "local_chain" || isLocalNetwork(index.network));
@@ -112,7 +115,17 @@ export default async function RoundPage({ params, searchParams }: PageProps<"/ro
   const validator = lookup.round?.validator_ss58 ?? null;
   return (
     <div className={CONTAINER}>
-      <SiteHeader badge={local ? <LocalChainBadge /> : undefined} meta={index ? `netuid ${index.netuid}` : undefined} />
+      <SiteHeader
+        badge={
+          local || fixture ? (
+            <>
+              {fixture && <FixtureBadge />}
+              {local && <LocalChainBadge />}
+            </>
+          ) : undefined
+        }
+        meta={index ? `netuid ${index.netuid}` : undefined}
+      />
       {/* the designed notices carry their own way back */}
       {showBreadcrumb && (
       <nav aria-label="Breadcrumb" className="pt-6">
@@ -142,14 +155,19 @@ function RoundHeader({
   id,
   eyebrow,
   status,
+  pill,
   lede,
   meta,
+  notice,
 }: {
   id: number;
   eyebrow: string;
   status: { label: string; tone: "revealed" | "sealed" | "missed" };
+  /** Replaces the status pill (the revealed view's pill reacts to the hash check). */
+  pill?: React.ReactNode;
   lede: React.ReactNode;
   meta: React.ReactNode;
+  notice?: React.ReactNode;
 }) {
   const Icon = status.tone === "revealed" ? CheckCircle : status.tone === "sealed" ? LockSimple : XCircle;
   return (
@@ -157,6 +175,7 @@ function RoundHeader({
       <p className="eyebrow">{eyebrow}</p>
       <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-3">
         <h1 className="text-h2 font-semibold tracking-tight text-fg-1 sm:text-h1">Round {id}</h1>
+        {pill ?? (
         <span
           className={cn(
             "inline-flex h-8 items-center gap-1.5 rounded-pill border px-3 text-meta",
@@ -168,9 +187,11 @@ function RoundHeader({
           <Icon aria-hidden weight="regular" className={cn("size-4", status.tone === "missed" ? "text-flagged" : "text-fg-2")} />
           {status.label}
         </span>
+        )}
       </div>
       <p className="mt-4 max-w-[64ch] text-pretty text-lead text-fg-2">{lede}</p>
       <p className="mt-3 font-mono text-label text-fg-3">{meta}</p>
+      {notice}
     </header>
   );
 }
@@ -192,29 +213,41 @@ function Section({ id, title, lede, children }: { id: string; title: string; led
 /* ------------------------------------------------------------------ revealed */
 
 function RevealedRoundView({ round }: { round: RevealedRound }) {
-  const roles = { target: 0, control: 0, plant: 0 };
-  for (const e of round.plan.endpoints) roles[e.role] += 1;
+  const roles = roleCounts(round);
+  const unav = (n: number) => (n > 0 ? ` (${n} unavailable)` : "");
   const h = round.headline;
+  const caught = h ? caughtCount(h) : null;
+  const off = offGradeControls(round);
+  // UI gate 1, M11: the pill, the lede's figures, the Revealed step and the matrix all react to a MISMATCH
   return (
-    <>
+    <VerifyStateProvider>
       <RoundHeader
         id={round.id}
         eyebrow={`${round.plan.model} · ${networkLabel(round.network)} netuid ${round.netuid}`}
         status={{ label: "Revealed", tone: "revealed" }}
+        pill={<RevealedPill />}
         lede={
           <>
-            {roles.target} real targets, {roles.control} known-clean controls and {roles.plant} planted faults, anonymized as{" "}
-            {round.labels.length} endpoints.{" "}
-            {h ? (
+            {roles.target.planned} real targets{unav(roles.target.unavailable)}, {roles.control.planned} known-clean controls
+            {unav(roles.control.unavailable)} and {roles.plant.planned} planted faults, anonymized as {round.labels.length}{" "}
+            endpoints.{" "}
+            {h && caught ? (
               <>
-                The network caught <span className="font-mono text-fg-1">{pct(h.caught_pct)}</span> of the plants at{" "}
-                <span className="font-mono text-fg-1">{pct(h.false_accusation_pct)}</span> false accusations.
+                The network caught{" "}
+                <PlanFigures>
+                  <span className="font-mono text-fg-1">
+                    {caught.caught}/{caught.of}
+                  </span>{" "}
+                  plants at <span className="font-mono text-fg-1">{pct(h.false_accusation_pct)}</span> false accusations
+                </PlanFigures>
+                .
               </>
             ) : (
               "No sealed verdict opened, so nothing was scored this round."
             )}
           </>
         }
+        notice={off && <ControlNotice off={off} where="round" className="mt-6 max-w-[64ch]" />}
         meta={
           <>
             started <RelTime iso={round.started_at} /> · validator <span title={round.validator_ss58}>{shortKey(round.validator_ss58)}</span>
@@ -231,11 +264,12 @@ function RevealedRoundView({ round }: { round: RevealedRound }) {
             network={round.network}
             validatorSs58={round.validator_ss58}
             source={{ planCanonical: round.plan_canonical ?? null, plan: round.plan }}
+            hashCheck={hashCheckCommand(round.id)}
           />
         </div>
         <div className="min-w-0 xl:col-span-5">
           <Panel title="Timeline">
-            <StatusTimeline steps={revealedTimeline(round)} network={round.network} />
+            <VerifiedTimeline steps={revealedTimeline(round)} network={round.network} />
           </Panel>
         </div>
       </section>
@@ -245,7 +279,9 @@ function RevealedRoundView({ round }: { round: RevealedRound }) {
         title="Reveal matrix"
         lede="Every miner's P(degraded) for every endpoint, next to what was planted. Plants should be flagged and controls clean; targets are real providers, so they have no planted truth. Rounds score plants and controls only."
       >
-        <RevealMatrix revealed={revealedMatrix(round)} />
+        <PlanGuard>
+          <RevealMatrix revealed={revealedMatrix(round)} />
+        </PlanGuard>
       </Section>
 
       <Section
@@ -255,7 +291,7 @@ function RevealedRoundView({ round }: { round: RevealedRound }) {
       >
         <CostPanel cost={costFigures(round)} roundId={round.id} />
       </Section>
-    </>
+    </VerifyStateProvider>
   );
 }
 
@@ -317,6 +353,7 @@ function SealedRoundView({
             network={network}
             validatorSs58={e.validator_ss58 ?? null}
             source={null}
+            missed={missed}
           />
         </div>
         <div className="flex min-w-0 flex-col gap-4 xl:col-span-5">

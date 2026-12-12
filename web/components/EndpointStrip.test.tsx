@@ -83,12 +83,34 @@ describe("EndpointStrip", () => {
     expect(within(tile("ep-07")).queryByText("sealed")).toBeNull();
   });
 
-  it("the empty strip is 20 hatched tiles with a first-round note", () => {
+  it("the empty strip is 20 empty tokens (dashed, 'waiting'), never the sealed hatch or lock (C6)", () => {
     const { container } = render(
       <EndpointStrip strip={{ mode: "empty", roundId: null, tiles: labels.map((label) => ({ label, state: "sealed" })) }} />,
     );
-    expect(screen.getAllByRole("listitem")).toHaveLength(20);
+    const items = screen.getAllByRole("listitem");
+    expect(items).toHaveLength(20);
+    for (const item of items) {
+      expect(within(item).getByText("waiting")).toBeTruthy();
+      expect(within(item).queryByText("sealed")).toBeNull();
+    }
+    expect(container.querySelector(".hatch")).toBeNull();
+    expect(container.querySelector("svg")).toBeNull(); // no lock icon
     expect(container.textContent).toContain("Waiting for the first round");
+  });
+
+  it("truncates the provider, never the variant that tells tiles apart (M16)", () => {
+    render(<EndpointStrip strip={revealedStrip()} />);
+    const ep18 = tile("ep-18");
+    const variant = ep18.querySelector("[data-variant]")!;
+    expect(variant.textContent).toBe("/flex");
+    expect(variant.className).toContain("shrink-0");
+    expect(ep18.querySelector("[data-provider]")!.className).toContain("truncate");
+  });
+
+  it("the compact (390 px) tile carries the 2-decimal P beside its status icon (C3)", () => {
+    render(<EndpointStrip strip={revealedStrip()} />);
+    const compact = tile("ep-04").querySelector("[data-compact]")!;
+    expect(compact.textContent).toMatch(/0\.\d{2}/);
   });
 
   it("a listed revealed round whose document can't be read says so (not 'first round')", () => {

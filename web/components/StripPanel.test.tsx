@@ -49,7 +49,7 @@ describe("StripPanel (client re-derivation, no fetch)", () => {
     expect(container.textContent).toContain("started 5 h ago");
   });
 
-  it("a paused newest round reads 'paused (audit credit)'", () => {
+  it("a paused newest round: the pill names the round shown, a separate chip and notice name the paused one (M14)", () => {
     const { container } = render(
       <StripPanel
         clock={{ kind: "paused", roundId: 4 }}
@@ -61,7 +61,63 @@ describe("StripPanel (client re-derivation, no fetch)", () => {
         paused
       />,
     );
-    expect(container.textContent).toContain("Round 4 · paused (audit credit)");
+    expect(container.querySelector("[aria-live]")!.textContent).toMatch(/^Round 3 · revealed/);
+    expect(container.textContent).toContain("Round 4 paused");
+    expect(container.textContent).toContain("Round 4 paused before reveal. Showing round 3.");
+    expect(container.textContent).not.toContain("Round 4 · paused (audit credit)");
     expect(container.textContent).not.toContain("did not complete");
+  });
+
+  it("while every tile is sealed the verdict legend is hidden; revealed shows it with the control definition and a Full round link", () => {
+    const now = Date.now();
+    const sealedView = render(
+      <StripPanel
+        clock={{ kind: "sealed", roundId: 4, revealAtMs: now + 30 * 60_000 }}
+        strip={sealed}
+        fallbackStrip={fallback}
+        renderedAtMs={now}
+        updatedAt={new Date(now).toISOString()}
+        paused={false}
+      />,
+    );
+    const legend = sealedView.getByRole("list", { name: "Legend" });
+    expect(legend.textContent).not.toContain("Flagged");
+    expect(legend.textContent).toContain("sealed");
+    expect(sealedView.queryByRole("link", { name: /Full round/ })).toBeNull();
+    sealedView.unmount();
+
+    const { getByRole, container } = render(
+      <StripPanel
+        clock={{ kind: "revealed", roundId: 3, startedAt: new Date(now).toISOString() }}
+        strip={fallback}
+        fallbackStrip={null}
+        renderedAtMs={now}
+        updatedAt={new Date(now).toISOString()}
+        paused={false}
+      />,
+    );
+    expect(getByRole("list", { name: "Legend" }).textContent).toContain("Flagged");
+    expect(container.textContent).toContain("control = an fp16/fp8 endpoint, known to serve the reference-grade model");
+    expect(getByRole("link", { name: "Full round 3 →" }).getAttribute("href")).toBe("/rounds/3");
+    expect(container.textContent).not.toContain("just under");
+  });
+
+  it("explains a 3-decimal P when one is shown", () => {
+    const now = Date.now();
+    const odd: StripModel = {
+      ...fallback,
+      tiles: [{ label: "ep-04", state: "revealed", provider: "darkbloom/fp4", role: "plant", p: 0.599, status: "uncertain", truth: "wrong" }],
+    };
+    const { container } = render(
+      <StripPanel
+        clock={{ kind: "revealed", roundId: 3, startedAt: new Date(now).toISOString() }}
+        strip={odd}
+        fallbackStrip={null}
+        renderedAtMs={now}
+        updatedAt={new Date(now).toISOString()}
+        paused={false}
+      />,
+    );
+    expect(container.textContent).toContain("0.599 < 0.6");
   });
 });

@@ -1,5 +1,6 @@
 import { Archive, ArrowLeft, ArrowRight, FileX, MagnifyingGlass, PauseCircle, XCircle } from "@phosphor-icons/react/dist/ssr";
 import type { RoundMiss } from "@/lib/data";
+import { StagedCommand } from "./StagedCommand";
 import { controlClass } from "./styles";
 
 export type MissKind = Exclude<RoundMiss, "sealed">;
@@ -25,7 +26,7 @@ const COPY: Record<MissKind, { Icon: typeof XCircle; status: string; title: (n: 
   },
   paused_credit: {
     Icon: PauseCircle,
-    status: "paused_credit",
+    status: "paused · audit credit",
     title: (n) => `Round ${n} was paused`,
     body: () =>
       "The audit credit ran out mid-round, so it stopped before the reveal and was never scored. Rounds resume once the credit is topped up.",
@@ -44,7 +45,7 @@ const COPY: Record<MissKind, { Icon: typeof XCircle; status: string; title: (n: 
     status: "outside the index window",
     title: (n) => `Round ${n} is older than the 50-round window`,
     body: (p) =>
-      `The public index keeps the last 50 rounds, and this site only reads rounds it lists. The document may still be in the store: quantsnare verify --round ${p.roundId} reads it directly.`,
+      "The public index keeps the last 50 rounds, and this site only reads rounds it lists. The document may still be in the store; the CLI below reads it directly once it ships with the public repo.",
   },
   unreadable: {
     Icon: FileX,
@@ -55,10 +56,14 @@ const COPY: Record<MissKind, { Icon: typeof XCircle; status: string; title: (n: 
   },
 };
 
-/** A designed state for a round with nothing to show, with a way back and a way forward. */
+/**
+ * A designed state for a round with nothing to show, with a way back and a way forward. One primary
+ * (UI gate 1): the latest revealed round when there is one, else the scoreboard.
+ */
 export function RoundStateNotice(props: Props) {
   const { kind, roundId, latestRevealedId, startedAt } = props;
   const c = COPY[kind];
+  const forward = latestRevealedId !== null && latestRevealedId !== roundId ? latestRevealedId : null;
   return (
     <section className="grid grid-cols-1 gap-10 pt-12 pb-20 md:pt-16 lg:grid-cols-12">
       <div className="flex flex-col gap-6 lg:col-span-7">
@@ -73,23 +78,26 @@ export function RoundStateNotice(props: Props) {
           <h1 className="text-h2 font-semibold tracking-tight text-balance text-fg-1 sm:text-h1">{c.title(roundId)}</h1>
         </div>
         <p className="max-w-[58ch] text-pretty text-lead text-fg-2">{c.body(props)}</p>
+        {kind === "older_than_window" && (
+          <StagedCommand label="Chain check · CLI" value={`quantsnare verify --round ${roundId}`} />
+        )}
         <div className="flex flex-col gap-3 sm:flex-row">
-          <a href="/" className={controlClass("ghost", "w-full sm:w-auto")}>
-            <ArrowLeft aria-hidden weight="regular" className="size-4" />
-            Scoreboard
-          </a>
-          {latestRevealedId !== null && latestRevealedId !== roundId && (
-            <a href={`/rounds/${latestRevealedId}`} className={controlClass("ghost", "w-full sm:w-auto")}>
-              Latest revealed round {latestRevealedId}
+          {forward !== null && (
+            <a href={`/rounds/${forward}`} className={controlClass("primary", "w-full sm:w-auto")}>
+              Latest revealed round {forward}
               <ArrowRight aria-hidden weight="regular" className="size-4" />
             </a>
           )}
+          <a href="/" className={controlClass(forward === null ? "primary" : "ghost", "w-full sm:w-auto")}>
+            <ArrowLeft aria-hidden weight="regular" className="size-4" />
+            Scoreboard
+          </a>
         </div>
       </div>
-      {/* the strip motif, struck through: 20 endpoints that were never revealed here */}
-      <div aria-hidden className="hidden grid-cols-5 content-start gap-2 lg:col-span-5 lg:grid">
+      {/* the strip motif (4 × 5, like the strip): 20 endpoints that were never revealed here */}
+      <div aria-hidden data-testid="notice-motif" className="hidden grid-cols-4 content-start gap-2 lg:col-span-5 lg:grid">
         {Array.from({ length: 20 }, (_, i) => (
-          <span key={i} className="hatch aspect-[1/0.8] rounded-control border border-line opacity-50" />
+          <span key={i} className="hatch aspect-[1/1.05] rounded-control border border-line opacity-50" />
         ))}
       </div>
     </section>

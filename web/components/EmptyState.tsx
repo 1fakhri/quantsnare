@@ -8,7 +8,10 @@ type EmptyStateProps = {
   className?: string;
 };
 
-/** A composed empty panel: sealed-tile motif (the strip before its first round), copy, next step. */
+/**
+ * A composed empty panel: empty-token motif (dashed outlines, the strip before its first round; never
+ * the sealed hatch, which means verdicts exist but are locked), copy, next step.
+ */
 export function EmptyState({ title, body, action, className }: EmptyStateProps) {
   return (
     <div
@@ -19,7 +22,7 @@ export function EmptyState({ title, body, action, className }: EmptyStateProps) 
     >
       <div aria-hidden className="grid grid-cols-5 gap-1">
         {Array.from({ length: 10 }, (_, i) => (
-          <span key={i} className="hatch h-3 w-5 rounded-tile" />
+          <span key={i} className="h-3 w-5 rounded-tile border border-dashed border-line-strong" />
         ))}
       </div>
       <div className="flex flex-col gap-1.5">

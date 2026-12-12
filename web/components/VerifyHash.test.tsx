@@ -4,6 +4,9 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import roundFixture from "@/lib/fixtures/round-1-revealed.json";
 import { canonicalJson } from "@/lib/canonical";
+import { PlanFigures, PlanGuard, RevealedPill, VerifiedTimeline, VerifyStateProvider } from "./RoundVerify";
+import { revealedTimeline } from "@/lib/round";
+import type { RevealedRound } from "@/lib/schema";
 import { VerifyHash } from "./VerifyHash";
 
 const sha = (s: string) => createHash("sha256").update(Buffer.from(s, "utf8")).digest("hex");
@@ -51,7 +54,8 @@ describe("VerifyHash", () => {
     render(<VerifyHash {...base} committedHash={"0".repeat(64)} source={{ planCanonical: null, plan: { x: 2 ** 53 } }} />);
     const result = await verify();
     expect(result.textContent).not.toContain("MISMATCH");
-    expect(result.textContent).toMatch(/use .*quantsnare verify/i);
+    expect(result.textContent).toMatch(/curl \+ sha256 check below/i);
+    expect(result.textContent).not.toMatch(/quantsnare verify/); // never point at a staged command
   });
 
   it("sealed: disabled, available after the reveal, committed hash still shown", () => {
@@ -95,7 +99,7 @@ describe("VerifyHash", () => {
   });
 
   it("labels honestly: the commit block, a testnet explorer link and the verify command", () => {
-    render(<VerifyHash {...base} committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} />);
+    render(<VerifyHash {...base} committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} hashCheck="curl -s x" />);
     expect(screen.getByText(/Committed on chain at block/).textContent).toContain("16505");
     expect(screen.getByRole("link", { name: /block 16505 on taostats/i }).getAttribute("href")).toBe(
       "https://test.taostats.io/block/16505",
@@ -109,5 +113,57 @@ describe("VerifyHash", () => {
     );
     expect(screen.queryByRole("link", { name: /taostats/i })).toBeNull();
     expect(screen.getByText(/local chain has no public explorer/i)).toBeTruthy();
+  });
+
+  it("the staged CLI is read-only (no Copy, STAGED, 'Turns on with the public repo'); Copy verify command copies the runnable curl check (M12 + C5)", () => {
+    render(<VerifyHash {...base} committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} hashCheck="curl -s https://x/data/rounds/1.json | python3 -c ..." />);
+    const staged = document.querySelector("[data-staged]")!;
+    expect(staged.textContent).toContain("quantsnare verify --round 1");
+    expect(staged.textContent).toContain("STAGED");
+    expect(staged.textContent).toContain("Turns on with the public repo");
+    expect(staged.querySelector("button")).toBeNull();
+    const copy = screen.getByRole("button", { name: "Copy verify command" });
+    expect(copy.closest("div.rounded-panel")!.textContent).toContain("curl -s https://x/data/rounds/1.json");
+    expect(screen.getAllByRole("button", { name: /copy/i })).toHaveLength(1);
+  });
+
+  it("after a run the button turns ghost and says what happened, and when", async () => {
+    render(<VerifyHash {...base} committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} />);
+    await verify();
+    const again = screen.getByRole("button", { name: /^Re-run \(matched \d\d:\d\d:\d\d\)$/ });
+    expect(again.className).not.toContain("bg-accent");
+  });
+
+  it("a round that never revealed: nothing to verify, said plainly (not 'available after reveal')", () => {
+    render(<VerifyHash {...base} committedHash={"ab".repeat(32)} source={null} missed />);
+    expect((screen.getByRole("button", { name: "Verify plan hash" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("This round never revealed, so the plan was never published. Nothing to verify.")).toBeTruthy();
+    expect(screen.queryByText(/available after reveal/i)).toBeNull();
+  });
+
+  it("a MISMATCH reaches the rest of the page: pill, struck figures, Revealed ✕, dimmed matrix (M11)", async () => {
+    const steps = revealedTimeline(roundFixture as unknown as RevealedRound);
+    render(
+      <VerifyStateProvider>
+        <RevealedPill />
+        <p data-testid="lede">
+          caught <PlanFigures>9/10</PlanFigures>
+        </p>
+        <VerifiedTimeline steps={steps} network="local" />
+        <PlanGuard>
+          <div data-testid="matrix" />
+        </PlanGuard>
+        <VerifyHash {...base} committedHash={"0".repeat(64)} source={{ planCanonical: null, plan }} />
+      </VerifyStateProvider>,
+    );
+    expect(screen.getByTestId("round-pill").textContent).toBe("Revealed");
+    expect(screen.queryByTestId("matrix-mismatch")).toBeNull();
+    await verify();
+    expect(screen.getByTestId("round-pill").textContent).toBe("Hash mismatch");
+    expect(screen.getByTestId("unverified-figures").tagName).toBe("S");
+    expect(screen.getByTestId("lede").textContent).toContain("unverified: plan hash mismatch");
+    const revealed = screen.getByText(/^Revealed$/, { selector: "li p" }).closest("li")!;
+    expect(revealed.querySelector("[data-node]")!.getAttribute("data-node")).toBe("failed");
+    expect(screen.getByTestId("matrix-mismatch")).toBeTruthy();
   });
 });

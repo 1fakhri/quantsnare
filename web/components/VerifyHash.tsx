@@ -1,11 +1,13 @@
 "use client";
 
-import { ArrowSquareOut, CheckCircle, Question, ShieldCheck, WarningOctagon } from "@phosphor-icons/react/dist/ssr";
+import { ArrowClockwise, ArrowSquareOut, CheckCircle, Question, ShieldCheck, WarningOctagon } from "@phosphor-icons/react/dist/ssr";
 import { useState } from "react";
 import { canonicalJson, sha256Hex } from "@/lib/canonical";
 import { cn } from "@/lib/cn";
 import { explorerBlockUrl, verifyCommand } from "@/lib/round";
 import { CopyField } from "./CopyField";
+import { useReportVerify } from "./RoundVerify";
+import { StagedCommand } from "./StagedCommand";
 import { controlClass } from "./styles";
 
 type VerifyHashProps = {
@@ -17,12 +19,16 @@ type VerifyHashProps = {
   validatorSs58: string | null;
   /** The revealed plan; null before the reveal (the button is disabled). */
   source: { planCanonical: string | null; plan: unknown } | null;
+  /** The runnable curl + sha256 check of the published plan (revealed rounds); "Copy verify command". */
+  hashCheck?: string | null;
+  /** The round never revealed (didn't reveal, did not complete): nothing will ever be published. */
+  missed?: boolean;
 };
 
 type Outcome =
   | { kind: "idle" }
   | { kind: "working" }
-  | { kind: "match" | "mismatch"; computed: string }
+  | { kind: "match" | "mismatch"; computed: string; at: string }
   | { kind: "unverifiable" }
   | { kind: "error" };
 
@@ -33,10 +39,16 @@ const groups = (hex: string) => hex.match(/.{1,4}/g) ?? [];
  * The round view's primary action. Recomputes sha256 of the revealed plan with Web Crypto and
  * compares it to the committed plan_hash. It prefers plan_canonical (the exact bytes the validator
  * hashed); older documents are re-serialized like Python's canonical_json, and when that can't be
- * exact the result says so (use `quantsnare verify`), never a false MISMATCH.
+ * exact the result says so (use the curl + sha256 check), never a false MISMATCH.
+ *
+ * The outcome is shared with the page (RoundVerify): a MISMATCH strikes the header's figures, marks
+ * Revealed ✕ and dims the matrix (UI gate 1, M11). After a run the button turns ghost and says what
+ * it found and when. The chain CLI is staged, so it is read-only; "Copy verify command" copies only
+ * the runnable curl check (M12 + C5).
  */
-export function VerifyHash({ roundId, committedHash, commitBlock, network, validatorSs58, source }: VerifyHashProps) {
+export function VerifyHash({ roundId, committedHash, commitBlock, network, validatorSs58, source, hashCheck = null, missed = false }: VerifyHashProps) {
   const [outcome, setOutcome] = useState<Outcome>({ kind: "idle" });
+  const report = useReportVerify();
   const sealed = source === null;
   const exact = !!source?.planCanonical;
 
@@ -50,7 +62,9 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
     }
     try {
       const computed = await sha256Hex(bytes);
-      setOutcome({ kind: computed === committedHash ? "match" : "mismatch", computed });
+      const kind = computed === committedHash ? "match" : "mismatch";
+      setOutcome({ kind, computed, at: new Date().toTimeString().slice(0, 8) });
+      report(kind);
     } catch {
       setOutcome({ kind: "error" });
     }
@@ -59,6 +73,7 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
   const computed = outcome.kind === "match" || outcome.kind === "mismatch" ? outcome.computed : null;
   const explorer = explorerBlockUrl(network, commitBlock);
   const noHash = !sealed && !committedHash;
+  const ran = outcome.kind === "match" || outcome.kind === "mismatch" ? outcome : null;
 
   return (
     <section aria-labelledby="verify-title" className="rounded-panel border border-line-strong bg-surface-1">
@@ -81,19 +96,34 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
             onClick={verify}
             disabled={sealed || !committedHash || outcome.kind === "working"}
             aria-describedby={sealed ? "verify-sealed-note" : noHash ? "verify-nohash-note" : undefined}
-            className={controlClass("primary", "w-full sm:w-auto disabled:cursor-not-allowed disabled:bg-surface-2 disabled:text-fg-3 disabled:active:scale-100")}
+            className={controlClass(
+              ran ? "ghost" : "primary",
+              "w-full sm:w-auto disabled:cursor-not-allowed disabled:border-transparent disabled:bg-surface-2 disabled:text-fg-3 disabled:active:scale-100",
+            )}
           >
-            <ShieldCheck aria-hidden weight="regular" className="size-4" />
-            Verify plan hash
+            {ran ? (
+              <>
+                <ArrowClockwise aria-hidden weight="regular" className="size-4" />
+                Re-run ({ran.kind === "match" ? "matched" : "mismatch"} {ran.at})
+              </>
+            ) : (
+              <>
+                <ShieldCheck aria-hidden weight="regular" className="size-4" />
+                Verify plan hash
+              </>
+            )}
           </button>
           {sealed ? (
             <p id="verify-sealed-note" className="text-meta text-fg-2">
-              Verification is available after reveal: the plan is published only once the verdicts open.
+              {missed
+                ? "This round never revealed, so the plan was never published. Nothing to verify."
+                : "Verification is available after reveal: the plan is published only once the verdicts open."}
             </p>
           ) : noHash ? (
             <p id="verify-nohash-note" className="text-meta text-fg-2">
-              This round&apos;s document has no plan hash recorded, so there is nothing to compare in the browser. Check the
-              on-chain commitment with <code className="font-mono text-fg-1">quantsnare verify --round {roundId}</code>.
+              This round&apos;s document has no plan hash recorded, so there is nothing to compare in the browser. Its
+              on-chain commitment is what <code className="font-mono text-fg-3">quantsnare verify --round {roundId}</code>{" "}
+              reads (staged: turns on with the public repo).
             </p>
           ) : (
             <p className="text-meta text-fg-3">
@@ -150,10 +180,19 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
             <ArrowSquareOut aria-hidden weight="regular" className="size-4" />
           </a>
         ) : (
-          <p className="text-meta text-fg-3">The local chain has no public explorer: check the commitment with the CLI.</p>
+          <p className="text-meta text-fg-3">
+            The local chain has no public explorer: the CLI below reads the commitment, once it ships with the public repo.
+          </p>
         )}
-            {validatorSs58 && (
-              <CopyField label="Chain check · CLI" buttonLabel="Copy verify command" value={verifyCommand(roundId, validatorSs58)} />
+            {validatorSs58 && <StagedCommand label="Chain check · CLI" value={verifyCommand(roundId, validatorSs58)} />}
+            {hashCheck && (
+              <>
+                <p className="text-meta text-fg-2">
+                  <span className="text-fg-1">Runs now:</span> the same plan hash, recomputed outside your browser from the
+                  published document. It prints the hash, then MATCH.
+                </p>
+                <CopyField label="curl + sha256 · runs now" buttonLabel="Copy verify command" value={hashCheck} />
+              </>
             )}
           </div>
         </div>
@@ -234,14 +273,14 @@ function Result({ outcome, roundId }: { outcome: Outcome; roundId: number }) {
       box: "border-line-strong bg-surface-2",
       mark: "text-fg-2",
       title: "Can't rebuild the exact bytes here",
-      body: `This plan has a number the browser can't print the way Python did. Use quantsnare verify --round ${roundId} instead; it hashes the document's plan as written.`,
+      body: "This plan has a number the browser can't print the way Python did. Use the curl + sha256 check below instead: Python hashes the document's plan as written.",
     },
     error: {
       Icon: Question,
       box: "border-line-strong bg-surface-2",
       mark: "text-fg-2",
       title: "This browser couldn't hash",
-      body: `Web Crypto is unavailable here (it needs https). Use quantsnare verify --round ${roundId} instead.`,
+      body: "Web Crypto is unavailable here (it needs https). Use the curl + sha256 check below instead.",
     },
   }[outcome.kind];
   return (

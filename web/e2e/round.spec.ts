@@ -44,8 +44,11 @@ test.describe("round view", () => {
     // computed equals committed, side by side
     const committed = (await page.getByTestId("hash-committed").textContent())!.replace(/\s/g, "");
     expect((await page.getByTestId("hash-computed").textContent())!.replace(/\s/g, "")).toBe(committed);
+    // after a run the button says what it found and when, as a ghost (UI gate 1 minor)
+    const again = page.getByRole("button", { name: /^Re-run \(matched \d\d:\d\d:\d\d\)$/ });
+    await expect(again).toBeVisible();
     // verify panel left, timeline right
-    const verify = await page.getByRole("button", { name: "Verify plan hash" }).boundingBox();
+    const verify = await again.boundingBox();
     const timeline = await page.getByRole("list", { name: "Round timeline" }).boundingBox();
     expect(timeline!.x).toBeGreaterThan(verify!.x + 300);
     await noHorizontalScroll(page);
@@ -69,6 +72,10 @@ test.describe("round view", () => {
     await open(page, "/rounds/3?fixture=tampered");
     await page.getByRole("button", { name: "Verify plan hash" }).click();
     await expect(page.getByTestId("verify-result")).toHaveAttribute("data-outcome", "mismatch");
+    // M11: the whole page reacts
+    await expect(page.getByTestId("round-pill")).toHaveText("Hash mismatch");
+    await expect(page.getByTestId("unverified-figures")).toBeVisible();
+    await expect(page.getByTestId("matrix-mismatch")).toBeVisible();
     await shot(page, "desktop-tampered-mismatch");
   });
 

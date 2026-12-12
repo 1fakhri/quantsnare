@@ -17,6 +17,11 @@ import {
   stripModel,
   truthOutcome,
   verdictRows,
+  caughtCount,
+  closestCall,
+  offGradeControls,
+  roleCounts,
+  weightsReported,
 } from "./board";
 import { drandRoundTimeMs } from "./drand";
 import type { IndexEntry, PublicIndex, RevealedRound, Scoreboard, SealedEntry } from "./schema";
@@ -93,7 +98,7 @@ describe("hero numbers", () => {
   it("pooled is null without valid rounds and guards zero denominators", () => {
     expect(pooledHeadline(index([revealed(1, null)]))).toBeNull();
     const p = pooledHeadline(index([revealed(1, H(0, 0, 0, 0))]));
-    expect(p).toEqual({ caughtPct: 0, falseAccusationPct: 0, rounds: 1 });
+    expect(p).toEqual({ caughtPct: 0, falseAccusationPct: 0, caught: 0, plants: 0, rounds: 1 });
   });
 
   it("$ per verdict = cost_usd / real-target verdicts", () => {
@@ -241,7 +246,7 @@ describe("tables", () => {
     const nebius = rows.find((r) => r.slug === "nebius/fp4")!;
     expect(nebius.status).toBe("uncertain");
     expect(nebius.declared).toBe("fp4");
-    expect(nebius.agreement).toEqual({ n: 6, of: 6 });
+    expect(nebius.agreement).toEqual({ n: 6, of: 9 });
     expect(nebius.auditedAt).toBe(ROUND.started_at);
     expect(nebius.miners[0]).toMatchObject({ kind: "reference", p: 0.307 });
     expect(nebius.miners.length).toBe(ROUND.miners.length);
@@ -336,6 +341,75 @@ describe("fix round 1", () => {
     r.miners = r.miners.map((m) => ({ ...m, score: 0 }));
     const sb = board({ latestRevealed: r });
     expect(railValues(sb, roundClock(sb, NOW))?.weights).toBe("none");
-    expect(railValues(board(), roundClock(board(), NOW))?.weights).toBe("set");
+    expect(railValues(board(), roundClock(board(), NOW))?.weights).toBe("computed");
+  });
+});
+
+describe("UI gate 1 (pass A)", () => {
+  const NOW = Date.parse("2026-12-11T10:00:00Z");
+
+  it("hero fraction: caught plants out of planted, from the headline", () => {
+    expect(caughtCount(H(90, 0, 10, 4))).toEqual({ caught: 9, of: 10 });
+    expect(caughtCount(H(86.66666, 0, 15, 4))).toEqual({ caught: 13, of: 15 });
+  });
+
+  it("pooled headline also carries the pooled plant counts", () => {
+    const p = pooledHeadline(index([revealed(3, H(80, 25, 10, 4)), revealed(2, H(100, 0, 5, 2))]));
+    expect(p).toMatchObject({ caught: 13, plants: 15, rounds: 2 });
+  });
+
+  it("off-grade controls: available controls declaring anything but fp16/bf16/fp8, one per slug", () => {
+    // live round 1: ep-06 and ep-07 are nebius/fp4 controls; ep-01 (streamlake, unknown) was unavailable
+    expect(offGradeControls(ROUND)).toEqual({ roundId: 1, controls: [{ slug: "nebius/fp4", declared: "fp4" }] });
+    const r = clone(ROUND);
+    for (const e of r.plan.endpoints) if (e.role === "control") e.declared_quant = "BF16";
+    expect(offGradeControls(r)).toBeNull();
+    const u = clone(ROUND);
+    u.unavailable = [];
+    expect(offGradeControls(u)?.controls.map((c) => c.slug)).toEqual(["streamlake", "nebius/fp4"]);
+  });
+
+  it("role counts: planned and unavailable per role", () => {
+    expect(roleCounts(ROUND)).toEqual({
+      target: { planned: 5, unavailable: 1 },
+      control: { planned: 5, unavailable: 1 },
+      plant: { planned: 10, unavailable: 0 },
+    });
+  });
+
+  it("closest call: the highest P on the signed list that isn't flagged", () => {
+    expect(closestCall(verdictRows(board()))).toMatchObject({ slug: "alibaba", p: 0.5453, status: "uncertain" });
+    expect(closestCall([])).toBeNull();
+  });
+
+  it("agreement: miners whose own P lands in the network's band, of every miner queried", () => {
+    const rows = verdictRows(board());
+    const by = (s: string) => rows.find((r) => r.slug === s)!.agreement;
+    // alibaba is uncertain: only the reference detector (0.468) says so; 5 Sybils say 0.628 (flagged)
+    expect(by("alibaba")).toEqual({ n: 1, of: 9 });
+    expect(by("nebius/fp4")).toEqual({ n: 6, of: 9 });
+    expect(by("parasail/fp8")).toEqual({ n: 9, of: 9 });
+  });
+
+  it("verdict rows use the signed list's own round when the latest revealed round is newer", () => {
+    const newer = clone(ROUND);
+    newer.id = 2;
+    const sb = board({ latestRevealed: newer });
+    expect(verdictRows(sb)[0].declared).toBeNull();
+    const rows = verdictRows(sb, clone(ROUND));
+    expect(rows.find((r) => r.slug === "nebius/fp4")).toMatchObject({ declared: "fp4", agreement: { n: 6, of: 9 } });
+  });
+
+  it("weights: set only when the validator reported weights summing above 0; else computed from scores", () => {
+    expect(weightsReported(ROUND)).toBe(false); // the live round predates miners[].weight
+    const r = clone(ROUND);
+    r.miners.forEach((m, i) => (m.weight = i === 0 ? 1 : 0));
+    expect(weightsReported(r)).toBe(true);
+    const z = clone(ROUND);
+    z.miners.forEach((m) => (m.weight = 0));
+    expect(weightsReported(z)).toBe(false);
+    expect(railValues(board(), roundClock(board(), NOW))?.weights).toBe("computed");
+    const sb = board({ latestRevealed: r });
+    expect(railValues(sb, roundClock(sb, NOW))?.weights).toBe("set");
   });
 });

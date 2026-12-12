@@ -21,7 +21,9 @@ const STAGGER_S = 0.035;
  * the revealed faces. For a fresh reveal (under 15 min) that this browser hasn't seen, with motion
  * allowed, a layout effect resets the tiles to sealed before the first post-hydration paint and the
  * next frame plays the flip. Old, seen or reduced-motion: nothing moves.
- * Tiles under 6.5 rem (the 390 px grid) show label + status icon.
+ * Tiles under 6.5 rem (the 390 px grid) show label, the 2-decimal P and the status icon (UI gate 1,
+ * C3). Before the first round the tiles are empty tokens (dashed, "waiting"), never the sealed hatch
+ * (C6): nothing is sealed when no round exists.
  */
 export function EndpointStrip({ strip, className }: { strip: StripModel; className?: string }) {
   const revealed = strip.mode === "revealed";
@@ -68,9 +70,13 @@ export function EndpointStrip({ strip, className }: { strip: StripModel; classNa
           }
           className="grid grid-cols-4 gap-2"
         >
-          {strip.tiles.map((tile, i) => (
-            <TileItem key={tile.label} tile={tile} index={i} flipped={flipped} instant={instant} />
-          ))}
+          {strip.tiles.map((tile, i) =>
+            strip.mode === "empty" ? (
+              <EmptyTile key={tile.label} label={tile.label} />
+            ) : (
+              <TileItem key={tile.label} tile={tile} index={i} flipped={flipped} instant={instant} />
+            ),
+          )}
         </ol>
       </MotionConfig>
       {strip.mode === "empty" && (
@@ -95,6 +101,19 @@ function tileName(tile: Tile): string {
 }
 
 const TILE = "absolute inset-0 flex flex-col rounded-control border p-2 backface-hidden";
+
+/** No round yet: an empty token (dashed outline, no hatch, no lock). */
+function EmptyTile({ label }: { label: string }) {
+  return (
+    <li data-tile={label} className="relative aspect-[1/1.05]">
+      <span className="sr-only">{label}: waiting for the first round</span>
+      <div aria-hidden className={cn(TILE, "justify-between border-dashed border-line-strong bg-transparent")}>
+        <span className="font-mono text-label text-fg-3">{label}</span>
+        <span className="font-mono text-label text-fg-3">waiting</span>
+      </div>
+    </li>
+  );
+}
 
 function TileItem({ tile, index, flipped, instant }: { tile: Tile; index: number; flipped: boolean; instant: boolean }) {
   return (
@@ -157,9 +176,14 @@ function RevealedFace({ tile }: { tile: Exclude<Tile, { state: "sealed" } | { st
 
   return (
     <>
-      {/* compact (390 px): label + status icon only; the table below carries the numbers */}
-      <div className="flex h-full flex-col items-start justify-between @min-[6.5rem]:hidden">
+      {/* compact (390 px): label, the 2-decimal P, status icon + truth mark (never colour alone) */}
+      <div data-compact="" className="flex h-full flex-col items-start justify-between @min-[6.5rem]:hidden">
         <span className="font-mono text-label text-fg-1">{tile.label}</span>
+        {tile.state === "revealed" && tile.p !== null && (
+          <span className="font-mono text-label tabular-nums text-fg-1">
+            {tile.status ? formatP(tile.p, tile.status) : tile.p.toFixed(2)}
+          </span>
+        )}
         {tile.state === "unavailable" ? (
           <MinusCircle weight="regular" className="size-4 text-fg-3" />
         ) : (
@@ -181,9 +205,16 @@ function RevealedFace({ tile }: { tile: Exclude<Tile, { state: "sealed" } | { st
             </span>
           )}
         </div>
-        <p className="mt-auto truncate text-label font-semibold text-fg-1" title={tile.provider}>
-          {provider}
-          {tag && <span className="font-mono font-normal text-fg-2">/{tag}</span>}
+        {/* the provider truncates, the variant never does: "primeint…/flex" (M16) */}
+        <p className="mt-auto flex min-w-0 text-label font-semibold text-fg-1" title={tile.provider}>
+          <span data-provider="" className="min-w-0 truncate">
+            {provider}
+          </span>
+          {tag && (
+            <span data-variant="" className="shrink-0 font-mono font-normal text-fg-2">
+              /{tag}
+            </span>
+          )}
         </p>
         <p className="font-mono text-label text-fg-2">{tile.role}</p>
         <p className="mt-1.5 flex items-center gap-1 text-label font-medium text-fg-1">

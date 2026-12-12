@@ -1,35 +1,40 @@
+import { ControlNotice } from "@/components/ControlNotice";
 import { CopyField } from "@/components/CopyField";
 import { EmptyState } from "@/components/EmptyState";
 import { EndpointStrip } from "@/components/EndpointStrip";
 import { ErrorBanner } from "@/components/ErrorBanner";
-import { FirstRunHint } from "@/components/FirstRunHint";
 import { HeroNumber } from "@/components/HeroNumber";
 import { HowItWorks } from "@/components/HowItWorks";
 import { IncentivePreview } from "@/components/IncentivePreview";
 import { KnownTruth } from "@/components/KnownTruth";
+import { RememberHero } from "@/components/LastHero";
 import { RoundClock } from "@/components/RoundClock";
 import { StripPanel } from "@/components/StripPanel";
 import { SiteFooter } from "@/components/SiteFooter";
-import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
+import { FixtureBadge, LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
 import { VerdictTable } from "@/components/VerdictTable";
 import { controlClass } from "@/components/styles";
 import {
+  caughtCount,
+  closestCall,
   costPerVerdict,
   DEFAULT_LABELS,
   heroFigures,
   incentiveShares,
+  offGradeControls,
   pooledHeadline,
   railValues,
+  roleCounts,
   roundClock,
   stripModel,
   verdictRows,
   type StripModel,
 } from "@/lib/board";
-import { feedFor } from "@/lib/devFixtures";
+import { feedSourceFor } from "@/lib/devFixtures";
 import { drandRoundTimeMs } from "@/lib/drand";
-import { modelDisplayName } from "@/lib/format";
-import type { Scoreboard } from "@/lib/schema";
-import { ignoreListSnippet } from "@/lib/status";
+import { formatP, modelDisplayName } from "@/lib/format";
+import type { RevealedRound, Scoreboard } from "@/lib/schema";
+import { FLAG_P, ignoreListSnippet, ignoreSlugs } from "@/lib/status";
 
 /*
  * Re-render at most every 5 min. Relative times, staleness and "didn't reveal" are also re-derived
@@ -44,10 +49,10 @@ const CONTAINER = "mx-auto max-w-[1240px] px-6 md:px-10";
 
 export default async function Home({ searchParams }: PageProps<"/">) {
   // dev-only ?fixture=; in production searchParams is never read, so the route stays static
-  const feed = await feedFor(searchParams);
+  const { feed, fixture } = await feedSourceFor(searchParams);
   const sb = await feed.getScoreboard();
   const nowMs = Date.now();
-  if (!sb) return <NoRoundsYet nowMs={nowMs} />;
+  if (!sb) return <NoRoundsYet nowMs={nowMs} fixture={fixture !== null} />;
 
   const hero = heroFigures(sb.index);
   const heroRound = hero
@@ -55,28 +60,50 @@ export default async function Home({ searchParams }: PageProps<"/">) {
       ? sb.latestRevealed
       : await feed.getRevealedRound(hero.entry.id, sb.index)
     : null;
+  // the round the signed list was produced in, when it isn't the latest revealed one (rows keep their data)
+  const signedId = sb.verdicts?.payload.round_id ?? null;
+  const signedRound =
+    signedId === null || signedId === sb.latestRevealed?.id
+      ? null
+      : signedId === heroRound?.id
+        ? heroRound
+        : await feed.getRevealedRound(signedId, sb.index);
   const knownTruth = await feed.findKnownTruth(sb);
   const perVerdict = heroRound ? costPerVerdict(heroRound) : null;
+  const counts = heroRound ? roleCounts(heroRound) : null;
+  const caught = hero ? caughtCount(hero.entry.headline) : null;
+  const payload = sb.verdicts?.payload ?? null;
 
   return (
     <Board
       sb={sb}
       nowMs={nowMs}
+      fixture={fixture !== null}
       hero={
-        hero && {
+        hero &&
+        caught && {
           roundId: hero.entry.id,
-          caughtPct: hero.entry.headline.caught_pct,
+          caught: caught.caught,
+          nPlants: caught.of,
           falseAccusationPct: hero.entry.headline.false_accusation_pct,
-          nPlants: hero.entry.headline.n_plants,
           nControls: hero.entry.headline.n_controls,
+          controlsUnavailable: counts?.control.unavailable ?? 0,
         }
       }
       fallbackFrom={hero?.fallbackFrom ?? (sb.noValidVerdicts ? sb.latestRevealed?.id ?? null : null)}
       cost={
         heroRound && perVerdict !== null
-          ? { perVerdict, usd: heroRound.cost_usd, verdicts: Object.keys(heroRound.real_target_verdicts).length }
+          ? {
+              perVerdict,
+              usd: heroRound.cost_usd,
+              verdicts: Object.keys(heroRound.real_target_verdicts).length,
+              targetsUnavailable: counts?.target.unavailable ?? 0,
+            }
           : null
       }
+      buyerList={payload && { roundId: payload.round_id, flagged: ignoreSlugs(payload), checked: payload.verdicts.length }}
+      signedRound={signedRound}
+      offGrade={heroRound ? offGradeControls(heroRound) : null}
       knownTruth={knownTruth}
       heroRevealedAtMs={heroRound ? drandRoundTimeMs(heroRound.reveal_drand_round) : null}
     />
@@ -111,11 +138,11 @@ const RAIL_LEDE = "Every round is committed before it runs and opened after, so 
 
 /* ------------------------------------------------------------------ empty (no index.json yet) */
 
-function NoRoundsYet({ nowMs }: { nowMs: number }) {
+function NoRoundsYet({ nowMs, fixture }: { nowMs: number; fixture: boolean }) {
   const strip: StripModel = { mode: "empty", roundId: null, tiles: DEFAULT_LABELS.map((label) => ({ label, state: "sealed" })) };
   return (
     <div className={CONTAINER}>
-      <SiteHeader />
+      <SiteHeader badge={fixture ? <FixtureBadge /> : undefined} />
       <main>
         <section className="grid grid-cols-1 gap-12 pt-12 pb-16 md:pt-16 md:pb-24 xl:grid-cols-12 xl:gap-10">
           <div className="xl:col-span-7">
@@ -126,7 +153,8 @@ function NoRoundsYet({ nowMs }: { nowMs: number }) {
               title="No verdicts yet"
               body="The first reveal lands after round 1. Each round plants known faults among 20 anonymized endpoints, seals every miner's verdicts, then reveals the plan so anyone can check the score."
               action={
-                <a href="/judge" className={controlClass("ghost")}>
+                // nothing to copy yet: the /judge walkthrough is this screen's one primary action
+                <a href="/judge" className={controlClass("primary")}>
                   Verify it yourself →
                 </a>
               }
@@ -152,25 +180,37 @@ function NoRoundsYet({ nowMs }: { nowMs: number }) {
 
 /* ------------------------------------------------------------------ the scoreboard */
 
+type HeroProps = React.ComponentProps<typeof HeroNumber>;
 type BoardProps = {
   sb: Scoreboard;
   nowMs: number;
-  hero: React.ComponentProps<typeof HeroNumber>["hero"];
+  /** Rendered from a dev fixture: the header says so. */
+  fixture: boolean;
+  hero: HeroProps["hero"];
   fallbackFrom: number | null;
-  cost: React.ComponentProps<typeof HeroNumber>["cost"];
+  cost: HeroProps["cost"];
+  buyerList: HeroProps["buyerList"];
+  /** The signed list's round when it isn't the latest revealed one. */
+  signedRound: RevealedRound | null;
+  /** The hero round's controls that aren't reference grade (B2). */
+  offGrade: ReturnType<typeof offGradeControls>;
   knownTruth: React.ComponentProps<typeof KnownTruth>["kt"];
   heroRevealedAtMs: number | null;
 };
 
-function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth, heroRevealedAtMs }: BoardProps) {
+function Board({ sb, nowMs, fixture, hero, fallbackFrom, cost, buyerList, signedRound, offGrade, knownTruth, heroRevealedAtMs }: BoardProps) {
   const { index, latestRevealed, verdicts } = sb;
   const model = latestRevealed?.plan.model ?? verdicts?.payload.model ?? DEFAULT_MODEL;
   const clock = roundClock(sb, nowMs);
   const strip = stripModel(sb, clock);
   const paused = sb.status === "paused_credit";
   const nEndpoints = (clock.kind === "sealed" ? sb.inProgress?.labels?.length : latestRevealed?.labels.length) || 20;
-  const rows = verdictRows(sb);
+  const rows = verdictRows(sb, signedRound);
   const flagged = rows.filter((v) => v.status === "flagged").length;
+  const signedId = verdicts?.payload.round_id ?? null;
+  // B1: an empty signed list is said plainly, never offered as the screen's primary action
+  const emptyList = flagged === 0;
+  const closest = emptyList ? closestCall(rows) : null;
   // if a sealed round never reveals, the client swaps to the latest revealed round (StripPanel)
   const fallbackStrip = clock.kind === "sealed" ? stripModel(sb, { kind: "no_reveal", roundId: clock.roundId }) : null;
   const newest = [...index.rounds].sort((a, b) => b.id - a.id)[0];
@@ -178,7 +218,22 @@ function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth, heroRevealedAt
 
   return (
     <div className={CONTAINER}>
-      <SiteHeader badge={sb.localChain ? <LocalChainBadge /> : undefined} meta={`netuid ${index.netuid}`} />
+      <SiteHeader
+        badge={
+          sb.localChain || fixture ? (
+            <>
+              {fixture && <FixtureBadge />}
+              {sb.localChain && <LocalChainBadge />}
+            </>
+          ) : undefined
+        }
+        meta={`netuid ${index.netuid}`}
+      />
+      {hero && (
+        <RememberHero
+          hero={{ roundId: hero.roundId, caught: hero.caught, nPlants: hero.nPlants, falseAccusationPct: hero.falseAccusationPct, fixture }}
+        />
+      )}
       <main>
         {paused && (
           <ErrorBanner
@@ -201,27 +256,44 @@ function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth, heroRevealedAt
                 cost={cost}
                 pooled={pooledHeadline(index)}
                 fallbackFrom={fallbackFrom}
+                buyerList={buyerList}
                 revealedAtMs={heroRevealedAtMs}
               />
             </div>
+            {offGrade && <ControlNotice off={offGrade} where="home" className="mt-6 max-w-xl" />}
             <div className="mt-10 max-w-xl">
               <CopyField
-                primary
-                label="OpenRouter request · provider"
-                buttonLabel="Copy OpenRouter ignore list"
+                primary={!emptyList}
+                label={emptyList ? "OpenRouter request · provider (empty list)" : "OpenRouter request · provider"}
+                buttonLabel={
+                  !emptyList
+                    ? "Copy OpenRouter ignore list"
+                    : signedId !== null
+                      ? `Ignore list is empty: no real provider flagged in round ${signedId}`
+                      : "Ignore list is empty: no signed list yet"
+                }
                 value={ignoreListSnippet(sb)}
                 secondary={
-                  <a href="/judge" className={controlClass("ghost", "w-full sm:w-auto")}>
+                  <a href="/judge" className={controlClass(emptyList ? "primary" : "ghost", "w-full sm:w-auto")}>
                     Verify it yourself →
                   </a>
                 }
               />
-              <p className="mt-3 text-meta text-fg-3">
-                {flagged === 0
-                  ? "Nothing is flagged in the latest signed list, so the ignore list is empty. Uncertain verdicts (0.3–0.6) are never added."
-                  : `Skips the ${flagged} flagged endpoint${flagged === 1 ? "" : "s"} (P(degraded) ≥ 0.6). Uncertain verdicts are never added.`}
+              <p data-testid="list-note" className="mt-3 text-meta text-fg-3">
+                {!emptyList ? (
+                  `Skips the ${flagged} flagged endpoint${flagged === 1 ? "" : "s"} (P(degraded) ≥ 0.6). Uncertain verdicts are never added.`
+                ) : closest ? (
+                  <>
+                    <span className="text-fg-2">Closest call:</span>{" "}
+                    <span className="font-mono text-fg-1">
+                      {closest.slug} P = {formatP(closest.p, closest.status)}
+                    </span>{" "}
+                    ({closest.status}; lists add ≥ {FLAG_P}). Uncertain verdicts (0.3–0.6) are never added.
+                  </>
+                ) : (
+                  "Nothing is flagged in the latest signed list, so the ignore list is empty. Uncertain verdicts (0.3–0.6) are never added."
+                )}
               </p>
-              <FirstRunHint />
             </div>
           </div>
 
@@ -250,8 +322,13 @@ function Board({ sb, nowMs, hero, fallbackFrom, cost, knownTruth, heroRevealedAt
         >
           <VerdictTable
             rows={rows}
-            roundId={verdicts?.payload.round_id ?? null}
+            roundId={signedId}
             validatorSs58={verdicts?.validatorSs58 ?? null}
+            fromNote={
+              signedRound && latestRevealed
+                ? `From round ${signedRound.id}: round ${latestRevealed.id} opened no valid verdicts, so the signed list is still round ${signedRound.id}'s.`
+                : null
+            }
           />
         </Section>
 

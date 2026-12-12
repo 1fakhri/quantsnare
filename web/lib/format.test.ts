@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatP, modelDisplayName, pct, relTime, shortHash, shortKey, usd, utc } from "./format";
+import { formatP, modelDisplayName, pct, relTime, shortHash, shortKey, thresholdNote, usd, usdCompact, utc } from "./format";
 
 describe("format", () => {
   it("usd: 4 significant digits under $0.01, trailing zeros dropped", () => {
@@ -9,6 +9,21 @@ describe("format", () => {
     expect(usd(0.024515)).toBe("$0.0245");
     expect(usd(1.5)).toBe("$1.50");
     expect(usd(0)).toBe("$0");
+  });
+
+  it("usdCompact: 2 significant digits under $0.01 (the exact figure sits in the footnote)", () => {
+    expect(usdCompact(0.00612875)).toBe("$0.0061");
+    expect(usdCompact(0.0049)).toBe("$0.0049");
+    expect(usdCompact(0.024515)).toBe("$0.0245");
+    expect(usdCompact(0)).toBe("$0");
+  });
+
+  it("thresholdNote: names the threshold a 3+ decimal P sits beside; null for ordinary values", () => {
+    expect(thresholdNote(0.599, "uncertain")).toBe("< 0.6");
+    expect(thresholdNote(0.5998, "uncertain")).toBe("< 0.6");
+    expect(thresholdNote(0.3004, "uncertain")).toBe("> 0.3");
+    expect(thresholdNote(0.41, "uncertain")).toBeNull();
+    expect(thresholdNote(0.6, "flagged")).toBeNull();
   });
 
   it("formatP: two decimals, more only when rounding would cross a status threshold", () => {

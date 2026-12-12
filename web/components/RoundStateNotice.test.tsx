@@ -1,0 +1,43 @@
+// @vitest-environment jsdom
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { RoundStateNotice } from "./RoundStateNotice";
+
+const base = { roundId: 4, newestId: 5, latestRevealedId: 3, startedAt: null };
+
+describe("RoundStateNotice (UI gate 1, round minors)", () => {
+  it("one primary: 'Latest revealed round N →' is the accent, Scoreboard is a ghost", () => {
+    render(<RoundStateNotice {...base} kind="failed" />);
+    const latest = screen.getByRole("link", { name: /Latest revealed round 3/ });
+    expect(latest.className).toContain("bg-accent");
+    expect(screen.getByRole("link", { name: /Scoreboard/ }).className).not.toContain("bg-accent");
+  });
+
+  it("with no revealed round to offer, the Scoreboard link is the primary", () => {
+    render(<RoundStateNotice {...base} latestRevealedId={null} kind="not_found" />);
+    expect(screen.getByRole("link", { name: /Scoreboard/ }).className).toContain("bg-accent");
+  });
+
+  it("the motif matches the strip: 4 columns of 5, tiles at aspect 1/1.05", () => {
+    const { container } = render(<RoundStateNotice {...base} kind="failed" />);
+    const motif = container.querySelector("[data-testid=notice-motif]")!;
+    expect(motif.className).toContain("grid-cols-4");
+    expect(motif.children).toHaveLength(20);
+    expect(motif.children[0].className).toContain("aspect-[1/1.05]");
+  });
+
+  it("paused: the eyebrow says 'paused · audit credit', never the raw enum", () => {
+    const { container } = render(<RoundStateNotice {...base} kind="paused_credit" />);
+    expect(container.textContent).toContain("paused · audit credit");
+    expect(container.textContent).not.toMatch(/paused_credit/i);
+  });
+
+  it("older than the window: the CLI is a staged, read-only command, not runnable prose", () => {
+    const { container } = render(<RoundStateNotice {...base} roundId={12} kind="older_than_window" />);
+    const staged = container.querySelector("[data-staged]")!;
+    expect(staged.textContent).toContain("quantsnare verify --round 12");
+    expect(staged.textContent).toContain("STAGED");
+    expect(staged.querySelector("button")).toBeNull();
+    expect(screen.getByText(/keeps the last 50 rounds/).textContent).not.toContain("quantsnare verify");
+  });
+});

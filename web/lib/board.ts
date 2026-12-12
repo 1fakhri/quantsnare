@@ -52,14 +52,27 @@ export function heroFigures(index: PublicIndex): HeroFigures | null {
   return { entry: valid, fallbackFrom: newest.id !== valid.id ? newest.id : null };
 }
 
-export type Pooled = { caughtPct: number; falseAccusationPct: number; rounds: number };
+/** Plants caught out of planted, from a headline (the hero shows a fraction, not a % of a small n). */
+export function caughtCount(h: Headline): { caught: number; of: number } {
+  return { caught: Math.round((h.caught_pct * h.n_plants) / 100), of: h.n_plants };
+}
+
+export type Pooled = {
+  caughtPct: number;
+  falseAccusationPct: number;
+  rounds: number;
+  /** Pooled plants caught and planted, for the "27/30" form. */
+  caught: number;
+  plants: number;
+};
 
 /** caught = Σ(caught·n_plants)/Σn_plants; false = Σ(false·n_controls)/Σn_controls, valid rounds only. */
 export function pooledHeadline(index: PublicIndex): Pooled | null {
   const valid = revealedEntries(index).flatMap((r) => (r.headline ? [r.headline] : []));
   if (!valid.length) return null;
-  let caught = 0, plants = 0, accused = 0, controls = 0;
+  let caught = 0, plants = 0, accused = 0, controls = 0, caughtN = 0;
   for (const h of valid) {
+    caughtN += caughtCount(h).caught;
     caught += h.caught_pct * h.n_plants;
     plants += h.n_plants;
     accused += h.false_accusation_pct * h.n_controls;
@@ -69,7 +82,57 @@ export function pooledHeadline(index: PublicIndex): Pooled | null {
     caughtPct: plants ? caught / plants : 0,
     falseAccusationPct: controls ? accused / controls : 0,
     rounds: valid.length,
+    caught: caughtN,
+    plants,
   };
+}
+
+/* ------------------------------------------------------------------ product truth (UI gate 1, B2) */
+
+/**
+ * Controls are known-clean: they must serve the reference-grade model, so they come only from
+ * endpoints declaring one of these (the plan generator enforces it from the next round on).
+ */
+export const CONTROL_QUANTS: readonly string[] = ["fp16", "bf16", "fp8"];
+
+export type OffGradeControls = { roundId: number; controls: { slug: string; declared: string }[] };
+
+/**
+ * Controls in a revealed round that declare anything but fp16/bf16/fp8 (fp4, unknown): drawn as
+ * "known-clean" though they aren't reference grade. Computed from the plan, never hard-coded to a
+ * round. Unavailable controls were never scored, so they are left out; one entry per slug.
+ */
+export function offGradeControls(round: RevealedRound): OffGradeControls | null {
+  const seen = new Set<string>();
+  const controls: OffGradeControls["controls"] = [];
+  for (const e of [...round.plan.endpoints].sort((a, b) => a.label.localeCompare(b.label))) {
+    if (e.role !== "control" || round.unavailable.includes(e.label)) continue;
+    if (CONTROL_QUANTS.includes(e.declared_quant.toLowerCase()) || seen.has(e.provider_slug)) continue;
+    seen.add(e.provider_slug);
+    controls.push({ slug: e.provider_slug, declared: e.declared_quant });
+  }
+  return controls.length ? { roundId: round.id, controls } : null;
+}
+
+export type RoleCounts = Record<Role, { planned: number; unavailable: number }>;
+
+/** Endpoints per role in the plan, and how many of them were unavailable (not scored). */
+export function roleCounts(round: RevealedRound): RoleCounts {
+  const c: RoleCounts = {
+    target: { planned: 0, unavailable: 0 },
+    control: { planned: 0, unavailable: 0 },
+    plant: { planned: 0, unavailable: 0 },
+  };
+  for (const e of round.plan.endpoints) {
+    c[e.role].planned += 1;
+    if (round.unavailable.includes(e.label)) c[e.role].unavailable += 1;
+  }
+  return c;
+}
+
+/** Did the validator report setting weights this round? Only a weight sum above 0 says so. */
+export function weightsReported(round: RevealedRound): boolean {
+  return round.miners.reduce((s, m) => s + (m.weight ?? 0), 0) > 0;
 }
 
 /** $ per verdict: the round's API cost over the real-provider verdicts it produced. */
@@ -230,18 +293,21 @@ export type VerdictRow = {
   /** The signed status (authoritative; p is rounded after classification). */
   status: VerdictStatus;
   declared: string | null;
-  /** Scoring miners (score > 0) that gave a p, of all scoring miners. */
+  /** Miners whose own P lands in the signed status's band, of every miner queried that round. */
   agreement: { n: number; of: number } | null;
   auditedAt: string | null;
   miners: MinerP[];
 };
 
-/** Rows of the signed verdicts/latest.json, enriched from the round it was signed for. */
-export function verdictRows(sb: Scoreboard): VerdictRow[] {
+/**
+ * Rows of the signed verdicts/latest.json, enriched from the round it was signed for: the latest
+ * revealed round, or `signedRound` when the list is from an older one (a newer round opened no
+ * valid verdict).
+ */
+export function verdictRows(sb: Scoreboard, signedRound: RevealedRound | null = null): VerdictRow[] {
   const payload = sb.verdicts?.payload;
   if (!payload) return [];
-  const round = sb.latestRevealed?.id === payload.round_id ? sb.latestRevealed : null;
-  const scoring = round?.miners.filter((m) => m.score > 0) ?? [];
+  const round = [sb.latestRevealed, signedRound].find((r) => r?.id === payload.round_id) ?? null;
   return [...payload.verdicts]
     .sort((a, b) => b.p - a.p || a.provider_slug.localeCompare(b.provider_slug))
     .map((v) => {
@@ -262,7 +328,10 @@ export function verdictRows(sb: Scoreboard): VerdictRow[] {
         p: v.p,
         status: v.status,
         declared,
-        agreement: round && labels.length ? { n: scoring.filter((m) => gave(m).length > 0).length, of: scoring.length } : null,
+        agreement:
+          round && labels.length
+            ? { n: miners.filter((m) => statusOf(m.p) === v.status).length, of: round.miners.length }
+            : null,
         auditedAt: round?.started_at ?? null,
         miners,
       };
@@ -288,6 +357,12 @@ export function knownTruthRows(round: RevealedRound): KnownTruthRow[] {
     rows.push({ slug: e.provider_slug, declared: e.declared_quant, p, status, flagged: status === "flagged" });
   }
   return rows;
+}
+
+/** The signed list's highest P that isn't flagged: the closest call when nothing is flagged. */
+export function closestCall(rows: VerdictRow[]): { slug: string; p: number; status: VerdictStatus } | null {
+  const best = rows.filter((r) => r.status !== "flagged").sort((a, b) => b.p - a.p)[0];
+  return best ? { slug: best.slug, p: best.p, status: best.status } : null;
 }
 
 /* ------------------------------------------------------------------ incentive preview */
@@ -321,8 +396,11 @@ export type RailValues = {
   answered: { n: number; of: number } | null;
   sealedMiners: number | null;
   revealDrandRound: number | null;
-  /** set: some miner scored; none: no scoring miner, so no weights; pending: not revealed yet. */
-  weights: "set" | "none" | "pending";
+  /**
+   * set: the validator reported weights (miners[].weight sum > 0); computed: some miner scored, so
+   * weights follow, but nothing reports them set; none: no scoring miner; pending: not revealed yet.
+   */
+  weights: "set" | "computed" | "none" | "pending";
 };
 
 /** Live values for the 5-step rail: the round in progress if any, else the latest revealed one. */
@@ -350,6 +428,6 @@ export function railValues(sb: Scoreboard, clock: Clock): RailValues | null {
     answered: { n: r.labels.length - r.unavailable.length, of: r.labels.length },
     sealedMiners: Object.keys(r.sealed_sha256).length,
     revealDrandRound: r.reveal_drand_round,
-    weights: r.miners.some((m) => m.score > 0) ? "set" : "none",
+    weights: weightsReported(r) ? "set" : r.miners.some((m) => m.score > 0) ? "computed" : "none",
   };
 }

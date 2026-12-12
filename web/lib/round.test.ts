@@ -13,6 +13,7 @@ import {
   sealedTimeline,
   truthOf,
   verifyCommand,
+  sybilsCollapsible,
 } from "./round";
 import { drandRoundTimeMs } from "./drand";
 
@@ -113,16 +114,31 @@ describe("formatParams", () => {
 });
 
 describe("timeline", () => {
-  it("revealed: committed, probing, sealed, revealed (drand + time), weights (inferred)", () => {
+  it("revealed: committed, probing, sealed, revealed (drand + time), weights computed (inferred, hollow)", () => {
     const steps = revealedTimeline(round);
     expect(steps.map((s) => s.key)).toEqual(["committed", "probing", "sealed", "revealed", "weights"]);
-    expect(steps.every((s) => s.state === "done")).toBe(true);
+    expect(steps.slice(0, 4).every((s) => s.state === "done")).toBe(true);
     expect(steps[0].detail).toBe(`block ${round.plan_commit_block}`);
     expect(steps[1].detail).toBe("18 of 20 endpoints answered");
     expect(steps[2].detail).toBe(`${Object.keys(round.sealed_sha256).length} sealed verdicts`);
     expect(steps[3].detail).toBe(`drand round ${round.reveal_drand_round}`);
     expect(steps[3].atMs).toBe(drandRoundTimeMs(round.reveal_drand_round));
-    expect(steps[4]).toMatchObject({ inferred: true, detail: "from round scores above 0" });
+    expect(steps[4]).toMatchObject({
+      state: "inferred",
+      title: "Weights computed",
+      inferred: true,
+      detail: "from round scores above 0 · not read from the chain",
+    });
+  });
+
+  it("weights set (solid ✓) only when the round document's miners[].weight sum above 0", () => {
+    const r = clone(round);
+    r.miners.forEach((m, i) => (m.weight = i === 0 ? 0.6 : 0.05));
+    expect(revealedTimeline(r)[4]).toMatchObject({ state: "done", title: "Weights set (validator-reported)" });
+    expect(revealedTimeline(r)[4].inferred).toBeFalsy();
+    const z = clone(round);
+    z.miners.forEach((m) => (m.weight = 0));
+    expect(revealedTimeline(z)[4]).toMatchObject({ state: "inferred", title: "Weights computed" });
   });
 
   it("revealed with no scoring miner: no weights", () => {
@@ -179,6 +195,20 @@ describe("costFigures", () => {
       perVerdict: round.cost_usd / Object.keys(round.real_target_verdicts).length,
       queried: round.miners.length,
       scored: round.miners.filter((m) => m.score > 0).length,
+      // round 1: one real target (streamlake) was unavailable, so 4 verdicts of 5 targets
+      targetsUnavailable: 1,
     });
+  });
+});
+
+describe("matrix: Sybil columns collapse below md only when their answers are identical", () => {
+  it("the live round's five Sybils sent one vector", () => {
+    expect(sybilsCollapsible(revealedMatrix(round))).toBe(true);
+  });
+  it("any differing answer keeps every column", () => {
+    const r = clone(round);
+    const sybil = r.miners.find((m) => m.kind === "sybil")!;
+    sybil.verdicts["ep-03"] = 0.99;
+    expect(sybilsCollapsible(revealedMatrix(r))).toBe(false);
   });
 });

@@ -65,11 +65,29 @@ describe("/rounds/[id]: live data path", () => {
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Round 1");
     expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Verify plan hash" })).toBeTruthy();
-    expect(screen.getByRole("list", { name: /round timeline/i }).textContent).toMatch(/Committed.*block 16505.*Probing.*Sealed.*Revealed.*Weights set/);
+    // M1 + C2: round 1's document carries no miner weights, so the last step is an inference, said as one
+    const timeline = screen.getByRole("list", { name: /round timeline/i }).textContent;
+    expect(timeline).toMatch(/Committed.*block 16505.*Probing.*Sealed.*Revealed.*Weights computed/);
+    expect(timeline).not.toContain("Weights set");
     expect(screen.getByRole("table", { name: /round 1/i })).toBeTruthy();
     const cost = screen.getByRole("region", { name: "Round cost" });
     expect(cost.textContent).toContain("$0.0245");
-    expect(cost.textContent).toContain("$0.006129");
+    expect(cost.textContent).toContain("$0.0061");
+    expect(cost.textContent).toContain("= $0.006129");
+    expect(cost.textContent).toContain("real-provider endpoints checked (1 unavailable)");
+    // M3 + counts: the lede is a fraction and says what was unavailable
+    const lede = screen.getByRole("heading", { level: 1 }).closest("header")!.textContent;
+    expect(lede).toMatch(/real targets \(1 unavailable\), 5 known-clean controls \(1 unavailable\)/);
+    expect(lede).toContain("caught 9/10 plants at 0% false accusations");
+    // B2: the fp4 control, computed from the plan, links the scoreboard's known-truth check
+    const notice = screen.getByTestId("control-notice");
+    expect(notice.textContent).toContain("Round 1 drew nebius/fp4 (fp4) as a control.");
+    expect(within(notice).getByRole("link", { name: "on the scoreboard" }).getAttribute("href")).toBe("/#known-truth");
+    // M12 + C5: the CLI is staged and read-only; the one copy action is the runnable curl check
+    expect(document.querySelector("[data-staged]")!.textContent).toContain("quantsnare verify --round 1");
+    const copyVerify = screen.getByRole("button", { name: "Copy verify command" });
+    expect(copyVerify.closest("div.rounded-panel")!.textContent).toContain("curl -s https://quantsnare.vercel.app/data/rounds/1.json");
+    expect(screen.queryByText("FIXTURE · synthetic data")).toBeNull();
     expect(container.textContent).toContain("Built with Claude Code");
     // one index read and one round read, nothing else
     expect(urls().sort()).toEqual(["index.json", "rounds/1.json"]);
@@ -118,6 +136,9 @@ describe("/rounds/[id]: every state (dev fixtures)", () => {
     expect(screen.getByText(/exact plan bytes the validator published/i)).toBeTruthy();
     expect(screen.getAllByRole("link", { name: /on taostats/i })[0].getAttribute("href")).toMatch(/^https:\/\/test\.taostats\.io\/block\/\d+$/);
     expect(screen.getAllByText("withheld family")).toHaveLength(1);
+    expect(screen.getByText("FIXTURE · synthetic data")).toBeTruthy();
+    // computed per round, never hard-coded to round 1: the fixture's round 3 also drew nebius/fp4
+    expect(screen.getByTestId("control-notice").textContent).toContain("Round 3 drew nebius/fp4 (fp4) as a control.");
   });
 
   it("sealed: header, timeline and countdown; the matrix is sealed; Verify waits for the reveal", async () => {
@@ -134,6 +155,8 @@ describe("/rounds/[id]: every state (dev fixtures)", () => {
   it("stale sealed round: the reveal is marked as missed, never pending", async () => {
     const { container } = await renderState("4", "stale");
     expect(container.textContent).toMatch(/didn.t reveal/);
+    expect(screen.getByText("This round never revealed, so the plan was never published. Nothing to verify.")).toBeTruthy();
+    expect(screen.queryByText(/available after reveal/i)).toBeNull();
   });
 
   it.each([
@@ -146,7 +169,9 @@ describe("/rounds/[id]: every state (dev fixtures)", () => {
     expect(screen.getByRole("heading", { level: 1 }).textContent).toMatch(title);
     expect(screen.getByRole("link", { name: /scoreboard/i }).getAttribute("href")).toBe("/");
     expect(screen.getByRole("link", { name: /latest revealed round/i }).getAttribute("href")).toMatch(/^\/rounds\/\d+$/);
+    expect(screen.getByRole("link", { name: /latest revealed round/i }).className).toContain("bg-accent");
     expect(screen.queryByRole("button", { name: "Verify plan hash" })).toBeNull();
+    expect(document.body.textContent).not.toMatch(/paused_credit/i);
   });
 
   it("tampered fixture: what is shown is the published plan_canonical", async () => {

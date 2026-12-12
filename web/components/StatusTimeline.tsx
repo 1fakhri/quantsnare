@@ -6,6 +6,7 @@ import { LiveDot } from "./LiveDot";
 
 const STATE_TEXT: Record<StepState, string> = {
   done: "done",
+  inferred: "computed, not read from the chain",
   current: "in progress",
   pending: "pending",
   failed: "didn't happen",
@@ -13,8 +14,10 @@ const STATE_TEXT: Record<StepState, string> = {
 };
 
 /**
- * Committed → Probing → Sealed → Revealed → Weights set, as a vertical stepper. Block numbers link
- * to the explorer on testnet only; "Weights set" is inferred from the round's scores and says so.
+ * Committed → Probing → Sealed → Revealed → Weights, as a vertical stepper. Block numbers link
+ * to the explorer on testnet only. An inferred step ("Weights computed", from round scores) gets a
+ * hollow dashed node, never the solid ✓ of a step that happened (UI gate 1, M1 + C2); the ✓ "Weights
+ * set (validator-reported)" needs the round document's miner weights to sum above 0.
  */
 export function StatusTimeline({ steps, network }: { steps: TimelineStep[]; network: string }) {
   return (
@@ -83,29 +86,31 @@ function Node({ state }: { state: StepState }) {
   switch (state) {
     case "done":
       return (
-        <span aria-hidden className={cn(base, "border-fg-3 bg-surface-2 text-fg-1")}>
+        <span aria-hidden data-node="done" className={cn(base, "border-fg-3 bg-surface-2 text-fg-1")}>
           <Check weight="bold" className="size-3.5" />
         </span>
       );
+    case "inferred":
+      return <span aria-hidden data-node="inferred" className={cn(base, "border-dashed border-fg-3 bg-surface-1")} />;
     case "current":
       return (
-        <span aria-hidden className={cn(base, "border-accent bg-surface-1")}>
+        <span aria-hidden data-node="current" className={cn(base, "border-accent bg-surface-1")}>
           <LiveDot />
         </span>
       );
     case "failed":
       return (
-        <span aria-hidden className={cn(base, "border-flagged/60 bg-flagged-tint text-flagged")}>
+        <span aria-hidden data-node="failed" className={cn(base, "border-flagged/60 bg-flagged-tint text-flagged")}>
           <X weight="bold" className="size-3.5" />
         </span>
       );
     case "skipped":
       return (
-        <span aria-hidden className={cn(base, "border-line-strong bg-surface-1 text-fg-3")}>
+        <span aria-hidden data-node="skipped" className={cn(base, "border-line-strong bg-surface-1 text-fg-3")}>
           <Minus weight="bold" className="size-3.5" />
         </span>
       );
     default:
-      return <span aria-hidden className={cn(base, "hatch border-line-strong")} />;
+      return <span aria-hidden data-node="pending" className={cn(base, "hatch border-line-strong")} />;
   }
 }

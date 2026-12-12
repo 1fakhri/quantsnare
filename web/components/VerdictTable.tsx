@@ -17,11 +17,16 @@ type VerdictTableProps = {
   /** The round the signed list was produced in. */
   roundId: number | null;
   validatorSs58: string | null;
+  /** The signed list is from an older round than the latest revealed one: say so above the table. */
+  fromNote?: string | null;
 };
 
 const TH = "eyebrow px-5 py-3 text-left font-normal";
 /* Below md every row is a stacked card: cells become label/value lines. */
 const TD = "px-5 py-3.5 align-middle max-md:flex max-md:items-center max-md:justify-between max-md:gap-4 max-md:px-0 max-md:py-1.5";
+/** M2: the denominator is every miner queried, the same count the rail and the round page show. */
+const AGREEMENT_TITLE =
+  "Miners whose own P(degraded) lands in the same band (flagged / uncertain / clean) as this verdict, of every miner queried that round";
 const CellLabel = ({ children }: { children: React.ReactNode }) => (
   <span className="eyebrow md:hidden">{children}</span>
 );
@@ -30,7 +35,7 @@ const CellLabel = ({ children }: { children: React.ReactNode }) => (
  * The signed buyer list (verdicts/latest.json). Statuses are the signed ones. Expanding a row
  * shows each miner's P for that target in the round (no probe excerpts: they aren't published).
  */
-export function VerdictTable({ rows, roundId, validatorSs58 }: VerdictTableProps) {
+export function VerdictTable({ rows, roundId, validatorSs58, fromNote = null }: VerdictTableProps) {
   const uid = useId();
   const [open, setOpen] = useState<Set<string>>(new Set());
   const toggle = (slug: string) =>
@@ -57,6 +62,11 @@ export function VerdictTable({ rows, roundId, validatorSs58 }: VerdictTableProps
 
   return (
     <div>
+      {fromNote && (
+        <p data-testid="verdicts-from" className="mb-3 font-mono text-label text-fg-3">
+          {fromNote}
+        </p>
+      )}
       <div className="overflow-hidden rounded-panel border border-line bg-surface-1">
         <table className="w-full border-collapse text-meta max-md:block">
           <caption className="sr-only">
@@ -74,7 +84,7 @@ export function VerdictTable({ rows, roundId, validatorSs58 }: VerdictTableProps
               <th scope="col" className={TH}>
                 P(degraded)
               </th>
-              <th scope="col" className={TH}>
+              <th scope="col" className={TH} title={AGREEMENT_TITLE}>
                 Agreement
               </th>
               <th scope="col" className={cn(TH, "text-right")}>
@@ -127,9 +137,10 @@ export function VerdictTable({ rows, roundId, validatorSs58 }: VerdictTableProps
                     <td className={cn(TD, "text-fg-2")}>
                       <CellLabel>Agreement</CellLabel>
                       {r.agreement ? (
-                        <span className="whitespace-nowrap" title="Scoring miners (round score > 0) that gave a P for this endpoint">
+                        <span className="whitespace-nowrap" title={AGREEMENT_TITLE}>
                           <span className="font-mono tabular-nums text-fg-1">{r.agreement.n}</span> of{" "}
-                          <span className="font-mono tabular-nums">{r.agreement.of}</span> miners
+                          <span className="font-mono tabular-nums">{r.agreement.of}</span> agree{" "}
+                          <span className="text-fg-3">({r.status})</span>
                         </span>
                       ) : (
                         "—"

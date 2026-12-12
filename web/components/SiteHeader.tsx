@@ -32,6 +32,15 @@ export function SiteHeader({ badge, meta, current }: { badge?: ReactNode; meta?:
   );
 }
 
+/** Every dev fixture render carries this, so a capture never passes synthetic numbers off as real. */
+export function FixtureBadge() {
+  return (
+    <span className="inline-flex h-7 items-center rounded-pill border border-dashed border-fg-3 px-3 font-mono text-label tracking-[0.08em] text-fg-2">
+      FIXTURE · synthetic data
+    </span>
+  );
+}
+
 export function LocalChainBadge() {
   return (
     <span className="inline-flex h-7 items-center rounded-pill border border-line-strong bg-surface-2 px-3 font-mono text-label tracking-[0.08em] text-fg-1">

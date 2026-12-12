@@ -17,6 +17,15 @@ export function usd(n: number): string {
   return `$${n.toFixed(2)}`;
 }
 
+/**
+ * A headline money figure: 2 significant digits under $0.01 ($0.0061), else as usd(). Six decimals is
+ * precision theatre in a headline; the exact figure goes in the footnote (usd()).
+ */
+export function usdCompact(n: number): string {
+  if (n > 0 && n < 0.01) return `$${trim(n.toPrecision(2))}`;
+  return usd(n);
+}
+
 /** Compact relative time: "just now", "5 min ago", "3 h ago", "3 d ago"; "—" for an unparseable time. */
 export function relTime(iso: string, nowMs: number): string {
   const t = Date.parse(iso);
@@ -61,4 +70,17 @@ export function formatP(p: number, status: "flagged" | "clean" | "uncertain" = s
   const rank = { clean: 0, uncertain: 1, flagged: 2 } as const;
   if (rank[statusOf(p)] > rank[status]) return status === "clean" ? `≤${CLEAN_P.toFixed(4)}` : `<${FLAG_P.toFixed(4)}`;
   return status === "flagged" ? `≥${FLAG_P.toFixed(4)}` : `>${CLEAN_P.toFixed(4)}`;
+}
+
+/**
+ * When formatP needs more than 2 decimals (0.599), the threshold it sits beside ("< 0.6"), so a
+ * 3-decimal value among 2-decimal ones reads as deliberate. null for an ordinary value.
+ */
+export function thresholdNote(p: number, status: "flagged" | "clean" | "uncertain" = statusOf(p)): string | null {
+  const s = formatP(p, status);
+  const decimals = /\.(\d+)$/.exec(s)?.[1].length ?? 0;
+  if (decimals <= 2) return null;
+  if (status === "flagged") return `≥ ${FLAG_P}`;
+  if (status === "clean") return `≤ ${CLEAN_P}`;
+  return p >= (FLAG_P + CLEAN_P) / 2 ? `< ${FLAG_P}` : `> ${CLEAN_P}`;
 }

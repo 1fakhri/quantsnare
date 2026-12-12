@@ -2,7 +2,7 @@
  * Pure derivations for the round view (/rounds/[id], Task 13 rulings). Server-side, except the
  * timeline's time-dependent state, which takes `nowMs` from the caller.
  */
-import { costPerVerdict, networkVerdicts, REVEAL_GRACE_MS, type Role } from "./board";
+import { costPerVerdict, networkVerdicts, REVEAL_GRACE_MS, weightsReported, type Role } from "./board";
 import { drandRoundTimeMs } from "./drand";
 import type { RevealedRound, SealedEntry, VerdictStatus } from "./schema";
 import { isLocalNetwork, KIND_LABEL, statusOf } from "./status";
@@ -107,6 +107,25 @@ export function revealedMatrix(round: RevealedRound): RevealedMatrix {
   return { roundId: round.id, groups, rows };
 }
 
+/**
+ * The Sybil group can show as one "Sybil ×5" column (below md) only when every Sybil hotkey sent
+ * the same answer for every endpoint; otherwise each keeps its column.
+ */
+export function sybilsCollapsible(m: RevealedMatrix): boolean {
+  let start = 0;
+  for (const g of m.groups) {
+    if (g.kind === "sybil") {
+      if (g.columns.length < 2) return false;
+      return m.rows.every((r) => {
+        const ps = r.cells.slice(start, start + g.columns.length).map((c) => c.p);
+        return ps.every((p) => p === ps[0]);
+      });
+    }
+    start += g.columns.length;
+  }
+  return false;
+}
+
 /** Before the reveal: the labels and the hotkeys that sealed a verdict vector, nothing else. */
 export function sealedMatrix(labels: string[], sealedSha256: Record<string, string> | undefined): SealedMatrix {
   return { labels: [...labels].sort(), hotkeys: Object.keys(sealedSha256 ?? {}).sort() };
@@ -114,7 +133,8 @@ export function sealedMatrix(labels: string[], sealedSha256: Record<string, stri
 
 /* ------------------------------------------------------------------ timeline */
 
-export type StepState = "done" | "current" | "pending" | "failed" | "skipped";
+/** inferred: derived, not reported (a hollow, dashed node, never a solid ✓). */
+export type StepState = "done" | "inferred" | "current" | "pending" | "failed" | "skipped";
 export type TimelineStep = {
   key: "committed" | "probing" | "sealed" | "revealed" | "weights";
   title: string;
@@ -128,7 +148,7 @@ export type TimelineStep = {
   inferred?: boolean;
 };
 
-const TITLES = { committed: "Committed", probing: "Probing", sealed: "Sealed", revealed: "Revealed", weights: "Weights set" } as const;
+const TITLES = { committed: "Committed", probing: "Probing", sealed: "Sealed", revealed: "Revealed", weights: "Weights" } as const;
 const sealedCount = (s: Record<string, string> | undefined) => {
   const n = Object.keys(s ?? {}).length;
   return `${n} sealed verdict${n === 1 ? "" : "s"}`;
@@ -142,9 +162,11 @@ export function revealedTimeline(round: RevealedRound): TimelineStep[] {
     { key: "probing", title: TITLES.probing, state: "done", detail: `${n - round.unavailable.length} of ${n} endpoints answered` },
     { key: "sealed", title: TITLES.sealed, state: "done", detail: sealedCount(round.sealed_sha256) },
     { key: "revealed", title: TITLES.revealed, state: "done", detail: `drand round ${round.reveal_drand_round}`, atMs: drandRoundTimeMs(round.reveal_drand_round) },
-    scoring
-      ? { key: "weights", title: TITLES.weights, state: "done", detail: "from round scores above 0", inferred: true }
-      : { key: "weights", title: TITLES.weights, state: "skipped", detail: "no scoring miner, so no weights", inferred: true },
+    weightsReported(round)
+      ? { key: "weights", title: "Weights set (validator-reported)", state: "done", detail: "from the round document's miner weights" }
+      : scoring
+        ? { key: "weights", title: "Weights computed", state: "inferred", detail: "from round scores above 0 · not read from the chain", inferred: true }
+        : { key: "weights", title: TITLES.weights, state: "skipped", detail: "no scoring miner, so no weights", inferred: true },
   ];
 }
 
@@ -202,7 +224,15 @@ export const verifyCommand = (roundId: number, validatorSs58: string) =>
 
 /* ------------------------------------------------------------------ cost */
 
-export type CostFigures = { usd: number; verdicts: number; perVerdict: number | null; queried: number; scored: number };
+export type CostFigures = {
+  usd: number;
+  verdicts: number;
+  perVerdict: number | null;
+  queried: number;
+  scored: number;
+  /** Real targets planned but unavailable this round (no verdict from them). */
+  targetsUnavailable: number;
+};
 
 /** $ per verdict uses the scoreboard's formula: cost over real-provider verdicts. */
 export function costFigures(round: RevealedRound): CostFigures {
@@ -212,5 +242,6 @@ export function costFigures(round: RevealedRound): CostFigures {
     perVerdict: costPerVerdict(round),
     queried: round.miners.length,
     scored: round.miners.filter((m) => m.score > 0).length,
+    targetsUnavailable: round.plan.endpoints.filter((e) => e.role === "target" && round.unavailable.includes(e.label)).length,
   };
 }

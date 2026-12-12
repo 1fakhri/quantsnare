@@ -5,6 +5,7 @@ import indexFixture from "@/lib/fixtures/index.json";
 import roundFixture from "@/lib/fixtures/round-1-revealed.json";
 import verdictsFixture from "@/lib/fixtures/verdicts-latest.json";
 import { FeedUnavailableError } from "@/lib/data";
+import { LAST_HERO_KEY } from "@/components/LastHero";
 import FeedError from "./error";
 import Loading from "./loading";
 import Home from "./page";
@@ -63,9 +64,28 @@ describe("Home: live data path", () => {
     const { container } = await renderHome();
     expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
     expect(container.textContent).toContain("qwen/qwen3.8-27b · 20 endpoints per round · local chain netuid 2");
-    expect(screen.getByText("90%")).toBeTruthy();
-    expect(screen.getByText("$0.006129")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Copy OpenRouter ignore list/ })).toBeTruthy();
+    // M3: a fraction for small n, in round 1; $ per verdict at 2 significant digits, exact in the footnote
+    expect(screen.getByTestId("hero-fraction").textContent).toBe("9/10");
+    expect(container.textContent).toContain("planted faults caught");
+    expect(screen.getByText("$0.0061")).toBeTruthy();
+    expect(container.textContent).toContain("= $0.006129");
+    expect(container.textContent).toContain("4 known-clean controls (1 unavailable)");
+    // B1: round 1's signed list is empty, so the copy button says so and isn't the primary
+    expect(screen.getByTestId("hero-buyer-list").textContent).toBe(
+      "Buyer list, round 1: empty. No real provider flagged among the 4 checked.",
+    );
+    const copy = screen.getByRole("button", { name: "Ignore list is empty: no real provider flagged in round 1" });
+    expect(copy.className).not.toContain("bg-accent");
+    expect(screen.getByText("OpenRouter request · provider (empty list)")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Verify it yourself →" }).className).toContain("bg-accent");
+    expect(screen.getByTestId("list-note").textContent).toContain("Closest call: alibaba P = 0.55 (uncertain; lists add ≥ 0.6)");
+    expect(screen.queryByText(/New here\?/)).toBeNull();
+    // B2: the fp4 control is named, computed from the plan
+    expect(screen.getByTestId("control-notice").textContent).toBe(
+      "Round 1 drew nebius/fp4 (fp4) as a control. That contradicts the known-truth check below; controls are fp16/fp8 only from the next round. Its false-accusation figure counts those as clean.",
+    );
+    // production never wears the FIXTURE badge
+    expect(screen.queryByText("FIXTURE · synthetic data")).toBeNull();
     expect(screen.getByText(/^ep-04: darkbloom\/fp4/).closest("li")).toBeTruthy();
     expect(screen.getByRole("table", { name: /real provider/i }).textContent).toContain("nebius/fp4");
     // known-truth check from the same round: nebius/fp4 is uncertain, so "not flagged ✗"
@@ -82,7 +102,7 @@ describe("Home: live data path", () => {
     const { container } = await renderHome("empty");
     expect(fetchMock).toHaveBeenCalled();
     expect(container.textContent).not.toContain("No verdicts yet");
-    expect(screen.getByText("90%")).toBeTruthy();
+    expect(screen.getByTestId("hero-fraction").textContent).toBe("9/10");
   });
 
   it("fixtures stay unreachable on Vercel even with QS_FIXTURES=1", async () => {
@@ -100,8 +120,14 @@ describe("Home: every state (dev fixtures)", () => {
     const { container } = await renderState("revealed");
     expect(screen.queryByText("LOCAL CHAIN · testnet pending")).toBeNull();
     expect(container.textContent).toContain("testnet netuid");
-    expect(container.textContent).toMatch(/over 3 rounds/);
+    expect(screen.getByTestId("hero-pooled").textContent).toMatch(/^Over 3 rounds: \d+\/\d+ caught at/);
     expect(container.textContent).toContain('"darkbloom/fp4"');
+    // a non-empty list: Copy is the one primary, Verify a ghost
+    expect(screen.getByRole("button", { name: "Copy OpenRouter ignore list" }).className).toContain("bg-accent");
+    expect(screen.getByRole("link", { name: "Verify it yourself →" }).className).not.toContain("bg-accent");
+    expect(screen.getByTestId("hero-buyer-list").textContent).toContain("ignore darkbloom/fp4");
+    // every fixture render says it is synthetic
+    expect(screen.getByText("FIXTURE · synthetic data")).toBeTruthy();
     expect(container.textContent).toMatch(/darkbloom\/fp4 declares fp4.*→ flagged ✓/);
     expect(container.textContent).toContain("Incentive by round");
     expect(fetchMock).not.toHaveBeenCalled();
@@ -121,7 +147,8 @@ describe("Home: every state (dev fixtures)", () => {
   it("paused_credit: the banner text", async () => {
     await renderState("paused");
     expect(screen.getByRole("status").textContent).toContain("Rounds are paused: the audit credit ran out.");
-    expect(document.body.textContent).toContain("Round 4 · paused (audit credit)");
+    // M14: the pill names the round on screen; the paused one gets its own chip and an inline note
+    expect(document.body.textContent).toContain("Round 4 paused before reveal. Showing round 3.");
     expect(document.body.textContent).not.toContain("did not complete");
     expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
   });
@@ -156,6 +183,10 @@ describe("Home: every state (dev fixtures)", () => {
     const { container } = await renderState("no-valid");
     expect(container.textContent).toContain("Round 4 opened no valid verdicts");
     expect(container.textContent).not.toMatch(/\b0% caught/);
+    // the real-provider table keeps round 3's full rows, captioned
+    expect(screen.getByTestId("verdicts-from").textContent).toContain("From round 3");
+    const firstRow = screen.getByRole("table", { name: /real provider/i }).querySelector("tbody tr")!;
+    expect(firstRow.textContent).toMatch(/of 9 agree/);
   });
 
   it("no declared-fp4 target in the last 5 rounds: the known-truth empty state", async () => {
@@ -187,9 +218,39 @@ describe("error and loading boundaries", () => {
     expect(screen.getByRole("heading", { level: 1 })).toBeTruthy();
   });
 
+  it("error.tsx (M15): no stray bar; Verify is the primary, Retry a ghost; the static rail and footer stay", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    localStorage.removeItem(LAST_HERO_KEY);
+    const { container } = render(<FeedError error={new Error("x")} retry={() => {}} />);
+    expect(container.textContent).not.toContain("—");
+    expect(screen.getByRole("link", { name: "Verify it yourself →" }).className).toContain("bg-accent");
+    expect(screen.getByRole("button", { name: /retry/i }).className).not.toContain("bg-accent");
+    expect(screen.getByTestId("no-cached-hero").textContent).toContain("No cached round");
+    expect(screen.getByRole("heading", { name: "How it works" })).toBeTruthy();
+    expect(container.querySelector("footer")).toBeTruthy();
+  });
+
+  it("error.tsx (M15): shows the last hero this browser saw, labelled as a cached copy", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    localStorage.setItem(
+      LAST_HERO_KEY,
+      JSON.stringify({ roundId: 1, caught: 9, nPlants: 10, falseAccusationPct: 0, savedAtMs: Date.now() - 3 * 3600_000, fixture: false }),
+    );
+    render(<FeedError error={new Error("x")} retry={() => {}} />);
+    const cached = screen.getByTestId("cached-hero");
+    expect(cached.textContent).toContain("9/10");
+    expect(cached.textContent).toContain("planted faults caught in round 1 at 0% false accusations");
+    expect(cached.textContent).toMatch(/cached in this browser.*3 h ago/i);
+    expect(screen.getByRole("link", { name: /in round 1/ }).getAttribute("href")).toBe("/rounds/1");
+    localStorage.removeItem(LAST_HERO_KEY);
+  });
+
   it("loading.tsx: skeletons shaped like the hero, the 20-tile strip and table rows", () => {
     const { container } = render(<Loading />);
     expect(screen.getByRole("status").textContent).toContain("Loading");
+    // the static parts render; only the data is skeletoned
+    expect(screen.getByRole("link", { name: /quantsnare/i })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Which endpoints are really serving Qwen3.8-27B?");
     expect(container.querySelectorAll("[data-skeleton='tile']")).toHaveLength(20);
     expect(container.querySelectorAll("[data-skeleton='row']").length).toBeGreaterThanOrEqual(4);
   });

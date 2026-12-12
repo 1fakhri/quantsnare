@@ -7,13 +7,27 @@ import { pct } from "@/lib/format";
 
 const SEEN_KEY = "qs:countup-seen";
 
+/** pct: "90%"; count: a whole number (the hero fraction's numerator). */
+type Kind = "pct" | "count";
+const show = (v: number, kind: Kind) => (kind === "count" ? String(Math.round(v)) : pct(v));
+
 /**
- * A percentage that counts up (600 ms), gated like the reveal flip: only within 15 min of the
- * round's reveal (re-checked on the visitor's clock), once per browser, never under reduced motion.
+ * A number that counts up (600 ms), gated like the reveal flip: only within 15 min of the round's
+ * reveal (re-checked on the visitor's clock), once per browser, never under reduced motion.
  * Otherwise it is just the final value, so an old round never flashes 90% -> 0% -> 90%. The server
  * render carries the final value (correct without JS).
  */
-export function CountUp({ value, revealedAtMs = null, className }: { value: number; revealedAtMs?: number | null; className?: string }) {
+export function CountUp({
+  value,
+  revealedAtMs = null,
+  kind = "pct",
+  className,
+}: {
+  value: number;
+  revealedAtMs?: number | null;
+  kind?: Kind;
+  className?: string;
+}) {
   const ref = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
@@ -29,10 +43,10 @@ export function CountUp({ value, revealedAtMs = null, className }: { value: numb
       duration: 0.6,
       ease: [0.16, 1, 0.3, 1],
       onUpdate: (v) => {
-        el.textContent = pct(v);
+        el.textContent = show(v, kind);
       },
       onComplete: () => {
-        el.textContent = pct(value);
+        el.textContent = show(value, kind);
         // marked seen only once it finished: StrictMode's mount-unmount-mount never freezes it
         try {
           localStorage.setItem(SEEN_KEY, String(revealedAtMs));
@@ -43,13 +57,13 @@ export function CountUp({ value, revealedAtMs = null, className }: { value: numb
     });
     return () => {
       controls.stop();
-      el.textContent = pct(value);
+      el.textContent = show(value, kind);
     };
-  }, [value, revealedAtMs]);
+  }, [value, revealedAtMs, kind]);
 
   return (
     <span ref={ref} className={className}>
-      {pct(value)}
+      {show(value, kind)}
     </span>
   );
 }

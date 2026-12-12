@@ -11,7 +11,7 @@ const rows: VerdictRow[] = [
     p: 0.71,
     status: "flagged",
     declared: "unknown",
-    agreement: { n: 6, of: 6 },
+    agreement: { n: 1, of: 9 },
     auditedAt: AUDITED,
     miners: [
       { kind: "reference", hotkey: "5DDEhS4UpNtGcpQCC6Ae1uHibzeAahhX6fwHkducoP1gVTqc", p: 0.74, score: 0.743154 },
@@ -39,7 +39,10 @@ describe("VerdictTable", () => {
     render(<VerdictTable rows={rows} roundId={3} validatorSs58={null} />);
     const row = screen.getByText("alibaba").closest("tr")!;
     expect(row.textContent).toContain("unknown");
-    expect(row.textContent).toContain("6 of 6");
+    // M2: of every miner queried (the count shown elsewhere), with the row's status word beside it
+    expect(row.textContent).toContain("1 of 9 agree (flagged)");
+    expect(screen.getByText("nebius/fp4").closest("tr")!.textContent).toContain("6 of 6 agree (uncertain)");
+    expect(screen.getByRole("columnheader", { name: /Agreement/ }).getAttribute("title")).toMatch(/of every miner queried/);
     const when = within(row).getByText("3 h ago");
     expect(when.closest("[title]")?.getAttribute("title")).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/);
   });
@@ -77,6 +80,11 @@ describe("VerdictTable", () => {
     const link = screen.getByRole("link", { name: /verify/i });
     expect(link.getAttribute("href")).toBe("/judge");
     expect(link.closest("p")?.textContent).toContain("Signed by validator 5DRtzz…5Qm");
+  });
+
+  it("names the round a signed list is from when it isn't the latest revealed one", () => {
+    render(<VerdictTable rows={rows} roundId={3} validatorSs58={null} fromNote="from round 3: round 4 opened no valid verdicts" />);
+    expect(screen.getByTestId("verdicts-from").textContent).toBe("from round 3: round 4 opened no valid verdicts");
   });
 
   it("has a composed empty state", () => {

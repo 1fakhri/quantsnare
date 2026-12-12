@@ -65,7 +65,7 @@ export function RoundClock({ clock, startedAt, stale, paused, linkRound = false,
       const passed = revealAtMs !== null && now !== null && now >= revealAtMs;
       text = (
         <>
-          {round(clock.roundId)} · verdicts sealed ·{" "}
+          {round(clock.roundId)} · <span className="max-sm:hidden">verdicts </span>sealed ·{" "}
           {passed ? (
             "revealing…"
           ) : revealAtMs === null ? (
@@ -74,7 +74,8 @@ export function RoundClock({ clock, startedAt, stale, paused, linkRound = false,
             <>
               <span className="sr-only">reveals at {hhmm(revealAtMs)}</span>
               <span aria-hidden>
-                reveals in <span className="tabular-nums text-fg-1">{now === null ? "--:--" : mmss(revealAtMs - now)}</span>
+                reveals <span className="max-sm:hidden">in </span>
+                <span className="tabular-nums text-fg-1">{now === null ? "--:--" : mmss(revealAtMs - now)}</span>
               </span>
             </>
           )}
@@ -115,7 +116,9 @@ export function RoundClock({ clock, startedAt, stale, paused, linkRound = false,
       )}
     >
       <LiveDot live={live} />
-      <span>{text}</span>
+      {/* the sealed countdown stays one line at 390, so the live dot never wraps away from its round
+          (UI gate 1 minor); other states may wrap (the pre-hydration "started <ISO time>" is long) */}
+      <span className={clock.kind === "sealed" ? "max-sm:whitespace-nowrap" : undefined}>{text}</span>
       {stale && (
         <span className="inline-flex items-center gap-1 text-fg-1">
           <Warning aria-hidden weight="regular" className="size-3.5 text-flagged" />
