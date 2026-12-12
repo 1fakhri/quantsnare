@@ -75,6 +75,11 @@ export const IndexSchema = z.object({
   rounds: z.array(IndexEntrySchema),
   /** incentive[kind]: chain incentive summed per miner kind, read one round late. */
   incentive: z.record(z.string(), z.array(IncentivePointSchema)),
+  /**
+   * The subnet's metagraph hotkeys at the latest seal or reveal (Task 15): the buyer API admits
+   * these callers. Absent on indexes written before the field existed (then only the demo hotkey).
+   */
+  registered_hotkeys: z.array(z.string()).optional(),
 });
 
 /* ---------------------------------------------------------------- rounds/<id>.json */

@@ -1,0 +1,35 @@
+{
+  "generated_by": "subnet/scripts/gen_btauth_fixture.py (bittensor.http_auth.sign, SDK 11.3.8)",
+  "demo_uri": "//QuantsnareJudgeDemo",
+  "demo_ss58": "5HStM5GogAMDavcNZFJfcDBNA2rEA6aQKfHenYqcBY4gkXWV",
+  "receiver_ss58": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm",
+  "now_ns": "1765000000123456789",
+  "cases": [
+    {
+      "method": "GET",
+      "path": "/api/v1/verdicts?model=qwen/qwen3.8-27b",
+      "body": "",
+      "headers": {
+        "X-Bittensor-Version": "1",
+        "X-Bittensor-Hotkey": "5HStM5GogAMDavcNZFJfcDBNA2rEA6aQKfHenYqcBY4gkXWV",
+        "X-Bittensor-Nonce": "1765000000123456789",
+        "X-Bittensor-Signature": "0xc2871ca0a3601272fee5e970db89ed07be850499fc1ca5191f61e104d374bb52bbde2889aa5bcee21340849c2dfdda2dd2af03cf53aa59b10a033f64c2a12080",
+        "X-Bittensor-Receiver": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm"
+      },
+      "payload": "btauth/1\nsr25519\nGET\n/api/v1/verdicts?model=qwen/qwen3.8-27b\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1765000000123456789\n5HStM5GogAMDavcNZFJfcDBNA2rEA6aQKfHenYqcBY4gkXWV\n5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm"
+    },
+    {
+      "method": "POST",
+      "path": "/probes",
+      "body": "{\"round_id\":7}",
+      "headers": {
+        "X-Bittensor-Version": "1",
+        "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+        "X-Bittensor-Nonce": "1765000000123456789",
+        "X-Bittensor-Signature": "0x723006935faead2da67fcb6eb0dff55563bae6cccb34579a0d03432b1488e11dee812e582d7afab89fb5f5b7021d6b0131eff3991ec68cca984df8f9cf6e0881",
+        "X-Bittensor-Receiver": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm"
+      },
+      "payload": "btauth/1\nsr25519\nPOST\n/probes\n28cf64828fd03f7487ee8ecae54aadcacaa32b7fb1af2c4757d07637c128082d\n1765000000123456789\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm"
+    }
+  ]
+}

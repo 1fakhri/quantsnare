@@ -48,6 +48,11 @@
  * 50 indexed revealed rounds a day), so the page adds at most ~10 reads a day and nothing beyond
  * the total. Failed, sealed and paused entries are never read.
  *
+ * Buyer API (Task 15, GET /api/v1/verdicts, dynamic per request): index.json (registered_hotkeys)
+ * and verdicts/latest.json through getApiView, both the shared "latest" data-cache entries above.
+ * A call never reads the store itself (the route test counts fetches and checks their cache
+ * options), so API traffic adds nothing to the budget; it is also rate-limited before any read.
+ *
  * Errors: a 404 is null; a malformed document is null plus a console warning; an unreachable store
  * (network error, 5xx) throws FeedUnavailableError, so ISR keeps serving the last good page and a
  * first render falls back to the error boundary instead of caching an error page.
@@ -252,6 +257,15 @@ export function makeFeed(read: DocReader) {
       : null;
   }
 
+  /**
+   * The buyer API's data: the index (for registered_hotkeys) and the signed list, both from the
+   * cached "latest" reads. Either may be null (missing or malformed).
+   */
+  async function getApiView(): Promise<{ index: PublicIndex | null; verdicts: SignedVerdictList | null }> {
+    const [index, verdicts] = await Promise.all([getIndex(), getSignedVerdicts()]);
+    return { index, verdicts };
+  }
+
   /** null when index.json does not exist yet (no round has been published) or is malformed. */
   async function getScoreboard(): Promise<Scoreboard | null> {
     const index = await getIndex();
@@ -340,6 +354,7 @@ export function makeFeed(read: DocReader) {
     getMinersView,
     getRevealedRound,
     findKnownTruth,
+    getApiView,
   };
 }
 
@@ -357,5 +372,6 @@ export const {
   getMinersView,
   getRevealedRound,
   findKnownTruth,
+  getApiView,
 } = blobFeed;
 

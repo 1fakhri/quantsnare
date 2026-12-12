@@ -1,7 +1,10 @@
 import type { ReactNode } from "react";
 
-/** Wordmark row. `badge` carries honest run-state disclosures (e.g. LOCAL CHAIN) and is never hidden. */
-export function SiteHeader({ badge, meta }: { badge?: ReactNode; meta?: ReactNode }) {
+/**
+ * Wordmark row plus the judge entry point (/judge). `badge` carries honest run-state disclosures
+ * (e.g. LOCAL CHAIN) and is never hidden. `current` marks the page the visitor is on.
+ */
+export function SiteHeader({ badge, meta, current }: { badge?: ReactNode; meta?: ReactNode; current?: "judge" }) {
   return (
     <header className="flex min-h-16 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b border-line py-3">
       <a href="/" className="flex items-center gap-2.5 rounded-control text-body font-semibold tracking-tight text-fg-1">
@@ -12,9 +15,18 @@ export function SiteHeader({ badge, meta }: { badge?: ReactNode; meta?: ReactNod
         </svg>
         quantsnare
       </a>
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         {badge}
         {meta && <span className="eyebrow">{meta}</span>}
+        <nav aria-label="Site">
+          <a
+            href="/judge"
+            aria-current={current === "judge" ? "page" : undefined}
+            className="-mx-1 inline-flex min-h-11 items-center rounded-control px-2 text-meta text-fg-2 underline-offset-[6px] hover:bg-surface-2 hover:text-fg-1 aria-[current=page]:text-fg-1 aria-[current=page]:underline aria-[current=page]:decoration-accent aria-[current=page]:decoration-2"
+          >
+            Verify in 60 s
+          </a>
+        </nav>
       </div>
     </header>
   );

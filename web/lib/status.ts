@@ -1,4 +1,4 @@
-import type { PublicIndex, PublicRound, Scoreboard, VerdictStatus } from "./schema";
+import type { PublicIndex, PublicRound, Scoreboard, VerdictPayload, VerdictStatus } from "./schema";
 
 /** Subnet thresholds (same as the validator's store.verdict_status). */
 export const FLAG_P = 0.6;
@@ -41,12 +41,13 @@ export function isLocalNetwork(network: string): boolean {
  * buyer skips only the degraded endpoint, not the provider's other quantizations.
  */
 export function ignoreListSnippet(sb: Scoreboard): string {
-  const flagged = new Set(
-    (sb.verdicts?.payload.verdicts ?? [])
-      .filter((v) => v.status === "flagged")
-      .map((v) => v.provider_slug),
-  );
-  return JSON.stringify({ provider: { ignore: [...flagged].sort() } }, null, 2);
+  return JSON.stringify({ provider: { ignore: ignoreSlugs(sb.verdicts?.payload ?? null) } }, null, 2);
+}
+
+/** The sorted, unique slugs the signed list marks `flagged` (its signed status, never `p`). */
+export function ignoreSlugs(payload: VerdictPayload | null): string[] {
+  const flagged = new Set((payload?.verdicts ?? []).filter((v) => v.status === "flagged").map((v) => v.provider_slug));
+  return [...flagged].sort();
 }
 
 /** Fixed miner-kind order; it also fixes each kind's data-palette slot (design direction). */
