@@ -16,6 +16,8 @@ type RoundClockProps = {
   stale: boolean;
   /** Rounds are paused (audit credit): never pulse. */
   paused: boolean;
+  /** "Round N" links to the round view (on the scoreboard; not on the round page itself). */
+  linkRound?: boolean;
   className?: string;
 };
 
@@ -30,7 +32,7 @@ const hhmm = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
  * this only counts down to the drand reveal and switches to "revealing…" once it passes. It never
  * fetches: the next server render (revalidation after the reveal ping) brings the revealed round.
  */
-export function RoundClock({ clock, startedAt, stale, paused, className }: RoundClockProps) {
+export function RoundClock({ clock, startedAt, stale, paused, linkRound = false, className }: RoundClockProps) {
   const revealAtMs = clock.kind === "sealed" ? clock.revealAtMs : null;
   const [now, setNow] = useState<number | null>(null);
 
@@ -42,6 +44,18 @@ export function RoundClock({ clock, startedAt, stale, paused, className }: Round
   }, [revealAtMs]);
 
   const live = clock.kind === "sealed" && !paused;
+  const round = (id: number) =>
+    linkRound ? (
+      <a
+        href={`/rounds/${id}`}
+        data-link="clock"
+        className="-my-3.5 inline-flex min-h-11 items-center rounded-control text-fg-1 underline decoration-line-strong underline-offset-4 hover:decoration-fg-2"
+      >
+        Round {id}
+      </a>
+    ) : (
+      <>Round {id}</>
+    );
   let text: React.ReactNode;
   switch (clock.kind) {
     case "none":
@@ -51,7 +65,7 @@ export function RoundClock({ clock, startedAt, stale, paused, className }: Round
       const passed = revealAtMs !== null && now !== null && now >= revealAtMs;
       text = (
         <>
-          Round {clock.roundId} · verdicts sealed ·{" "}
+          {round(clock.roundId)} · verdicts sealed ·{" "}
           {passed ? (
             "revealing…"
           ) : revealAtMs === null ? (
@@ -71,7 +85,7 @@ export function RoundClock({ clock, startedAt, stale, paused, className }: Round
     case "revealed":
       text = (
         <>
-          Round {clock.roundId} · revealed
+          {round(clock.roundId)} · revealed
           {startedAt && (
             <>
               {" · started "}
@@ -82,13 +96,13 @@ export function RoundClock({ clock, startedAt, stale, paused, className }: Round
       );
       break;
     case "no_reveal":
-      text = <>Round {clock.roundId} · didn&apos;t reveal</>;
+      text = <>{round(clock.roundId)} · didn&apos;t reveal</>;
       break;
     case "did_not_complete":
-      text = <>Round {clock.roundId} · did not complete</>;
+      text = <>{round(clock.roundId)} · did not complete</>;
       break;
     case "paused":
-      text = <>Round {clock.roundId} · paused (audit credit)</>;
+      text = <>{round(clock.roundId)} · paused (audit credit)</>;
       break;
   }
 

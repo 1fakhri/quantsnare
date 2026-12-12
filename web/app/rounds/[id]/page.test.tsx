@@ -1,0 +1,163 @@
+// @vitest-environment jsdom
+import { render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import indexFixture from "@/lib/fixtures/index.json";
+import roundFixture from "@/lib/fixtures/round-1-revealed.json";
+import verdictsFixture from "@/lib/fixtures/verdicts-latest.json";
+import RoundPage, { generateStaticParams } from "./page";
+
+vi.mock("next/navigation", () => ({
+  notFound: () => {
+    throw new Error("NEXT_HTTP_ERROR_FALLBACK;404");
+  },
+}));
+
+const BASE = "https://store.public.blob.vercel-storage.com";
+let fetchMock: ReturnType<typeof vi.fn>;
+const urls = () => fetchMock.mock.calls.map((c) => String(c[0]).slice(BASE.length + 1));
+
+function serve(docs: Record<string, unknown>) {
+  fetchMock = vi.fn(async (url: string) => {
+    const path = String(url).slice(BASE.length + 1);
+    return path in docs
+      ? new Response(JSON.stringify(docs[path]), { status: 200 })
+      : new Response("not found", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+}
+
+const LIVE = { "index.json": indexFixture, "rounds/1.json": roundFixture, "verdicts/latest.json": verdictsFixture };
+
+async function renderRound(id: string, fixture?: string) {
+  const ui = await RoundPage({
+    params: Promise.resolve({ id }),
+    searchParams: Promise.resolve(fixture ? { fixture } : {}),
+  } as never);
+  return render(ui);
+}
+
+/** A dev fixture state through the page's own ?fixture= path. */
+async function renderState(id: string, name: string) {
+  vi.stubEnv("NODE_ENV", "development");
+  return renderRound(id, name);
+}
+
+beforeEach(() => {
+  vi.stubEnv("BLOB_BASE_URL", BASE);
+  vi.stubEnv("QS_FIXTURES", "");
+  vi.stubEnv("NODE_ENV", "production");
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  serve({});
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe("/rounds/[id]: live data path", () => {
+  it("revealed: header, timeline, the primary Verify action, matrix and cost panel", async () => {
+    serve(LIVE);
+    const { container } = await renderRound("1");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Round 1");
+    expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Verify plan hash" })).toBeTruthy();
+    expect(screen.getByRole("list", { name: /round timeline/i }).textContent).toMatch(/Committed.*block 16505.*Probing.*Sealed.*Revealed.*Weights set/);
+    expect(screen.getByRole("table", { name: /round 1/i })).toBeTruthy();
+    const cost = screen.getByRole("region", { name: "Round cost" });
+    expect(cost.textContent).toContain("$0.0245");
+    expect(cost.textContent).toContain("$0.006129");
+    expect(container.textContent).toContain("Built with Claude Code");
+    // one index read and one round read, nothing else
+    expect(urls().sort()).toEqual(["index.json", "rounds/1.json"]);
+  });
+
+  it("non-integer ids are a 404 with no read at all", async () => {
+    serve(LIVE);
+    for (const id of ["abc", "1.5", "-1", "01x", "1e3"]) {
+      await expect(renderRound(id)).rejects.toThrow(/404/);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("an unknown id renders the not-found state from the cached index only (no round read)", async () => {
+    serve(LIVE);
+    await renderRound("99");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toMatch(/No round 99/);
+    expect(screen.getByRole("link", { name: /latest revealed round 1/i }).getAttribute("href")).toBe("/rounds/1");
+    expect(screen.getByRole("link", { name: /scoreboard/i }).getAttribute("href")).toBe("/");
+    expect(urls()).toEqual(["index.json"]);
+  });
+
+  it("fixtures are unreachable in production: ?fixture= is ignored and the Blob feed is read", async () => {
+    serve(LIVE);
+    await renderRound("1", "sealed");
+    expect(fetchMock).toHaveBeenCalled();
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Round 1");
+    expect(screen.getByRole("button", { name: "Verify plan hash" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("fixtures stay unreachable on Vercel even with QS_FIXTURES=1", async () => {
+    vi.stubEnv("QS_FIXTURES", "1");
+    vi.stubEnv("VERCEL", "1");
+    serve(LIVE);
+    await renderRound("4", "sealed");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toMatch(/No round 4/);
+  });
+});
+
+describe("/rounds/[id]: every state (dev fixtures)", () => {
+  it("revealed testnet round: the plan_canonical source, explorer link, withheld tag", async () => {
+    await renderState("3", "revealed");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Round 3");
+    expect(screen.getByText(/exact plan bytes the validator published/i)).toBeTruthy();
+    expect(screen.getAllByRole("link", { name: /on taostats/i })[0].getAttribute("href")).toMatch(/^https:\/\/test\.taostats\.io\/block\/\d+$/);
+    expect(screen.getAllByText("withheld family")).toHaveLength(1);
+  });
+
+  it("sealed: header, timeline and countdown; the matrix is sealed; Verify waits for the reveal", async () => {
+    const { container } = await renderState("4", "sealed");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Round 4");
+    expect(container.textContent).toMatch(/Round 4 · verdicts sealed/);
+    expect(screen.getByRole("button", { name: "Verify plan hash" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByText(/available after reveal/i)).toBeTruthy();
+    const table = screen.getByRole("table");
+    expect(within(table).getAllByText("sealed").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("region", { name: "Round cost" })).toBeNull();
+  });
+
+  it("stale sealed round: the reveal is marked as missed, never pending", async () => {
+    const { container } = await renderState("4", "stale");
+    expect(container.textContent).toMatch(/didn.t reveal/);
+  });
+
+  it.each([
+    ["4", "failed", /Round 4 failed/],
+    ["4", "paused", /Round 4 was paused/],
+    ["12", "window", /older than the 50-round window/],
+    ["2", "unreadable", /Round 2 can.t be read/],
+  ])("/rounds/%s?fixture=%s renders its designed state", async (id, name, title) => {
+    await renderState(id, name);
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toMatch(title);
+    expect(screen.getByRole("link", { name: /scoreboard/i }).getAttribute("href")).toBe("/");
+    expect(screen.getByRole("link", { name: /latest revealed round/i }).getAttribute("href")).toMatch(/^\/rounds\/\d+$/);
+    expect(screen.queryByRole("button", { name: "Verify plan hash" })).toBeNull();
+  });
+
+  it("tampered fixture: what is shown is the published plan_canonical", async () => {
+    await renderState("3", "tampered");
+    expect(screen.getByRole("button", { name: "Verify plan hash" })).toBeTruthy();
+  });
+});
+
+describe("generateStaticParams", () => {
+  it("prebuilds the newest revealed rounds in the index (at most 5)", async () => {
+    serve(LIVE);
+    expect(await generateStaticParams!()).toEqual([{ id: "1" }]);
+  });
+
+  it("is empty when the store can't be read (the build never fails on it)", async () => {
+    vi.stubEnv("BLOB_BASE_URL", "");
+    expect(await generateStaticParams!()).toEqual([]);
+  });
+});

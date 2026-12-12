@@ -9,6 +9,7 @@ import {
   getRound,
   findKnownTruth,
   getRevealedRound,
+  getRoundView,
   getScoreboard,
   lookupRound,
   makeFeed,
@@ -208,7 +209,7 @@ describe("getRound", () => {
     expect(await lookupRound(3)).toEqual({ round: null, reason: "older_than_window" });
     expect(await getRound(3)).toBeNull();
     expect(urls().every((u) => u === "index.json")).toBe(true); // no rounds/<id>.json read
-    expect(await lookupRound(57)).toEqual({ round: null, reason: "not_found" }); // listed, 404
+    expect(await lookupRound(57)).toEqual({ round: null, reason: "unreadable" }); // listed, 404
     expect(urls()).toContain("rounds/57.json");
   });
 
@@ -246,6 +247,64 @@ describe("getRound", () => {
     sealed.status = "sealed";
     serve({ "index.json": indexFixture, "rounds/1.json": sealed });
     expect(await lookupRound(1)).toEqual({ round: null, reason: "sealed" });
+  });
+});
+
+describe("getRoundView (the round page's one index read)", () => {
+  it("returns the index with the lookup, reading index.json once", async () => {
+    serve(ALL);
+    const v = await getRoundView(1);
+    expect(v.index?.netuid).toBe(2);
+    expect(v.lookup.round?.id).toBe(1);
+    expect(urls()).toEqual(["index.json", "rounds/1.json"]);
+  });
+
+  it("unknown, failed, paused and older ids cause no round read", async () => {
+    const idx = clone(indexFixture);
+    idx.rounds = [
+      { id: 60, status: "failed", started_at: "2026-12-11T09:13:31Z" },
+      { id: 59, status: "paused_credit", started_at: "2026-12-11T07:13:31Z" },
+      { id: 58, status: "revealed", started_at: "2026-12-11T05:13:31Z" },
+    ] as never;
+    serve({ "index.json": idx });
+    for (const [id, reason] of [[99, "not_found"], [60, "failed"], [59, "paused_credit"], [12, "older_than_window"]] as const) {
+      expect((await getRoundView(id)).lookup.reason).toBe(reason);
+    }
+    expect(urls().every((u) => u === "index.json")).toBe(true);
+  });
+
+  it("a listed reveal whose document is malformed is 'unreadable', not 'not_found'", async () => {
+    serve({ "index.json": indexFixture, "rounds/1.json": { id: 1, status: "revealed" } });
+    expect((await getRoundView(1)).lookup).toEqual({ round: null, reason: "unreadable" });
+  });
+
+  it("with plan_canonical, the round's plan is the parsed canonical bytes (what is shown is what was hashed)", async () => {
+    const doc = clone(roundFixture) as Record<string, unknown> & { plan: { endpoints: { provider_slug: string }[] } };
+    const canonicalPlan = clone(doc.plan);
+    canonicalPlan.endpoints[0].provider_slug = "from-canonical";
+    doc.plan_canonical = JSON.stringify(canonicalPlan);
+    serve({ "index.json": indexFixture, "rounds/1.json": doc });
+    const { round } = (await getRoundView(1)).lookup;
+    expect(round?.plan.endpoints[0].provider_slug).toBe("from-canonical");
+    expect(round?.plan_canonical).toBe(doc.plan_canonical);
+  });
+
+  it("an unparseable or invalid plan_canonical makes the round unreadable", async () => {
+    for (const bad of ["{not json", JSON.stringify({ round_id: 1 })]) {
+      serve({ "index.json": indexFixture, "rounds/1.json": { ...clone(roundFixture), plan_canonical: bad } });
+      expect((await getRoundView(1)).lookup).toEqual({ round: null, reason: "unreadable" });
+    }
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it("a sealed document carrying plan_canonical is rejected (strict pre-reveal keys)", async () => {
+    const sealed = clone(roundFixture) as Record<string, unknown>;
+    for (const k of ["plan", "unavailable", "miners", "real_target_verdicts", "headline", "cost_usd"]) delete sealed[k];
+    sealed.status = "sealed";
+    sealed.plan_canonical = "{}";
+    serve({ "index.json": indexFixture, "rounds/1.json": sealed });
+    expect((await getRoundView(1)).lookup.round).toBeNull();
+    expect(warn).toHaveBeenCalled();
   });
 });
 

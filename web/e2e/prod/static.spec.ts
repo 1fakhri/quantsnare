@@ -64,3 +64,21 @@ test("browser: no flip on the old reveal, and relative times from the visitor's 
   await expect(updated).toHaveText(relTime(iso, Date.now()));
   await expect(updated).toHaveAttribute("title", /UTC$/);
 });
+
+test("/rounds/[id] is ISR (newest revealed ids prerendered, 5 min revalidate)", () => {
+  const manifest = JSON.parse(readFileSync(join(process.cwd(), ".next", "prerender-manifest.json"), "utf8"));
+  const rounds = Object.keys(manifest.routes).filter((r) => r.startsWith("/rounds/"));
+  test.skip(rounds.length === 0, "the live index lists no revealed round");
+  expect(rounds.length).toBeLessThanOrEqual(5);
+  for (const r of rounds) expect(manifest.routes[r].initialRevalidateSeconds).toBe(300);
+});
+
+test("live /rounds/1: Verify plan hash → ✓ MATCH; ?fixture= is ignored", async ({ page, request }) => {
+  const res = await request.get("/rounds/1");
+  test.skip(res.status() !== 200 || !(await res.text()).includes("Verify plan hash"), "round 1 isn't revealed in the live store");
+  const tampered = await (await request.get("/rounds/1?fixture=tampered")).text();
+  expect(tampered).not.toContain("Round 3"); // the tampered fixture is round 3: never served here
+  await page.goto("/rounds/1");
+  await page.getByRole("button", { name: "Verify plan hash" }).click();
+  await expect(page.getByTestId("verify-result")).toHaveAttribute("data-outcome", "match");
+});

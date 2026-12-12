@@ -1,5 +1,6 @@
 /**
- * Dev-only UI-gate fixtures: `/?fixture=<name>` renders the page from `web/fixtures/<name>.json`
+ * Dev-only UI-gate fixtures: `?fixture=<name>` on `/` and `/rounds/[id]` renders the page from
+ * `web/fixtures/<name>.json`
  * instead of the Blob store, so every state (empty, sealed, stale, paused, error, …) can be shown
  * and screenshotted on demand.
  *
@@ -11,7 +12,7 @@
 import "server-only";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { FeedUnavailableError, makeFeed, type Feed } from "./data";
+import { blobFeed, FeedUnavailableError, makeFeed, type Feed } from "./data";
 
 export const FIXTURE_NAMES = [
   "revealed",
@@ -26,6 +27,11 @@ export const FIXTURE_NAMES = [
   "empty",
   "error",
   "loading",
+  // round view (/rounds/[id]?fixture=): a published plan that differs from the commit, a listed
+  // reveal whose document is malformed, and an index window that starts at round 51
+  "tampered",
+  "unreadable",
+  "window",
 ] as const;
 export type FixtureName = (typeof FIXTURE_NAMES)[number];
 
@@ -80,4 +86,14 @@ export async function fixtureFeed(name: string): Promise<Feed | null> {
     if (fx.delayMs && path === "index.json") await new Promise((r) => setTimeout(r, fx.delayMs));
     return path in fx.docs ? structuredClone(fx.docs[path]) : null;
   });
+}
+
+/**
+ * The feed a page renders from: a dev fixture when fixtures are enabled and `?fixture=` names one,
+ * else the Blob store. With fixtures off, searchParams is never awaited, so the route stays static.
+ */
+export async function feedFor(searchParams: Promise<Record<string, string | string[] | undefined>>): Promise<Feed> {
+  if (!fixturesEnabled()) return blobFeed;
+  const { fixture } = await searchParams;
+  return (typeof fixture === "string" && (await fixtureFeed(fixture))) || blobFeed;
 }

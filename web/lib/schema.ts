@@ -113,7 +113,7 @@ const EndpointSchema = z.looseObject({
   params: z.record(z.string(), z.union([z.number().int(), z.string()])).nullable(),
 });
 
-const PlanSchema = z.looseObject({
+export const PlanSchema = z.looseObject({
   round_id: RoundId,
   model: z.string(),
   endpoints: z.array(EndpointSchema),
@@ -132,6 +132,11 @@ const RevealedRoundSchema = z.object({
   ...preRevealShape,
   status: z.literal("revealed"),
   plan: PlanSchema,
+  /**
+   * The exact canonical_json(plan) string whose sha256 is plan_hash (Task 13; absent on older
+   * documents). lib/data.ts replaces `plan` with its parsed form, so what is shown is what was hashed.
+   */
+  plan_canonical: z.string().optional(),
   unavailable: z.array(z.string()),
   miners: z.array(MinerSchema),
   real_target_verdicts: z.record(z.string(), Probability),

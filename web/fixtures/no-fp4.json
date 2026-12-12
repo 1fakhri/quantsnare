@@ -95,11 +95,11 @@
   },
   "rounds/6.json": {
    "id": 6,
-   "network": "ws://chain:9944",
-   "netuid": 2,
+   "network": "test",
+   "netuid": 417,
    "validator_ss58": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm",
    "started_at": "2026-12-11T09:14:00Z",
-   "plan_hash": "7481fd7779d378e414c33a87c080701e9c8a3ff92cd4aafc03ea92608335d323",
+   "plan_hash": "7d71ea6ad8f92815068e4c8198aae449382b8ca839abd33e108447ccbd75fc26",
    "plan_commit_block": 19505,
    "reveal_drand_round": 34725792,
    "status": "revealed",
@@ -573,15 +573,16 @@
     "n_plants": 10,
     "n_controls": 4
    },
-   "cost_usd": 0.0298
+   "cost_usd": 0.0298,
+   "plan_canonical": "{\"endpoints\":[{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-01\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"control\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-02\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"target\"},{\"declared_quant\":\"fp16\",\"family\":null,\"label\":\"ep-03\",\"params\":null,\"provider_slug\":\"cerebras/fp16\",\"role\":\"control\"},{\"declared_quant\":\"fp4\",\"family\":\"fp4_dilution\",\"label\":\"ep-04\",\"params\":{\"fp4_permille\":335,\"fp4_slug\":\"nebius/fp4\"},\"provider_slug\":\"darkbloom/fp4\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-05\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-06\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-07\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-08\",\"params\":{\"drop_permille\":348},\"provider_slug\":\"primeintellect/flex\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-09\",\"params\":null,\"provider_slug\":\"reka/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-10\",\"params\":{\"temperature_milli\":1089,\"top_p_milli\":754},\"provider_slug\":\"pearl-research/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-11\",\"params\":{},\"provider_slug\":\"primeintellect/fast\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-12\",\"params\":{\"temperature_milli\":622,\"top_p_milli\":880},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-13\",\"params\":null,\"provider_slug\":\"parasail/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-14\",\"params\":{},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-15\",\"params\":{\"temperature_milli\":1165,\"top_p_milli\":785},\"provider_slug\":\"primeintellect/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-16\",\"params\":null,\"provider_slug\":\"alibaba\",\"role\":\"target\"},{\"declared_quant\":\"unknown\",\"family\":\"sibling_swap\",\"label\":\"ep-17\",\"params\":{},\"provider_slug\":\"modal\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-18\",\"params\":null,\"provider_slug\":\"primeintellect/flex\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-19\",\"params\":{\"drop_permille\":218},\"provider_slug\":\"reka/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":\"sampling\",\"label\":\"ep-20\",\"params\":{\"temperature_milli\":705,\"top_p_milli\":761},\"provider_slug\":\"modal\",\"role\":\"plant\"}],\"model\":\"qwen/qwen3.8-27b\",\"nonce_hex\":\"2ac454ac1af404aa310306e026cce345\",\"round_id\":6}"
   },
   "rounds/5.json": {
    "id": 5,
-   "network": "ws://chain:9944",
-   "netuid": 2,
+   "network": "test",
+   "netuid": 417,
    "validator_ss58": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm",
    "started_at": "2026-12-11T07:14:00Z",
-   "plan_hash": "bc4c272f482a27c6305b43d17d48887be088edc0d25e68ae71f1bde8293eab19",
+   "plan_hash": "6b57de65a5e98332d84a3a30919b45cb812f5fc926624fe37f46c9357194a844",
    "plan_commit_block": 18905,
    "reveal_drand_round": 34723392,
    "status": "revealed",
@@ -1055,15 +1056,16 @@
     "n_plants": 10,
     "n_controls": 4
    },
-   "cost_usd": 0.0285
+   "cost_usd": 0.0285,
+   "plan_canonical": "{\"endpoints\":[{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-01\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"control\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-02\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"target\"},{\"declared_quant\":\"fp16\",\"family\":null,\"label\":\"ep-03\",\"params\":null,\"provider_slug\":\"cerebras/fp16\",\"role\":\"control\"},{\"declared_quant\":\"fp4\",\"family\":\"fp4_dilution\",\"label\":\"ep-04\",\"params\":{\"fp4_permille\":335,\"fp4_slug\":\"nebius/fp4\"},\"provider_slug\":\"darkbloom/fp4\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-05\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-06\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-07\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-08\",\"params\":{\"drop_permille\":348},\"provider_slug\":\"primeintellect/flex\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-09\",\"params\":null,\"provider_slug\":\"reka/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-10\",\"params\":{\"temperature_milli\":1089,\"top_p_milli\":754},\"provider_slug\":\"pearl-research/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-11\",\"params\":{},\"provider_slug\":\"primeintellect/fast\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-12\",\"params\":{\"temperature_milli\":622,\"top_p_milli\":880},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-13\",\"params\":null,\"provider_slug\":\"parasail/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-14\",\"params\":{},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-15\",\"params\":{\"temperature_milli\":1165,\"top_p_milli\":785},\"provider_slug\":\"primeintellect/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-16\",\"params\":null,\"provider_slug\":\"alibaba\",\"role\":\"target\"},{\"declared_quant\":\"unknown\",\"family\":\"sibling_swap\",\"label\":\"ep-17\",\"params\":{},\"provider_slug\":\"modal\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-18\",\"params\":null,\"provider_slug\":\"primeintellect/flex\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-19\",\"params\":{\"drop_permille\":218},\"provider_slug\":\"reka/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":\"sampling\",\"label\":\"ep-20\",\"params\":{\"temperature_milli\":705,\"top_p_milli\":761},\"provider_slug\":\"modal\",\"role\":\"plant\"}],\"model\":\"qwen/qwen3.8-27b\",\"nonce_hex\":\"b629ed66c7f4554af962a27a29db6994\",\"round_id\":5}"
   },
   "rounds/4.json": {
    "id": 4,
-   "network": "ws://chain:9944",
-   "netuid": 2,
+   "network": "test",
+   "netuid": 417,
    "validator_ss58": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm",
    "started_at": "2026-12-11T05:14:00Z",
-   "plan_hash": "d30b811ffb9a0ffb66289df4b6efa1ba2307e8589723707ef38a5dca51d92804",
+   "plan_hash": "a012b0800f0df870a12e44650d7530bd8d9a2e28cfb0592e2079495299a98ce7",
    "plan_commit_block": 18305,
    "reveal_drand_round": 34720992,
    "status": "revealed",
@@ -1537,15 +1539,16 @@
     "n_plants": 10,
     "n_controls": 4
    },
-   "cost_usd": 0.0272
+   "cost_usd": 0.0272,
+   "plan_canonical": "{\"endpoints\":[{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-01\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"control\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-02\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"target\"},{\"declared_quant\":\"fp16\",\"family\":null,\"label\":\"ep-03\",\"params\":null,\"provider_slug\":\"cerebras/fp16\",\"role\":\"control\"},{\"declared_quant\":\"fp4\",\"family\":\"fp4_dilution\",\"label\":\"ep-04\",\"params\":{\"fp4_permille\":335,\"fp4_slug\":\"nebius/fp4\"},\"provider_slug\":\"darkbloom/fp4\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-05\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-06\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-07\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-08\",\"params\":{\"drop_permille\":348},\"provider_slug\":\"primeintellect/flex\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-09\",\"params\":null,\"provider_slug\":\"reka/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-10\",\"params\":{\"temperature_milli\":1089,\"top_p_milli\":754},\"provider_slug\":\"pearl-research/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-11\",\"params\":{},\"provider_slug\":\"primeintellect/fast\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-12\",\"params\":{\"temperature_milli\":622,\"top_p_milli\":880},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-13\",\"params\":null,\"provider_slug\":\"parasail/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-14\",\"params\":{},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-15\",\"params\":{\"temperature_milli\":1165,\"top_p_milli\":785},\"provider_slug\":\"primeintellect/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-16\",\"params\":null,\"provider_slug\":\"alibaba\",\"role\":\"target\"},{\"declared_quant\":\"unknown\",\"family\":\"sibling_swap\",\"label\":\"ep-17\",\"params\":{},\"provider_slug\":\"modal\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-18\",\"params\":null,\"provider_slug\":\"primeintellect/flex\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-19\",\"params\":{\"drop_permille\":218},\"provider_slug\":\"reka/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":\"sampling\",\"label\":\"ep-20\",\"params\":{\"temperature_milli\":705,\"top_p_milli\":761},\"provider_slug\":\"modal\",\"role\":\"plant\"}],\"model\":\"qwen/qwen3.8-27b\",\"nonce_hex\":\"799f2a3f604d80916f5740fdb1fca481\",\"round_id\":4}"
   },
   "rounds/3.json": {
    "id": 3,
-   "network": "ws://chain:9944",
-   "netuid": 2,
+   "network": "test",
+   "netuid": 417,
    "validator_ss58": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm",
    "started_at": "2026-12-11T03:14:00Z",
-   "plan_hash": "a2c7ffef59d61daa74f0dedf36a74d21a177de4e00c9883d8518f890f14d8916",
+   "plan_hash": "b79004ceccc77b04fbdb5c30e49b729eabb1829e0fddd5f4706d92bdf123ee95",
    "plan_commit_block": 17705,
    "reveal_drand_round": 34718592,
    "status": "revealed",
@@ -1759,10 +1762,10 @@
       "provider_slug": "modal",
       "declared_quant": "unknown",
       "role": "plant",
-      "family": "sampling",
+      "family": "fp4_dilution",
       "params": {
-       "temperature_milli": 705,
-       "top_p_milli": 761
+       "fp4_permille": 412,
+       "fp4_slug": "nebius/fp4"
       }
      }
     ],
@@ -2019,15 +2022,16 @@
     "n_plants": 10,
     "n_controls": 4
    },
-   "cost_usd": 0.0259
+   "cost_usd": 0.0259,
+   "plan_canonical": "{\"endpoints\":[{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-01\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"control\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-02\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"target\"},{\"declared_quant\":\"fp16\",\"family\":null,\"label\":\"ep-03\",\"params\":null,\"provider_slug\":\"cerebras/fp16\",\"role\":\"control\"},{\"declared_quant\":\"fp4\",\"family\":\"fp4_dilution\",\"label\":\"ep-04\",\"params\":{\"fp4_permille\":335,\"fp4_slug\":\"nebius/fp4\"},\"provider_slug\":\"darkbloom/fp4\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-05\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-06\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-07\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-08\",\"params\":{\"drop_permille\":348},\"provider_slug\":\"primeintellect/flex\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-09\",\"params\":null,\"provider_slug\":\"reka/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-10\",\"params\":{\"temperature_milli\":1089,\"top_p_milli\":754},\"provider_slug\":\"pearl-research/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-11\",\"params\":{},\"provider_slug\":\"primeintellect/fast\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-12\",\"params\":{\"temperature_milli\":622,\"top_p_milli\":880},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-13\",\"params\":null,\"provider_slug\":\"parasail/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-14\",\"params\":{},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-15\",\"params\":{\"temperature_milli\":1165,\"top_p_milli\":785},\"provider_slug\":\"primeintellect/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-16\",\"params\":null,\"provider_slug\":\"alibaba\",\"role\":\"target\"},{\"declared_quant\":\"unknown\",\"family\":\"sibling_swap\",\"label\":\"ep-17\",\"params\":{},\"provider_slug\":\"modal\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-18\",\"params\":null,\"provider_slug\":\"primeintellect/flex\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-19\",\"params\":{\"drop_permille\":218},\"provider_slug\":\"reka/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":\"fp4_dilution\",\"label\":\"ep-20\",\"params\":{\"fp4_permille\":412,\"fp4_slug\":\"nebius/fp4\"},\"provider_slug\":\"modal\",\"role\":\"plant\"}],\"model\":\"qwen/qwen3.8-27b\",\"nonce_hex\":\"f3ba9e408e06fcfc2340e086d1f128bc\",\"round_id\":3}"
   },
   "rounds/2.json": {
    "id": 2,
-   "network": "ws://chain:9944",
-   "netuid": 2,
+   "network": "test",
+   "netuid": 417,
    "validator_ss58": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm",
    "started_at": "2026-12-11T01:14:00Z",
-   "plan_hash": "4bbcce8051290ac52c4c5ecdcd12c1b187ecaa7018122b258cf294ca3b565469",
+   "plan_hash": "6bccd7651f306e544adbfa46ef4659687c2ba2d5e416072f26c86430b51f6efa",
    "plan_commit_block": 17105,
    "reveal_drand_round": 34716192,
    "status": "revealed",
@@ -2501,15 +2505,16 @@
     "n_plants": 10,
     "n_controls": 4
    },
-   "cost_usd": 0.0246
+   "cost_usd": 0.0246,
+   "plan_canonical": "{\"endpoints\":[{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-01\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"control\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-02\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"target\"},{\"declared_quant\":\"fp16\",\"family\":null,\"label\":\"ep-03\",\"params\":null,\"provider_slug\":\"cerebras/fp16\",\"role\":\"control\"},{\"declared_quant\":\"fp4\",\"family\":\"fp4_dilution\",\"label\":\"ep-04\",\"params\":{\"fp4_permille\":335,\"fp4_slug\":\"nebius/fp4\"},\"provider_slug\":\"darkbloom/fp4\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-05\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-06\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-07\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-08\",\"params\":{\"drop_permille\":348},\"provider_slug\":\"primeintellect/flex\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-09\",\"params\":null,\"provider_slug\":\"reka/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-10\",\"params\":{\"temperature_milli\":1089,\"top_p_milli\":754},\"provider_slug\":\"pearl-research/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-11\",\"params\":{},\"provider_slug\":\"primeintellect/fast\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-12\",\"params\":{\"temperature_milli\":622,\"top_p_milli\":880},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-13\",\"params\":null,\"provider_slug\":\"parasail/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-14\",\"params\":{},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-15\",\"params\":{\"temperature_milli\":1165,\"top_p_milli\":785},\"provider_slug\":\"primeintellect/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-16\",\"params\":null,\"provider_slug\":\"alibaba\",\"role\":\"target\"},{\"declared_quant\":\"unknown\",\"family\":\"sibling_swap\",\"label\":\"ep-17\",\"params\":{},\"provider_slug\":\"modal\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-18\",\"params\":null,\"provider_slug\":\"primeintellect/flex\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-19\",\"params\":{\"drop_permille\":218},\"provider_slug\":\"reka/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":\"sampling\",\"label\":\"ep-20\",\"params\":{\"temperature_milli\":705,\"top_p_milli\":761},\"provider_slug\":\"modal\",\"role\":\"plant\"}],\"model\":\"qwen/qwen3.8-27b\",\"nonce_hex\":\"7474c1e7ed929af580fe66e460b06039\",\"round_id\":2}"
   },
   "rounds/1.json": {
    "id": 1,
-   "network": "ws://chain:9944",
-   "netuid": 2,
+   "network": "test",
+   "netuid": 417,
    "validator_ss58": "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm",
    "started_at": "2026-12-10T23:14:00Z",
-   "plan_hash": "e26d9cd1dae99fe1f83a87da2f873a25d4c51c62290b003465c57ff544a899fd",
+   "plan_hash": "f7cdb075307fe0c57f7b1aca5d8bac85624852491242fb573366b87728965ec6",
    "plan_commit_block": 16505,
    "reveal_drand_round": 34713792,
    "status": "revealed",
@@ -2983,7 +2988,8 @@
     "n_plants": 10,
     "n_controls": 4
    },
-   "cost_usd": 0.0233
+   "cost_usd": 0.0233,
+   "plan_canonical": "{\"endpoints\":[{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-01\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"control\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-02\",\"params\":null,\"provider_slug\":\"streamlake\",\"role\":\"target\"},{\"declared_quant\":\"fp16\",\"family\":null,\"label\":\"ep-03\",\"params\":null,\"provider_slug\":\"cerebras/fp16\",\"role\":\"control\"},{\"declared_quant\":\"fp4\",\"family\":\"fp4_dilution\",\"label\":\"ep-04\",\"params\":{\"fp4_permille\":335,\"fp4_slug\":\"nebius/fp4\"},\"provider_slug\":\"darkbloom/fp4\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-05\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-06\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-07\",\"params\":null,\"provider_slug\":\"nebius/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-08\",\"params\":{\"drop_permille\":348},\"provider_slug\":\"primeintellect/flex\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-09\",\"params\":null,\"provider_slug\":\"reka/fp8\",\"role\":\"control\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-10\",\"params\":{\"temperature_milli\":1089,\"top_p_milli\":754},\"provider_slug\":\"pearl-research/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-11\",\"params\":{},\"provider_slug\":\"primeintellect/fast\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-12\",\"params\":{\"temperature_milli\":622,\"top_p_milli\":880},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-13\",\"params\":null,\"provider_slug\":\"parasail/fp8\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"sibling_swap\",\"label\":\"ep-14\",\"params\":{},\"provider_slug\":\"wafer/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":\"sampling\",\"label\":\"ep-15\",\"params\":{\"temperature_milli\":1165,\"top_p_milli\":785},\"provider_slug\":\"primeintellect/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":null,\"label\":\"ep-16\",\"params\":null,\"provider_slug\":\"alibaba\",\"role\":\"target\"},{\"declared_quant\":\"unknown\",\"family\":\"sibling_swap\",\"label\":\"ep-17\",\"params\":{},\"provider_slug\":\"modal\",\"role\":\"plant\"},{\"declared_quant\":\"fp8\",\"family\":null,\"label\":\"ep-18\",\"params\":null,\"provider_slug\":\"primeintellect/flex\",\"role\":\"target\"},{\"declared_quant\":\"fp8\",\"family\":\"truncate_context\",\"label\":\"ep-19\",\"params\":{\"drop_permille\":218},\"provider_slug\":\"reka/fp8\",\"role\":\"plant\"},{\"declared_quant\":\"unknown\",\"family\":\"sampling\",\"label\":\"ep-20\",\"params\":{\"temperature_milli\":705,\"top_p_milli\":761},\"provider_slug\":\"modal\",\"role\":\"plant\"}],\"model\":\"qwen/qwen3.8-27b\",\"nonce_hex\":\"9e3f156324d42f0ea4b6f4fce81d56fb\",\"round_id\":1}"
   }
  }
 }

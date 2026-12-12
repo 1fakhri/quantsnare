@@ -1,0 +1,216 @@
+/**
+ * Pure derivations for the round view (/rounds/[id], Task 13 rulings). Server-side, except the
+ * timeline's time-dependent state, which takes `nowMs` from the caller.
+ */
+import { costPerVerdict, networkVerdicts, REVEAL_GRACE_MS, type Role } from "./board";
+import { drandRoundTimeMs } from "./drand";
+import type { RevealedRound, SealedEntry, VerdictStatus } from "./schema";
+import { isLocalNetwork, KIND_LABEL, statusOf } from "./status";
+
+/**
+ * The five documented mutation families (subnet/quantsnare/mutations.py). Any other family is the
+ * withheld plugin's: its name is never hard-coded here, so a rotated withheld family is still tagged.
+ */
+export const DOCUMENTED_FAMILIES: readonly string[] = [
+  "system_prompt",
+  "truncate_context",
+  "sampling",
+  "sibling_swap",
+  "sibling_dilution",
+];
+
+export const isWithheldFamily = (family: string | null): boolean => family !== null && !DOCUMENTED_FAMILIES.includes(family);
+
+/* ------------------------------------------------------------------ matrix */
+
+/**
+ * A verdict against planted truth: a plant is caught when flagged, a control cleared when clean.
+ * An uncertain verdict counts as wrong for both ("hedged", shown with its own icon). Targets have
+ * no planted truth.
+ */
+export type Truth = "correct" | "wrong" | "hedged" | null;
+
+export function truthOf(role: Role, p: number | null): Truth {
+  if (role === "target" || p === null) return null;
+  const s = statusOf(p);
+  if (s === "uncertain") return "hedged";
+  return (role === "plant") === (s === "flagged") ? "correct" : "wrong";
+}
+
+/** Column groups in the order the rulings fix; unknown kinds are external miners. */
+export const MATRIX_KIND_ORDER = ["reference", "sybil", "copier", "lookup", "always_clean", "external"] as const;
+const groupOf = (kind: string) => ((MATRIX_KIND_ORDER as readonly string[]).includes(kind) ? kind : "external");
+
+export type MatrixColumn = { hotkey: string; uid: number; kind: string; score: number };
+export type MatrixGroup = { kind: string; label: string; columns: MatrixColumn[] };
+export type MatrixCell = { p: number | null; status: VerdictStatus | null; truth: Truth };
+export type MatrixRow = {
+  label: string;
+  provider: string;
+  declared: string;
+  role: Role;
+  family: string | null;
+  params: string;
+  withheld: boolean;
+  /** The endpoint errored or timed out this round: excluded from scoring. */
+  unavailable: boolean;
+  cells: MatrixCell[];
+  network: MatrixCell & { agreement: number };
+};
+export type RevealedMatrix = { roundId: number; groups: MatrixGroup[]; rows: MatrixRow[] };
+export type SealedMatrix = { labels: string[]; hotkeys: string[] };
+
+/** "temperature_milli=1089 · top_p_milli=754" (every key; the full values are in the readout). */
+export function formatParams(params: Record<string, unknown> | null | undefined): string {
+  return params ? Object.entries(params).map(([k, v]) => `${k}=${v}`).join(" · ") : "";
+}
+
+export function revealedMatrix(round: RevealedRound): RevealedMatrix {
+  const groups: MatrixGroup[] = MATRIX_KIND_ORDER.map((kind) => ({
+    kind,
+    label: KIND_LABEL[kind] ?? kind,
+    columns: round.miners
+      .filter((m) => groupOf(m.kind) === kind)
+      .sort((a, b) => a.uid - b.uid)
+      .map(({ hotkey, uid, kind, score }) => ({ hotkey, uid, kind, score })),
+  })).filter((g) => g.columns.length > 0);
+  const columns = groups.flatMap((g) => g.columns);
+  const minerBy = new Map(round.miners.map((m) => [m.hotkey, m]));
+  const nv = networkVerdicts(round);
+
+  const rows = [...round.plan.endpoints]
+    .sort((a, b) => a.label.localeCompare(b.label))
+    .map((ep): MatrixRow => {
+      const unavailable = round.unavailable.includes(ep.label);
+      const cell = (p: number | null): MatrixCell => ({
+        p,
+        status: p === null ? null : statusOf(p),
+        truth: unavailable ? null : truthOf(ep.role, p),
+      });
+      const v = nv[ep.label];
+      return {
+        label: ep.label,
+        provider: ep.provider_slug,
+        declared: ep.declared_quant,
+        role: ep.role,
+        family: ep.family,
+        params: formatParams(ep.params),
+        withheld: isWithheldFamily(ep.family),
+        unavailable,
+        cells: columns.map((c) => {
+          const p = minerBy.get(c.hotkey)?.verdicts[ep.label];
+          return cell(typeof p === "number" ? p : null);
+        }),
+        network: { ...cell(v && typeof v.p === "number" ? v.p : null), agreement: v?.agreement ?? 0 },
+      };
+    });
+  return { roundId: round.id, groups, rows };
+}
+
+/** Before the reveal: the labels and the hotkeys that sealed a verdict vector, nothing else. */
+export function sealedMatrix(labels: string[], sealedSha256: Record<string, string> | undefined): SealedMatrix {
+  return { labels: [...labels].sort(), hotkeys: Object.keys(sealedSha256 ?? {}).sort() };
+}
+
+/* ------------------------------------------------------------------ timeline */
+
+export type StepState = "done" | "current" | "pending" | "failed" | "skipped";
+export type TimelineStep = {
+  key: "committed" | "probing" | "sealed" | "revealed" | "weights";
+  title: string;
+  state: StepState;
+  detail: string | null;
+  /** A block number to link on a public explorer. */
+  block?: number | null;
+  /** When the step happened (the drand reveal), for an absolute time. */
+  atMs?: number | null;
+  /** Not read from chain: derived from the round's scores (the scoreboard does the same). */
+  inferred?: boolean;
+};
+
+const TITLES = { committed: "Committed", probing: "Probing", sealed: "Sealed", revealed: "Revealed", weights: "Weights set" } as const;
+const sealedCount = (s: Record<string, string> | undefined) => {
+  const n = Object.keys(s ?? {}).length;
+  return `${n} sealed verdict${n === 1 ? "" : "s"}`;
+};
+
+export function revealedTimeline(round: RevealedRound): TimelineStep[] {
+  const scoring = round.miners.some((m) => m.score > 0);
+  const n = round.labels.length;
+  return [
+    { key: "committed", title: TITLES.committed, state: "done", detail: round.plan_commit_block != null ? `block ${round.plan_commit_block}` : null, block: round.plan_commit_block },
+    { key: "probing", title: TITLES.probing, state: "done", detail: `${n - round.unavailable.length} of ${n} endpoints answered` },
+    { key: "sealed", title: TITLES.sealed, state: "done", detail: sealedCount(round.sealed_sha256) },
+    { key: "revealed", title: TITLES.revealed, state: "done", detail: `drand round ${round.reveal_drand_round}`, atMs: drandRoundTimeMs(round.reveal_drand_round) },
+    scoring
+      ? { key: "weights", title: TITLES.weights, state: "done", detail: "from round scores above 0", inferred: true }
+      : { key: "weights", title: TITLES.weights, state: "skipped", detail: "no scoring miner, so no weights", inferred: true },
+  ];
+}
+
+/** A round in progress, from its index entry. Past the reveal grace it didn't reveal. */
+export function sealedTimeline(entry: SealedEntry, nowMs: number): TimelineStep[] {
+  const revealAtMs = entry.reveal_drand_round != null ? drandRoundTimeMs(entry.reveal_drand_round) : null;
+  const missed = revealAtMs !== null && nowMs > revealAtMs + REVEAL_GRACE_MS;
+  const block = entry.plan_commit_block ?? null;
+  return [
+    { key: "committed", title: TITLES.committed, state: "done", detail: block !== null ? `block ${block}` : null, block },
+    { key: "probing", title: TITLES.probing, state: "done", detail: `${entry.labels?.length || 20} endpoints probed` },
+    { key: "sealed", title: TITLES.sealed, state: missed ? "done" : "current", detail: sealedCount(entry.sealed_sha256) },
+    {
+      key: "revealed",
+      title: TITLES.revealed,
+      state: missed ? "failed" : "pending",
+      detail: entry.reveal_drand_round != null ? `drand round ${entry.reveal_drand_round}` : null,
+      atMs: revealAtMs,
+    },
+    { key: "weights", title: TITLES.weights, state: "pending", detail: "after the reveal", inferred: true },
+  ];
+}
+
+/* ------------------------------------------------------------------ chain */
+
+const TESTNET_HOSTS = new Set(["test.finney.opentensor.ai"]);
+
+function chainOf(network: string): "testnet" | "mainnet" | "local" | "other" {
+  if (network === "test") return "testnet";
+  if (network === "finney") return "mainnet";
+  if (isLocalNetwork(network)) return "local";
+  try {
+    return TESTNET_HOSTS.has(new URL(network).hostname) ? "testnet" : "other";
+  } catch {
+    return "other";
+  }
+}
+
+/** A public block explorer link, on testnet (and mainnet) only: a local chain has none. */
+export function explorerBlockUrl(network: string, block: number | null | undefined): string | null {
+  if (block == null) return null;
+  const chain = chainOf(network);
+  if (chain === "testnet") return `https://test.taostats.io/block/${block}`;
+  if (chain === "mainnet") return `https://taostats.io/block/${block}`;
+  return null;
+}
+
+export function networkLabel(network: string): string {
+  return { testnet: "testnet", mainnet: "mainnet", local: "local chain", other: network }[chainOf(network)];
+}
+
+/** The CLI check a judge runs against the chain (it reads the commitment at the commit block). */
+export const verifyCommand = (roundId: number, validatorSs58: string) =>
+  `quantsnare verify --round ${roundId} --validator ${validatorSs58}`;
+
+/* ------------------------------------------------------------------ cost */
+
+export type CostFigures = { usd: number; verdicts: number; perVerdict: number | null; queried: number; scored: number };
+
+/** $ per verdict uses the scoreboard's formula: cost over real-provider verdicts. */
+export function costFigures(round: RevealedRound): CostFigures {
+  return {
+    usd: round.cost_usd,
+    verdicts: Object.keys(round.real_target_verdicts).length,
+    perVerdict: costPerVerdict(round),
+    queried: round.miners.length,
+    scored: round.miners.filter((m) => m.score > 0).length,
+  };
+}

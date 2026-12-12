@@ -102,6 +102,17 @@ describe("Home: every state (dev fixtures)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("links the round view: the round clock, the hero's round line and each last-audited cell", async () => {
+    await renderState("revealed");
+    const toRound3 = screen.getAllByRole("link").filter((a) => a.getAttribute("href") === "/rounds/3");
+    expect(toRound3.map((a) => a.getAttribute("data-link"))).toEqual(
+      expect.arrayContaining(["clock", "hero", "audited"]),
+    );
+    const table = screen.getByRole("table", { name: /real provider/i });
+    const audited = table.querySelectorAll('a[data-link="audited"]');
+    expect(audited.length).toBe(table.querySelectorAll("tbody th[scope=row]").length);
+  });
+
   it("paused_credit: the banner text", async () => {
     await renderState("paused");
     expect(screen.getByRole("status").textContent).toContain("Rounds are paused: the audit credit ran out.");

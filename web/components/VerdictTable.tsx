@@ -138,7 +138,18 @@ export function VerdictTable({ rows, roundId, validatorSs58 }: VerdictTableProps
                     <td className={cn(TD, "text-right text-fg-2")}>
                       <CellLabel>Last audited</CellLabel>
                       {r.auditedAt ? (
-                        <RelTime iso={r.auditedAt} />
+                        roundId !== null ? (
+                          <a
+                            href={`/rounds/${roundId}`}
+                            data-link="audited"
+                            title={`Round ${roundId}: the plan, every miner's verdict and the hash check`}
+                            className="-mx-1 inline-flex min-h-11 items-center rounded-control px-1 text-fg-2 underline decoration-line-strong underline-offset-4 hover:text-fg-1 hover:decoration-fg-2"
+                          >
+                            <RelTime iso={r.auditedAt} />
+                          </a>
+                        ) : (
+                          <RelTime iso={r.auditedAt} />
+                        )
                       ) : (
                         "—"
                       )}

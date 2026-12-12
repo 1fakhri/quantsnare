@@ -25,8 +25,7 @@ import {
   verdictRows,
   type StripModel,
 } from "@/lib/board";
-import { blobFeed, type Feed } from "@/lib/data";
-import { fixtureFeed, fixturesEnabled } from "@/lib/devFixtures";
+import { feedFor } from "@/lib/devFixtures";
 import { drandRoundTimeMs } from "@/lib/drand";
 import { modelDisplayName } from "@/lib/format";
 import type { Scoreboard } from "@/lib/schema";
@@ -43,15 +42,9 @@ export const revalidate = 300;
 const DEFAULT_MODEL = "qwen/qwen3.8-27b";
 const CONTAINER = "mx-auto max-w-[1240px] px-6 md:px-10";
 
-/** Dev-only `?fixture=`; in production searchParams is never read, so the route stays static. */
-async function pickFeed(searchParams: PageProps<"/">["searchParams"]): Promise<Feed> {
-  if (!fixturesEnabled()) return blobFeed;
-  const { fixture } = await searchParams;
-  return (typeof fixture === "string" && (await fixtureFeed(fixture))) || blobFeed;
-}
-
 export default async function Home({ searchParams }: PageProps<"/">) {
-  const feed = await pickFeed(searchParams);
+  // dev-only ?fixture=; in production searchParams is never read, so the route stays static
+  const feed = await feedFor(searchParams);
   const sb = await feed.getScoreboard();
   const nowMs = Date.now();
   if (!sb) return <NoRoundsYet nowMs={nowMs} />;

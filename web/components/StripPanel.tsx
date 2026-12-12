@@ -45,7 +45,7 @@ export function StripPanel({ clock, strip, fallbackStrip, renderedAtMs, startedA
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <RoundClock clock={live} startedAt={startedAt} stale={stale} paused={paused} />
+        <RoundClock clock={live} startedAt={startedAt} stale={stale} paused={paused} linkRound />
         {roles && (
           <p className="font-mono text-label text-fg-3">
             {roles.target} targets · {roles.control} controls · {roles.plant} plants

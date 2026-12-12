@@ -55,7 +55,14 @@ export function HeroNumber({ hero, cost, pooled, fallbackFrom, revealedAtMs = nu
         )}
       </p>
       <p className="mt-3 font-mono text-label text-fg-3">
-        round {hero.roundId} · {hero.nPlants} planted faults · {hero.nControls} known-clean controls
+        <a
+          href={`/rounds/${hero.roundId}`}
+          data-link="hero"
+          className="-my-3 inline-flex min-h-11 items-center rounded-control text-fg-2 underline decoration-line-strong underline-offset-4 hover:text-fg-1 hover:decoration-fg-2"
+        >
+          round {hero.roundId}
+        </a>{" "}
+        · {hero.nPlants} planted faults · {hero.nControls} known-clean controls
       </p>
       {pooled && pooled.rounds > 1 && (
         <p className="mt-2 text-meta text-fg-2">

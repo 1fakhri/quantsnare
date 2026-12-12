@@ -36,6 +36,12 @@
  * Known-truth lookback (Task 12): at most 5 revealed round documents per data-cache period, each
  * cached 24 h like any revealed round, so it adds nothing beyond the "old rounds" line above.
  *
+ * Round view (Task 13, /rounds/[id], revalidate 300): one index read (the shared "latest" entry)
+ * plus that round's document only when the index lists it as revealed. A build prerenders the
+ * newest 5 revealed ids (<= 5 round reads per build, all inside the "old rounds" set). Unknown,
+ * sealed, failed, paused or out-of-window ids cost 0 round reads; non-integer ids 404 before any
+ * read. So the page adds nothing beyond the lines above.
+ *
  * Errors: a 404 is null; a malformed document is null plus a console warning; an unreachable store
  * (network error, 5xx) throws FeedUnavailableError, so ISR keeps serving the last good page and a
  * first render falls back to the error boundary instead of caching an error page.
@@ -44,6 +50,7 @@ import "server-only";
 import type { ZodType } from "zod";
 import {
   IndexSchema,
+  PlanSchema,
   RoundSchema,
   SignedEnvelopeSchema,
   VerdictPayloadSchema,
@@ -116,8 +123,8 @@ function validate<T>(path: string, raw: unknown, schema: ZodType<T>): T | null {
   return parsed.data;
 }
 
-/** Why a round has no document to show. */
-export type RoundMiss = "not_found" | "failed" | "sealed" | "paused_credit" | "older_than_window";
+/** Why a round has no document to show. `unreadable`: listed as revealed, but its document is missing or malformed. */
+export type RoundMiss = "not_found" | "failed" | "sealed" | "paused_credit" | "older_than_window" | "unreadable";
 export type RoundLookup = { round: RevealedRound; reason: null } | { round: null; reason: RoundMiss };
 
 /** Known-truth lookback result: the newest round (of at most 5 read) with a declared-fp4 target. */
@@ -126,7 +133,8 @@ export type KnownTruth =
   | { roundId: null; rows: []; scanned: number };
 export const KNOWN_TRUTH_MAX_ROUNDS = 5;
 
-function toRoundId(id: number | string): number | null {
+/** A route or API id as a round number: a non-negative safe integer, else null. */
+export function toRoundId(id: number | string): number | null {
   const n = typeof id === "string" ? (/^\d{1,15}$/.test(id) ? Number(id) : NaN) : id;
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
@@ -160,21 +168,40 @@ export function makeFeed(read: DocReader) {
     if (entry.status !== "revealed") return { round: null, reason: entry.status };
     const path = `rounds/${id}.json`;
     const round = validate(path, await read(path, [roundTag(id)], REVEALED_S), RoundSchema);
-    if (!round) return { round: null, reason: "not_found" };
+    if (!round) return { round: null, reason: "unreadable" };
     if (round.id !== id) {
       console.warn(`[data] ignoring ${path}: it holds round ${round.id}`);
-      return { round: null, reason: "not_found" };
+      return { round: null, reason: "unreadable" };
     }
     // a CDN copy that still predates the reveal: never shown as revealed, never with a plan
     if (round.status !== "revealed") return { round: null, reason: "sealed" };
-    return { round, reason: null };
+    if (round.plan_canonical === undefined) return { round, reason: null };
+    // what is shown is what was hashed: the plan comes from the exact published bytes
+    let raw: unknown;
+    try {
+      raw = JSON.parse(round.plan_canonical);
+    } catch {
+      raw = MALFORMED;
+    }
+    const plan = validate(`${path} plan_canonical`, raw, PlanSchema);
+    return plan ? { round: { ...round, plan }, reason: null } : { round: null, reason: "unreadable" };
+  }
+
+  /**
+   * The round page's data: the index (one cached read) and the round's lookup. A round document is
+   * read only when the index lists the id as revealed; unknown, failed, paused, sealed and older ids
+   * cost nothing beyond the cached index.json. Invalid ids read nothing at all.
+   */
+  async function getRoundView(id: number | string): Promise<{ index: PublicIndex | null; lookup: RoundLookup }> {
+    const n = toRoundId(id);
+    if (n === null) return { index: null, lookup: { round: null, reason: "not_found" } };
+    const index = await getIndex();
+    return { index, lookup: await readRound(n, index) };
   }
 
   /** A round with the reason it is missing. Invalid ids are "not_found" without any fetch. */
   async function lookupRound(id: number | string): Promise<RoundLookup> {
-    const n = toRoundId(id);
-    if (n === null) return { round: null, reason: "not_found" };
-    return readRound(n, await getIndex());
+    return (await getRoundView(id)).lookup;
   }
 
   /** One revealed round document, or null (see lookupRound for why). */
@@ -269,13 +296,13 @@ export function makeFeed(read: DocReader) {
     return { roundId: null, rows: [], scanned };
   }
 
-  return { getScoreboard, getRound, lookupRound, getLatestRound, getIncentiveSeries, getRevealedRound, findKnownTruth };
+  return { getIndex, getScoreboard, getRound, lookupRound, getRoundView, getLatestRound, getIncentiveSeries, getRevealedRound, findKnownTruth };
 }
 
 export type Feed = ReturnType<typeof makeFeed>;
 
 /** The production feed: the public Blob documents. */
 export const blobFeed: Feed = makeFeed(blobRead);
-export const { getScoreboard, getRound, lookupRound, getLatestRound, getIncentiveSeries, getRevealedRound, findKnownTruth } =
+export const { getScoreboard, getRound, lookupRound, getRoundView, getLatestRound, getIncentiveSeries, getRevealedRound, findKnownTruth } =
   blobFeed;
 
