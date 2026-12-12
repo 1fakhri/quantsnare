@@ -11,7 +11,7 @@ import { chargeApi } from "@/lib/limiter";
  *   1. any declared body (content-length > 0, or transfer-encoding) on this GET -> 413, before anything
  *   2. client IP from ipAddress(request) only ("unknown" off Vercel: one shared bucket)
  *   3. charge the limiter on (claimed hotkey, IP) and IP -> 429 + Retry-After
- *   4. read index.json + verdicts/latest.json from the Next data cache (never a per-request Blob
+ *   4. read index.json + verdicts/latest.json from the read cache (lib/data.ts; never a per-request Blob
  *      read); the receiver is the list's validator_ss58 -> 503 when there is no list
  *   5. btauth/1: receiver, freshness (30 s), signature -> 401 (generic)
  *   6. caller: registered_hotkeys from the index, or the public demo hotkey -> 403, checked before
@@ -19,7 +19,7 @@ import { chargeApi } from "@/lib/limiter";
  *   7. the nonce -> 401 on a replay
  *   8. ?model= -> 400 missing, 404 not the signed list's model
  * The data read (4) sits before verification because the receiver comes from the signed list; it
- * is a data-cache hit, so unauthenticated traffic still costs no Blob operation.
+ * is a read-cache hit (missing documents included), so unauthenticated traffic still costs no Blob operation.
  *
  * 200: lib/buyerApi.ts apiBody. Every response is Cache-Control: no-store (it depends on auth).
  */

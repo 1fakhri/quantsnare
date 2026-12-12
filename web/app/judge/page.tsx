@@ -30,7 +30,7 @@ import type { Scoreboard } from "@/lib/schema";
 import { isLocalNetwork } from "@/lib/status";
 
 /*
- * ISR like `/`: re-render at most every 5 min from the data cache (no Blob read). Reads the cached
+ * ISR like `/`: re-render at most every 5 min from the read cache (no Blob read). Reads the cached
  * scoreboard (index.json, the latest revealed round, verdicts/latest.json); see lib/data.ts.
  * With zero revealed rounds every step renders with placeholders.
  */

@@ -34,7 +34,7 @@ import { ignoreListSnippet } from "@/lib/status";
 /*
  * Re-render at most every 5 min. Relative times, staleness and "didn't reveal" are also re-derived
  * on the client from the embedded timestamps, since ISR can serve an old render.
- * The Blob fetches keep their own revalidate (lib/data.ts), so a re-render reads the data cache,
+ * The Blob reads keep their own revalidate (lib/data.ts), so a re-render reads the read cache,
  * not the store: this costs no Blob operations.
  */
 export const revalidate = 300;

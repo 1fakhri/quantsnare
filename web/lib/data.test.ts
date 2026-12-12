@@ -17,6 +17,7 @@ import {
   lookupRound,
   makeFeed,
 } from "./data";
+import { nextCache } from "@/test/nextCache";
 
 const BASE = "https://store.public.blob.vercel-storage.com";
 type Docs = Record<string, unknown>;
@@ -85,6 +86,8 @@ describe("getScoreboard", () => {
     expect(sb!.verdicts?.payload.verdicts.map((v) => v.provider_slug)).toContain("nebius/fp4");
   });
 
+  // the fetch's next options are passed through for reads outside unstable_cache; inside it they are
+  // inert (no-store), and the entry's own tags are asserted in "the read cache" below
   it("tags index and verdicts 'latest' (2 h fallback); a revealed round only round-<id> (24 h)", async () => {
     serve(ALL);
     await getScoreboard();
@@ -470,5 +473,61 @@ describe("getRevealedRound / makeFeed", () => {
     const sb = await feed.getScoreboard();
     expect(sb?.latestRevealed?.id).toBe(1);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("the read cache (unstable_cache entries; test/nextCache.ts in store mode)", () => {
+  /** A 200 whose body stream dies after the first bytes, as an undici read cut mid-body does. */
+  function droppedBody() {
+    let sent = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(new TextEncoder().encode('{"schema_version": 1, "rou'));
+        } else controller.error(new TypeError("terminated"));
+      },
+    });
+    return new Response(body, { status: 200 });
+  }
+
+  it("a connection dropped mid-body is unavailable, not malformed: nothing cached, 60 s quiet, then re-read", async () => {
+    nextCache.mode = "store";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      fetchMock = vi.fn(async () => droppedBody());
+      vi.stubGlobal("fetch", fetchMock);
+      await expect(getScoreboard()).rejects.toBeInstanceOf(FeedUnavailableError);
+      expect(nextCache.store.has("qs-blob-doc|index.json")).toBe(false); // a throw is never an entry
+      expect(warn).not.toHaveBeenCalled(); // not reported as a malformed document
+      const reads = fetchMock.mock.calls.length;
+      await expect(getScoreboard()).rejects.toBeInstanceOf(FeedUnavailableError);
+      expect(fetchMock).toHaveBeenCalledTimes(reads); // inside the 60 s failure memo
+      vi.setSystemTime(Date.now() + 61_000);
+      serve(ALL);
+      expect((await getScoreboard())?.latestRevealed?.id).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bytes that arrive whole but aren't JSON are malformed, and that is cached like a 404", async () => {
+    nextCache.mode = "store";
+    serve({ ...ALL, "index.json": "{not json" });
+    expect(await getScoreboard()).toBeNull();
+    expect(nextCache.store.get("qs-blob-doc|index.json")).toEqual({ found: false, malformed: true });
+    fetchMock.mockClear();
+    expect(await getScoreboard()).toBeNull();
+    expect(urls()).not.toContain("index.json");
+  });
+
+  it("each document is one entry carrying its fetch's tags and revalidate (the only cache layer)", async () => {
+    nextCache.mode = "store";
+    serve(ALL);
+    await getScoreboard();
+    const byKey = Object.fromEntries(nextCache.calls.map((c) => [c.key, c]));
+    expect(byKey["qs-blob-doc|index.json"]).toMatchObject({ tags: ["latest"], revalidate: 7200 });
+    expect(byKey["qs-blob-doc|verdicts/latest.json"]).toMatchObject({ tags: ["latest"], revalidate: 7200 });
+    expect(byKey["qs-blob-doc|rounds/1.json"]).toMatchObject({ tags: ["round-1"], revalidate: 86400 });
   });
 });

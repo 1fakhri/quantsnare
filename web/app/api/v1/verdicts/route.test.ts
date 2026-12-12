@@ -151,15 +151,13 @@ describe("GET /api/v1/verdicts: 200", () => {
     for (let i = 0; i < 3; i++) {
       fetchMock.mockClear();
       expect((await GET(await signed({ ip: freshIp() }))).status).toBe(200);
-      const calls = fetchMock.mock.calls.map(([url, init]) => ({ path: String(url).slice(BASE.length + 1), init }));
-      // first call fills the cache (2 tagged reads); every later call is served from it
-      expect(calls.map((c) => c.path).sort()).toEqual(i === 0 ? ["index.json", "verdicts/latest.json"] : []);
-      for (const { init } of calls) {
-        expect(init.cache).toBeUndefined(); // never "no-store"
-        expect(init.next.tags).toEqual(["latest"]); // on-demand revalidation by the validator's ping
-        expect(init.next.revalidate).toBeGreaterThanOrEqual(3600);
-      }
+      const paths = fetchMock.mock.calls.map(([url]) => String(url).slice(BASE.length + 1));
+      // first call fills the read cache (one entry per document); every later call is served from it
+      expect(paths.sort()).toEqual(i === 0 ? ["index.json", "verdicts/latest.json"] : []);
     }
+    // the unstable_cache entries are the only cache layer (the fetch inside runs no-store), so the
+    // ping's tag and the fallback are asserted on them
+    expect(new Set(cacheCalls.map((c) => c.key))).toEqual(new Set(["qs-blob-doc|index.json", "qs-blob-doc|verdicts/latest.json"]));
     for (const c of cacheCalls) {
       expect(c.tags).toEqual(["latest"]); // a reveal's ping expires it
       expect(c.revalidate).toBe(7200); // fallback <= 7200 s

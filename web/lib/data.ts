@@ -1,7 +1,8 @@
 /**
  * Typed, validated reads of the public Blob documents (server-side only).
  *
- * Freshness: on-demand, not polling. Every read is a tagged `fetch` held in Next's data cache:
+ * Freshness: on-demand, not polling. Every read is one `unstable_cache` entry per document (the
+ * only cache layer: Next runs the fetch inside it as no-store), with tags and revalidate:
  *   index.json, verdicts/latest.json   tags ["latest"]       revalidate 7200 s (= round spacing)
  *   rounds/<id>.json                   tags ["round-<id>"]   revalidate 86400 s; fetched ONLY for
  *                                      ids the index lists as "revealed" (a revealed round never
@@ -22,12 +23,15 @@
  *   old rounds at most the 50 indexed revealed rounds, daily  <= 50/day -> 1,500 / 30 d
  *   copier adversary + `quantsnare verify`                    ~  50/day -> 1,500 / 30 d
  *   unlisted / 404 round ids: 0 (never fetched)
- *   missing documents: 0 extra. Next's fetch cache keeps only 200s, so each read also goes through
- *              an unstable_cache entry with the same tags and revalidate that keeps a 404 (or bad
- *              JSON) as a value: a missing index.json or verdicts/latest.json costs one read per
- *              ping or 2 h fallback, the same lines as above, however often pages or the API ask
- *   outages:   a failed read (network, 5xx) isn't cached by Next; each instance remembers it for
- *              FAILURE_MEMO_S = 60 s and answers FeedUnavailableError without a fetch meanwhile
+ *   missing documents: 0 extra. The entry keeps a 404 (or whole bytes that aren't JSON) as a value,
+ *              unlike Next's fetch cache, which keeps only 200s: a missing index.json or
+ *              verdicts/latest.json costs one read per ping or 2 h fallback, the same lines as
+ *              above, however often pages or the API ask
+ *   outages:   a failed read (network, 5xx, a body cut off mid-stream) throws and is never an
+ *              entry; each instance remembers it for FAILURE_MEMO_S = 60 s and answers
+ *              FeedUnavailableError without a fetch meanwhile
+ *   deploys:   the entry key includes the closure's source text, so a build that changes it starts
+ *              cold: about one read per document per such deploy (mostly CDN HITs), negligible
  *   total <= 7,470 at the configured write cap (8,720 at the Hobby write limit), < 10,000
  * In practice it is far lower: re-reading an unchanged blob is a CDN HIT (not charged; the store
  * holds objects for hours past their 60 s max-age and purges on overwrite), so the settle pass and
@@ -36,8 +40,8 @@
  * round id the index does not list as revealed.
  *
  * Page cadence: app/page.tsx re-renders at most every 300 s (`export const revalidate`). That only
- * re-runs the render (fresh relative times, staleness, the reveal clock); the fetches below keep
- * their own revalidate, so a page re-render is served from the data cache and costs no Blob read.
+ * re-runs the render (fresh relative times, staleness, the reveal clock); the cached reads below keep
+ * their own revalidate, so a page re-render is served from the read cache and costs no Blob read.
  *
  * Known-truth lookback (Task 12): at most 5 revealed round documents per data-cache period, each
  * cached 24 h like any revealed round, so it adds nothing beyond the "old rounds" line above.
@@ -128,10 +132,18 @@ async function fetchDoc(path: string, tags: string[], revalidate: number): Promi
   }
   if (res.status === 404) return { found: false, malformed: false };
   if (!res.ok) throw new FeedUnavailableError(`${path}: HTTP ${res.status}`);
+  // Inside unstable_cache the fetch is no-store, so the body streams from the network: a dropped
+  // connection here is the store being unreachable (thrown, never cached), not a malformed document.
+  let text: string;
   try {
-    return { found: true, body: await res.json() };
+    text = await res.text();
+  } catch (err) {
+    throw new FeedUnavailableError(`${path}: body ${(err as Error).name}`);
+  }
+  try {
+    return { found: true, body: JSON.parse(text) };
   } catch {
-    return { found: false, malformed: true };
+    return { found: false, malformed: true }; // bytes arrived whole and aren't JSON: cached like a 404
   }
 }
 
@@ -149,8 +161,9 @@ const blobRead: DocReader = async (path, tags, revalidate) => {
   if (failed && Date.now() < failed.until) throw new FeedUnavailableError(failed.message);
   let outcome: ReadOutcome;
   try {
-    // Next's fetch cache keeps only 200s; this entry also keeps a 404 or bad JSON, under the same
-    // tags and revalidate, so a missing document is re-read once per ping or fallback, not per call.
+    // The only cache layer (the fetch inside runs no-store). It keeps a 404 or bad JSON as a value,
+    // under the document's tags and revalidate, so a missing document is re-read once per ping or
+    // fallback, not per call. A throw is never stored: the failure memo above covers it.
     outcome = await unstable_cache(() => fetchDoc(path, tags, revalidate), ["qs-blob-doc", path], { tags, revalidate })();
   } catch (err) {
     if (err instanceof FeedUnavailableError && !err.message.includes("BLOB_BASE_URL")) {
@@ -211,8 +224,8 @@ export function makeFeed(read: DocReader) {
 
   /**
    * Reads rounds/<id>.json only when the index lists `id` as revealed; everything else is answered
-   * from the index without a Blob read (Next caches only 200s, so fetching unlisted ids would let
-   * any visitor spend the read quota).
+   * from the index without a Blob read (each unlisted id fetched would be a new cache entry and a
+   * Blob read, so any visitor could spend the read quota).
    */
   async function readRound(id: number, index: PublicIndex | null): Promise<RoundLookup> {
     if (!index) return { round: null, reason: "not_found" };
