@@ -197,7 +197,31 @@ describe("costFigures", () => {
       scored: round.miners.filter((m) => m.score > 0).length,
       // round 1: one real target (streamlake) was unavailable, so 4 verdicts of 5 targets
       targetsUnavailable: 1,
+      unprobed: 0,
+      spend: null,
     });
+  });
+
+  it("an unprobed miner was never queried; the document's spend is carried as is", () => {
+    const r = clone(round);
+    const copier = r.miners.find((m) => m.kind === "copier")!;
+    Object.assign(copier, { verdicts: {}, score: 0, unprobed: true });
+    r.spend = { per_set_cap: 0.18, round_cap: 0.54, sets_total: 4, sets_probed: 3, sets_refused_calls: 1 };
+    const c = costFigures(r);
+    expect(c.queried).toBe(round.miners.length - 1);
+    expect(c.unprobed).toBe(1);
+    expect(c.spend).toEqual(r.spend);
+  });
+});
+
+describe("revealedMatrix: an unprobed miner's column", () => {
+  it("is marked unprobed (its cells have no P: shown as 'not probed', never as a 0.5 answer)", () => {
+    const r = clone(round);
+    const copier = r.miners.find((m) => m.kind === "copier")!;
+    Object.assign(copier, { verdicts: {}, score: 0, unprobed: true });
+    const cols = revealedMatrix(r).groups.flatMap((g) => g.columns);
+    expect(cols.find((c) => c.kind === "copier")!.unprobed).toBe(true);
+    expect(cols.find((c) => c.kind === "reference")!.unprobed).toBe(false);
   });
 });
 

@@ -37,6 +37,8 @@ export const FIXTURE_NAMES = [
   "incentive",
   "incentive-one",
   "incentive-zero",
+  // the validator's spend cap (f7f6be2): round 3 left one probe set unprobed and carries a spend summary
+  "unprobed",
 ] as const;
 export type FixtureName = (typeof FIXTURE_NAMES)[number];
 

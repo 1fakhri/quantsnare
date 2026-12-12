@@ -32,3 +32,13 @@ describe("CopyField: nothing is clipped without a cue (UI gate 1, M13)", () => {
     expect(button.className).toContain("max-sm:h-auto");
   });
 });
+
+describe("CopyField: disabled with a reason (UI gate 1 minor: an empty /judge copies nothing dead)", () => {
+  it("the button is disabled and names why; the value is dimmed", () => {
+    render(<CopyField primary label="Recompute a round's plan hash" value="curl …/rounds/1.json" buttonLabel="Copy verify command" disabled="Available after the first reveal" />);
+    const button = screen.getByRole("button", { name: "Available after the first reveal" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Copy verify command" })).toBeNull();
+    expect(screen.getByLabelText("Recompute a round's plan hash", { selector: "pre" }).className).toContain("text-fg-3");
+  });
+});

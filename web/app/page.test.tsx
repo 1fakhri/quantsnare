@@ -78,6 +78,10 @@ describe("Home: live data path", () => {
     expect(copy.className).not.toContain("bg-accent");
     expect(screen.getByText("OpenRouter request · provider (empty list)")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Verify it yourself →" }).className).toContain("bg-accent");
+    // C8: the 4/8 sections' left column sticks; the real-provider one carries a mini table of contents
+    const toc = screen.getByRole("navigation", { name: "Below the fold" });
+    expect([...toc.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["#verdicts", "#known-truth", "#how", "#incentive"]);
+    expect(toc.closest("[data-sticky]")!.className).toContain("lg:sticky");
     expect(screen.getByTestId("list-note").textContent).toContain("Closest call: alibaba P = 0.55 (uncertain; lists add ≥ 0.6)");
     expect(screen.queryByText(/New here\?/)).toBeNull();
     // B2: the fp4 control is named, computed from the plan
@@ -91,7 +95,9 @@ describe("Home: live data path", () => {
     // known-truth check from the same round: nebius/fp4 is uncertain, so "not flagged ✗"
     expect(container.textContent).toMatch(/nebius\/fp4 declares fp4.*audited against "BF16".*reference cerebras\/fp16.*not flagged/);
     expect(container.textContent).toContain("Built with Claude Code");
-    expect(screen.getByRole("link", { name: /github/i }).getAttribute("href")).toBe("https://github.com/1fakhri/quantsnare");
+    // the repo is private until submission: the footer shows it STAGED, never a link that 404s
+    expect(document.querySelector('footer a[href*="github.com"]')).toBeNull();
+    expect(document.querySelector("footer")!.textContent).toMatch(/github\.com\/1fakhri\/quantsnare\s*STAGED/);
     // M-1: the validator's store origin is never published in a page
     expect(document.documentElement.outerHTML).not.toContain("blob.vercel-storage.com");
   });

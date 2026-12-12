@@ -1,11 +1,24 @@
 import type { ReactNode } from "react";
+import { StaleBanner } from "./StaleBanner";
 
 /**
  * Wordmark row plus the judge entry point (/judge). `badge` carries honest run-state disclosures
- * (e.g. LOCAL CHAIN) and is never hidden. `current` marks the page the visitor is on.
+ * (e.g. LOCAL CHAIN) and is never hidden. `current` marks the page the visitor is on. `stale` (the
+ * index's updated_at) puts the one stale treatment, a slim banner, directly under the header.
  */
-export function SiteHeader({ badge, meta, current }: { badge?: ReactNode; meta?: ReactNode; current?: "judge" }) {
+export function SiteHeader({
+  badge,
+  meta,
+  current,
+  stale,
+}: {
+  badge?: ReactNode;
+  meta?: ReactNode;
+  current?: "judge";
+  stale?: { updatedAt: string; renderedAtMs: number };
+}) {
   return (
+    <>
     <header className="flex min-h-16 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b border-line py-3">
       <a href="/" className="flex items-center gap-2.5 rounded-control text-body font-semibold tracking-tight text-fg-1">
         <svg aria-hidden viewBox="0 0 32 32" className="size-6">
@@ -29,6 +42,8 @@ export function SiteHeader({ badge, meta, current }: { badge?: ReactNode; meta?:
         </nav>
       </div>
     </header>
+    {stale && <StaleBanner updatedAt={stale.updatedAt} renderedAtMs={stale.renderedAtMs} />}
+    </>
   );
 }
 
@@ -44,7 +59,9 @@ export function FixtureBadge() {
 export function LocalChainBadge() {
   return (
     <span className="inline-flex h-7 items-center rounded-pill border border-line-strong bg-surface-2 px-3 font-mono text-label tracking-[0.08em] text-fg-1">
-      LOCAL CHAIN · testnet pending
+      {/* below sm the pill drops "CHAIN" so the nav link fits on the second header row (UI gate 1 minor) */}
+      <span className="max-sm:sr-only">LOCAL CHAIN · testnet pending</span>
+      <span aria-hidden className="sm:hidden">LOCAL · testnet pending</span>
     </span>
   );
 }

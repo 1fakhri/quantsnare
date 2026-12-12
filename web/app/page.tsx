@@ -120,17 +120,48 @@ function Headline({ model }: { model: string }) {
   );
 }
 
-function Section({ id, title, lede, children }: { id: string; title: string; lede: React.ReactNode; children: React.ReactNode }) {
+/**
+ * A calm 4/8 section. The left heading and lede stick beside a long right column (UI gate 1, C8), so
+ * the column never becomes a dead gutter; `nav` adds a mini table of contents under the lede.
+ */
+function Section({ id, title, lede, nav, children }: { id: string; title: string; lede: React.ReactNode; nav?: React.ReactNode; children: React.ReactNode }) {
   return (
     <section aria-labelledby={id} className="grid grid-cols-1 gap-6 border-t border-line py-16 md:py-24 lg:grid-cols-12 lg:gap-10">
-      <div className="lg:col-span-4">
+      <div data-sticky className="lg:sticky lg:top-6 lg:col-span-4 lg:self-start">
         <h2 id={id} className="text-h3 font-medium tracking-tight text-fg-1">
           {title}
         </h2>
         <p className="mt-3 max-w-[42ch] text-pretty text-meta text-fg-2">{lede}</p>
+        {nav}
       </div>
       <div className="min-w-0 lg:col-span-8">{children}</div>
     </section>
+  );
+}
+
+/** The real-provider section's mini table of contents for everything below the fold (C8). */
+function PageToc() {
+  const links: [string, string][] = [
+    ["Verdicts", "verdicts"],
+    ["Known truth", "known-truth"],
+    ["How it works", "how"],
+    ["Incentive", "incentive"],
+  ];
+  return (
+    <nav aria-label="Below the fold" className="mt-6 max-lg:hidden">
+      <ul className="flex flex-col">
+        {links.map(([label, id]) => (
+          <li key={id}>
+            <a
+              href={`#${id}`}
+              className="-mx-2 inline-flex min-h-11 w-fit items-center rounded-control px-2 text-meta text-fg-2 underline decoration-line-strong underline-offset-4 hover:bg-surface-2 hover:text-fg-1 hover:decoration-fg-2"
+            >
+              {label}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </nav>
   );
 }
 
@@ -161,7 +192,7 @@ function NoRoundsYet({ nowMs, fixture }: { nowMs: number; fixture: boolean }) {
             />
           </div>
           <div className="flex flex-col gap-4 xl:col-span-5">
-            <RoundClock clock={{ kind: "none" }} stale={false} paused={false} />
+            <RoundClock clock={{ kind: "none" }} paused={false} />
             <EndpointStrip strip={strip} />
           </div>
         </section>
@@ -228,6 +259,7 @@ function Board({ sb, nowMs, fixture, hero, fallbackFrom, cost, buyerList, signed
           ) : undefined
         }
         meta={`netuid ${index.netuid}`}
+        stale={{ updatedAt: index.updated_at, renderedAtMs: nowMs }}
       />
       {hero && (
         <RememberHero
@@ -313,6 +345,7 @@ function Board({ sb, nowMs, fixture, hero, fallbackFrom, cost, buyerList, signed
         <Section
           id="verdicts"
           title="Real-provider verdicts"
+          nav={<PageToc />}
           lede={
             <>
               P(degraded) for each real OpenRouter endpoint in round {verdicts?.payload.round_id ?? "—"}, from the

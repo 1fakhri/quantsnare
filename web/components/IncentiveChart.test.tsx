@@ -58,9 +58,9 @@ describe("IncentiveChart", () => {
       "Reference detector",
       "Always-clean",
       "Copier",
-      "Sybil ×5 (summed)",
+      "Sybil ×5 (one answer, split 5 ways)",
       "Fingerprint lookup",
-      "External miners",
+      "External",
     ]);
   });
 
@@ -72,6 +72,9 @@ describe("IncentiveChart", () => {
     expect(screen.queryByRole("table")).toBeNull();
     await user.click(toggle);
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    // the label names what a press does next; pressed wears the accent-soft fill
+    expect(toggle.textContent).toBe("Chart view");
+    expect(toggle.className).toContain("bg-accent-soft");
     const table = screen.getByRole("table", { name: /incentive per miner kind/i });
     const headers = within(table).getAllByRole("columnheader").map((h) => h.textContent);
     expect(headers).toEqual([
@@ -79,20 +82,20 @@ describe("IncentiveChart", () => {
       "Reference detector",
       "Always-clean",
       "Copier",
-      "Sybil ×5 (summed)",
+      "Sybil ×5 (one answer, split 5 ways)",
       "Fingerprint lookup",
-      "External miners",
+      "External",
     ]);
     // one row per round, newest first, values in mono
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows.map((r) => within(r).getByRole("rowheader").textContent)).toEqual(["3", "2", "1"]);
     expect(within(rows[0]).getAllByRole("cell").map((c) => c.textContent)).toEqual([
-      "0.5500",
-      "0.0000",
-      "0.0400",
-      "0.2800",
-      "0.0100",
-      "0.1200",
+      "55.0%",
+      "0.0%",
+      "4.0%",
+      "28.0%",
+      "1.0%",
+      "12.0%",
     ]);
     // the chart is gone while the table shows; toggling back restores it
     expect(screen.queryByRole("group", { name: /incentive by round chart/i })).toBeNull();
@@ -126,8 +129,8 @@ describe("IncentiveChart", () => {
       "lookup",
       "always_clean",
     ]);
-    expect(rows[0].textContent).toContain("0.5500");
-    expect(rows[0].querySelector(".font-mono")?.textContent).toBe("0.5500");
+    expect(rows[0].textContent).toContain("55.0%");
+    expect(rows[0].querySelector(".font-mono")?.textContent).toBe("55.0%");
     fireEvent.keyDown(chart, { key: "ArrowLeft" });
     expect(within(tip()).getByText("Round 2")).toBeTruthy();
     fireEvent.keyDown(chart, { key: "Home" });
@@ -139,7 +142,7 @@ describe("IncentiveChart", () => {
     fireEvent.keyDown(chart, { key: "ArrowRight" });
     expect(within(tip()).getByText("Round 3")).toBeTruthy();
     // a screen reader hears the same readout
-    expect(screen.getByRole("status").textContent).toMatch(/Round 3: Reference detector 0\.5500/);
+    expect(screen.getByRole("status").textContent).toMatch(/Round 3: Reference detector 55\.0%/);
     fireEvent.keyDown(chart, { key: "Escape" });
     expect(screen.queryByTestId("chart-tooltip")).toBeNull();
     fireEvent.blur(chart);
@@ -203,7 +206,7 @@ describe("IncentiveChart", () => {
     expect(groups).toHaveLength(1);
     expect(groups[0].getAttribute("data-coincident")).toBe("reference always_clean copier sybil lookup");
     expect(groups[0].querySelector("circle")!.getAttribute("fill")).toBe("var(--text-2)");
-    expect(groups[0].querySelector("[data-coincident-label]")!.textContent).toBe("5 kinds · 0.0000");
+    expect(groups[0].querySelector("[data-coincident-label]")!.textContent).toBe("5 kinds · 0.0%");
     // no series-coloured marker anywhere
     for (const c of container.querySelectorAll("circle")) expect(c.getAttribute("fill")).not.toMatch(/--data-/);
   });
@@ -214,17 +217,58 @@ describe("IncentiveChart", () => {
     expect(dots).toHaveLength(1);
     expect(dots[0].getAttribute("fill")).toBe("var(--data-reference)");
     expect(container.querySelector("[data-coincident]")!.getAttribute("data-coincident")).toBe("copier lookup");
-    expect(container.querySelector("[data-coincident-label]")!.textContent).toBe("2 kinds · 0.0000");
+    expect(container.querySelector("[data-coincident-label]")!.textContent).toBe("2 kinds · 0.0%");
   });
 
   it("coincident line ends get the neutral marker too (all-zero over several rounds)", () => {
     const { container } = render(<IncentiveChart series={[s("reference", 0, 0, 0), s("copier", 0, 0, 0), s("sybil", 0, 0, 0)]} />);
-    expect(container.querySelectorAll("path[data-line]")).toHaveLength(3);
+    // M8: every span coincides, so no series colour paints it: one neutral dashed line instead
+    for (const p of container.querySelectorAll("path[data-line]")) expect(p.getAttribute("d")).toBe("");
+    expect(container.querySelectorAll("path[data-coincident-line]")).toHaveLength(1);
     expect(container.querySelectorAll("circle[data-last]")).toHaveLength(0);
-    expect(container.querySelector("[data-coincident-label]")!.textContent).toBe("3 kinds · 0.0000");
+    expect(container.querySelector("[data-coincident-label]")!.textContent).toBe("3 kinds · 0.0%");
     // the crosshair highlight merges the same way
     fireEvent.focus(screen.getByRole("group", { name: /incentive by round chart/i }));
     expect(container.querySelectorAll("circle[data-coincident-active]")).toHaveLength(1);
+  });
+
+  it("M8: a span where kinds coincide (equal at display precision) is drawn once, neutral --text-2 dashed, labelled 'N kinds'", () => {
+    const { container } = render(
+      <IncentiveChart series={[s("reference", 0.5, 0.6, 0.6), s("copier", 0, 0, 0.1), s("lookup", 0, 0.0002, 0.2)]} />,
+    );
+    // copier and lookup read 0.0% at rounds 1 and 2: that span is one neutral dashed segment
+    const merged = container.querySelectorAll("path[data-coincident-line]");
+    expect(merged).toHaveLength(1);
+    expect(merged[0].getAttribute("stroke")).toBe("var(--text-2)");
+    expect(merged[0].getAttribute("stroke-dasharray")).toBeTruthy();
+    expect(merged[0].getAttribute("data-kinds")).toBe("copier lookup");
+    expect(container.querySelector("[data-coincident-line-label]")!.textContent).toBe("2 kinds");
+    // each series draws only its own spans: copier's path starts at round 2, not round 1
+    const d = (k: string) => container.querySelector(`[data-series="${k}"] path[data-line]`)!.getAttribute("d")!;
+    expect(d("copier").match(/M/g)).toHaveLength(1);
+    expect(d("reference").match(/L/g)).toHaveLength(2);
+  });
+
+  it("C4: markers merge only when equal at display precision; close but different ones are nudged apart", () => {
+    // 35.3% vs 35.1%: about 1 px apart, never one grey dot standing for both
+    const { container } = render(<IncentiveChart series={[s("reference", 0.3532), s("sybil", 0.3505)]} />);
+    expect(container.querySelector("[data-coincident]")).toBeNull();
+    const dots = [...container.querySelectorAll("circle[data-dot]")].map((c) => Number(c.getAttribute("cy")));
+    expect(dots).toHaveLength(2);
+    expect(Math.abs(dots[0] - dots[1])).toBeGreaterThanOrEqual(8);
+  });
+
+  it("labels on the plot wear a surface-coloured halo, so they never sit on a line", () => {
+    const { container } = render(<IncentiveChart series={[s("reference", 0, 0), s("copier", 0, 0)]} />);
+    const label = container.querySelector("[data-coincident-label]")!;
+    expect(label.getAttribute("stroke")).toBe("var(--surface-1)");
+    expect(label.getAttribute("paint-order")).toBe("stroke");
+  });
+
+  it("M10: the y axis reads percentages with 1 decimal", () => {
+    const { container } = render(<IncentiveChart series={SIX} />);
+    const ticks = [...container.querySelectorAll("[data-y-tick]")].map((t) => t.textContent);
+    expect(ticks).toEqual(["0.0%", "20.0%", "40.0%", "60.0%"]);
   });
 
   it("a tap (pointerdown, no move) picks the nearest round; the status readout stays quiet for pointer moves", () => {

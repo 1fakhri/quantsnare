@@ -21,6 +21,15 @@ describe("RoundSchema: spend cap fields (validator L-1 fix)", () => {
     expect(parsed.miners[1]?.unprobed).toBeUndefined();
   });
 
+  it("an unprobed miner may omit its score (read as 0); a probed one may not", () => {
+    const { score: _drop, ...noScore } = round1.miners[0];
+    const unprobed = RoundSchema.parse({ ...round1, miners: [{ ...noScore, verdicts: {}, unprobed: true }, ...round1.miners.slice(1)] });
+    if (unprobed.status !== "revealed") throw new Error("not revealed");
+    expect(unprobed.miners[0].score).toBe(0);
+    expect(unprobed.miners[0].unprobed).toBe(true);
+    expect(RoundSchema.safeParse({ ...round1, miners: [noScore, ...round1.miners.slice(1)] }).success).toBe(false);
+  });
+
   it("rejects a malformed spend object", () => {
     const bad = { ...round1, spend: { per_set_cap: "0.02" } };
     expect(RoundSchema.safeParse(bad).success).toBe(false);

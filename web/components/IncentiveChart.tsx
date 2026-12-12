@@ -3,7 +3,7 @@
 import { ChartLine, Table } from "@phosphor-icons/react/dist/ssr";
 import { useEffect, useMemo, useState, type Dispatch, type KeyboardEvent, type PointerEvent, type SetStateAction } from "react";
 import { cn } from "@/lib/cn";
-import { niceTicks, seriesColor, seriesLabel, slotOf } from "@/lib/miners";
+import { incentivePct, niceTicks, seriesColor, seriesLabel, slotOf } from "@/lib/miners";
 import type { Series } from "@/lib/schema";
 import { EmptyState } from "./EmptyState";
 
@@ -21,15 +21,21 @@ const END_LABEL_W = 150;
 const LABEL_GAP = 16;
 /** Below this chart width end labels drop (the 390 px layout). */
 const END_LABEL_MIN_W = 640;
-const fmt = (v: number) => v.toFixed(4);
-/** Markers closer than one radius (px) at the same round coincide: one neutral marker stands for them. */
-const COINCIDE_PX = 4;
+/** Incentive reads as a percentage with 1 decimal everywhere (UI gate 1, M10). */
+const fmt = incentivePct;
+/** Distinct markers at one round sit at least this far apart (px): nudged, never merged (C4). */
+const MIN_SEP = 8;
+/** Labels on the plot sit at least this far apart (px). */
+const LABEL_SEP = 14;
+/** A halo in the surface colour keeps a label legible where it crosses a line (C4). */
+const HALO = { stroke: "var(--surface-1)", strokeWidth: 4, paintOrder: "stroke", strokeLinejoin: "round" } as const;
 
 type Mark = { kind: string; value: number; cx: number; cy: number };
 
 /**
- * Groups markers that sit on top of each other (same x, y within COINCIDE_PX). A coincident group
- * must never show as the colour of whichever series happens to be painted last.
+ * Groups markers that stand for the same shown value (same round, equal at display precision,
+ * UI gate 1 C4). A coincident group must never show as the colour of whichever series is painted
+ * last; values that merely sit close stay separate (and get nudged apart, see `placeGroups`).
  */
 export function coincidentGroups(marks: Mark[]): Mark[][] {
   const sorted = [...marks].sort((a, b) => a.cx - b.cx || a.cy - b.cy || slotOf(a.kind) - slotOf(b.kind));
@@ -37,16 +43,92 @@ export function coincidentGroups(marks: Mark[]): Mark[][] {
   for (const m of sorted) {
     const g = groups[groups.length - 1];
     const prev = g?.[g.length - 1];
-    if (prev && Math.abs(prev.cx - m.cx) < 0.5 && m.cy - prev.cy < COINCIDE_PX) g.push(m);
+    if (prev && Math.abs(prev.cx - m.cx) < 0.5 && fmt(prev.value) === fmt(m.value)) g.push(m);
     else groups.push([m]);
   }
   return groups;
 }
 
-/** "5 kinds · 0.0000" ("≈" when the values differ below the marker's size). */
+/**
+ * Where each group's marker is drawn: at its value, except that markers at one round closer than
+ * `sep` px are pushed apart upward from the lowest (the axis holds the crowd at 0), so every
+ * colour stays visible. Returns one y per group, in the groups' order.
+ */
+function placeGroups(groups: Mark[][], sep: number): number[] {
+  const ys = groups.map((g) => g[0].cy);
+  const byX = new Map<number, number[]>();
+  groups.forEach((g, i) => {
+    const key = Math.round(g[0].cx * 2);
+    byX.set(key, [...(byX.get(key) ?? []), i]);
+  });
+  for (const idx of byX.values()) {
+    const order = [...idx].sort((a, b) => ys[b] - ys[a]); // lowest on screen first
+    for (let k = 1; k < order.length; k++) {
+      const below = ys[order[k - 1]];
+      if (ys[order[k]] > below - sep) ys[order[k]] = below - sep;
+    }
+  }
+  return ys;
+}
+
+/** "5 kinds · 0.0%": every member reads this value at display precision. */
 function groupLabel(g: Mark[]): string {
-  const same = g.every((m) => fmt(m.value) === fmt(g[0].value));
-  return `${g.length} kinds · ${same ? "" : "≈"}${fmt(g[0].value)}`;
+  return `${g.length} kinds · ${fmt(g[0].value)}`;
+}
+
+type Point = { round_id: number; value: number };
+/** A run of rounds where two or more kinds read the same at display precision (M8): drawn once. */
+export type CoincidentRun = { kinds: string[]; points: Point[] };
+
+/**
+ * Segments (consecutive points of a series) that coincide with another visible series' segment,
+ * equal at display precision at both ends, are taken out of each series' own path and drawn once
+ * as a neutral dashed run: a shared line never shows the colour painted last (UI gate 1, M8).
+ */
+export function coincidentRuns(visible: Series[]): { own: Map<string, [Point, Point][]>; runs: CoincidentRun[] } {
+  const own = new Map<string, [Point, Point][]>();
+  const spans = new Map<string, { kinds: string[]; a: Point; b: Point }>();
+  const keyOf = (a: Point, b: Point) => `${a.round_id}:${fmt(a.value)}>${b.round_id}:${fmt(b.value)}`;
+  const count = new Map<string, number>();
+  for (const s of visible) for (let i = 1; i < s.points.length; i++) {
+    const k = keyOf(s.points[i - 1], s.points[i]);
+    count.set(k, (count.get(k) ?? 0) + 1);
+  }
+  for (const s of [...visible].sort((a, b) => slotOf(a.kind) - slotOf(b.kind))) {
+    const segs: [Point, Point][] = [];
+    for (let i = 1; i < s.points.length; i++) {
+      const a = s.points[i - 1];
+      const b = s.points[i];
+      const k = keyOf(a, b);
+      if ((count.get(k) ?? 0) > 1) {
+        const span = spans.get(k) ?? { kinds: [], a, b };
+        span.kinds.push(s.kind);
+        spans.set(k, span);
+      } else segs.push([a, b]);
+    }
+    own.set(s.kind, segs);
+  }
+  // chain spans with the same members over consecutive rounds into runs
+  const runs: CoincidentRun[] = [];
+  for (const sp of [...spans.values()].sort((x, y) => x.a.round_id - y.a.round_id)) {
+    const id = sp.kinds.join(" ");
+    const run = runs.find((r) => r.kinds.join(" ") === id && r.points[r.points.length - 1].round_id === sp.a.round_id && fmt(r.points[r.points.length - 1].value) === fmt(sp.a.value));
+    if (run) run.points.push(sp.b);
+    else runs.push({ kinds: sp.kinds, points: [sp.a, sp.b] });
+  }
+  return { own, runs };
+}
+
+/** "M x,y L x,y …": a new M wherever a segment doesn't start where the last one ended. */
+function segmentsPath(segs: [Point, Point][], x: (id: number) => number, y: (v: number) => number): string {
+  let d = "";
+  let end: Point | null = null;
+  const at = (p: Point) => `${x(p.round_id).toFixed(1)},${y(p.value).toFixed(1)}`;
+  for (const [a, b] of segs) {
+    d += end === a ? `L${at(b)}` : `M${at(a)}L${at(b)}`;
+    end = b;
+  }
+  return d;
 }
 
 /** The container's content width; a viewBox keeps the SVG fitted before the first measure. */
@@ -139,11 +221,12 @@ export function IncentiveChart({ series }: { series: Series[] }) {
           onClick={() => setTable((t) => !t)}
           className={cn(
             "inline-flex h-11 shrink-0 cursor-pointer items-center gap-2 rounded-control border px-3 text-meta font-medium transition-[transform,background-color,border-color] duration-150 active:scale-[0.98]",
-            table ? "border-fg-3 bg-surface-2 text-fg-1" : "border-line-strong text-fg-1 hover:border-fg-3 hover:bg-surface-2",
+            // pressed (the table is showing): the accent-soft fill; the label names the way back
+            table ? "border-fg-3 bg-accent-soft text-fg-1" : "border-line-strong text-fg-1 hover:border-fg-3 hover:bg-surface-2",
           )}
         >
           {table ? <ChartLine aria-hidden weight="regular" className="size-4" /> : <Table aria-hidden weight="regular" className="size-4" />}
-          Table view
+          {table ? "Chart view" : "Table view"}
         </button>
       </div>
 
@@ -169,7 +252,7 @@ export function IncentiveChart({ series }: { series: Series[] }) {
       <figcaption className="flex flex-col gap-1 border-t border-line px-5 py-3 text-meta text-fg-3">
         <span>
           Incentive read at the start of the next round: round N&apos;s weights show up on-chain one round later. Sybil is
-          five hotkeys summed into one series.
+          five hotkeys sending one answer, split five ways: summed into one series.
         </span>
         {single && <span>One round recorded so far: dots now, lines from the second round.</span>}
         {allZero && <span className="text-fg-2">Incentive 0: validator weights not yet applied.</span>}
@@ -272,13 +355,22 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
           .sort((a, b) => b.value - a.value || slotOf(a.kind) - slotOf(b.kind));
   const ax = activeId === null ? 0 : x(activeId);
 
-  // end markers (the dots of a single round) and crosshair markers, with coincident ones grouped
+  // end markers (the dots of a single round) and crosshair markers: equal shown values merge into
+  // one neutral marker; distinct ones keep their colour and are nudged apart (C4)
   const endMark = (s: Series): Mark => {
     const p = s.points[s.points.length - 1];
     return { kind: s.kind, value: p.value, cx: x(p.round_id), cy: y(p.value) };
   };
   const endGroups = coincidentGroups(visible.map(endMark));
-  const soloEnds = new Set(endGroups.filter((g) => g.length === 1).map((g) => g[0].kind));
+  const endYs = placeGroups(endGroups, MIN_SEP);
+  const endY = new Map(endGroups.map((g, i) => [g, endYs[i]]));
+  const soloEndY = new Map(endGroups.filter((g) => g.length === 1).map((g) => [g[0].kind, endY.get(g)!]));
+  const mergedEnds = endGroups.filter((g) => g.length > 1);
+  // their labels: stacked at least LABEL_SEP apart above the markers
+  const labelYs = placeGroups(
+    mergedEnds.map((g) => [{ ...g[0], cy: endY.get(g)! - 10 }]),
+    LABEL_SEP,
+  );
   const activeMarks: Mark[] =
     activeId === null
       ? []
@@ -287,7 +379,12 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
           return p ? [{ kind: s.kind, value: p.value, cx: ax, cy: y(p.value) }] : [];
         });
   const activeGroups = coincidentGroups(activeMarks);
-  const soloActive = new Set(activeGroups.filter((g) => g.length === 1).map((g) => g[0].kind));
+  const activeYs = placeGroups(activeGroups, MIN_SEP);
+  const soloActiveY = new Map(activeGroups.flatMap((g, i) => (g.length === 1 ? [[g[0].kind, activeYs[i]] as const] : [])));
+
+  // M8: spans where kinds read the same are drawn once, neutral and dashed, never in one kind's colour
+  const { own, runs } = single ? { own: new Map<string, [Point, Point][]>(), runs: [] as CoincidentRun[] } : coincidentRuns(visible);
+  const endKinds = new Set(mergedEnds.map((g) => g.map((m) => m.kind).join(" ")));
 
   return (
     <div
@@ -321,8 +418,8 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
               strokeWidth={1}
               shapeRendering="crispEdges"
             />
-            <text x={M.left - 10} y={y(t)} dy="0.32em" textAnchor="end" fill="var(--text-3)" className="font-mono text-[11px] tabular-nums">
-              {t}
+            <text data-y-tick x={M.left - 10} y={y(t)} dy="0.32em" textAnchor="end" fill="var(--text-3)" className="font-mono text-[11px] tabular-nums">
+              {fmt(t)}
             </text>
           </g>
         ))}
@@ -350,69 +447,106 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
           />
         )}
 
+        {/* shared spans first, so each kind's own colour paints over a junction */}
+        {runs.map((r) => (
+          <path
+            key={`run-${r.kinds.join("-")}-${r.points[0].round_id}`}
+            data-coincident-line
+            data-kinds={r.kinds.join(" ")}
+            d={r.points.map((p, i) => `${i ? "L" : "M"}${x(p.round_id).toFixed(1)},${y(p.value).toFixed(1)}`).join("")}
+            fill="none"
+            stroke="var(--text-2)"
+            strokeWidth={2}
+            strokeDasharray="4 4"
+            strokeLinejoin="round"
+          />
+        ))}
+
         {visible.map((s) => {
           const color = seriesColor(s.kind);
           const pts = s.points;
+          const solo = soloEndY.get(s.kind);
+          const at = soloActiveY.get(s.kind);
           return (
             <g key={s.kind} data-series={s.kind}>
               {single ? (
-                soloEnds.has(s.kind) && (
-                  <circle data-dot cx={x(pts[0].round_id)} cy={y(pts[0].value)} r={4} fill={color} stroke="var(--surface-1)" strokeWidth={2} />
+                solo !== undefined && (
+                  <circle data-dot cx={x(pts[0].round_id)} cy={solo} r={4} fill={color} stroke="var(--surface-1)" strokeWidth={2} />
                 )
               ) : (
                 <>
                   <path
                     data-line
-                    d={pts.map((p, i) => `${i ? "L" : "M"}${x(p.round_id).toFixed(1)},${y(p.value).toFixed(1)}`).join("")}
+                    d={segmentsPath(own.get(s.kind) ?? [], x, y)}
                     fill="none"
                     stroke={color}
                     strokeWidth={2}
                     strokeLinejoin="round"
                     strokeLinecap="round"
                   />
-                  {soloEnds.has(s.kind) && (
-                    <circle data-last cx={endMark(s).cx} cy={endMark(s).cy} r={4} fill={color} stroke="var(--surface-1)" strokeWidth={2} />
-                  )}
+                  {solo !== undefined && <circle data-last cx={endMark(s).cx} cy={solo} r={4} fill={color} stroke="var(--surface-1)" strokeWidth={2} />}
                 </>
               )}
-              {soloActive.has(s.kind) && (
-                <circle cx={ax} cy={y(activeMarks.find((m) => m.kind === s.kind)!.value)} r={5} fill={color} stroke="var(--surface-1)" strokeWidth={2} />
-              )}
+              {at !== undefined && <circle cx={ax} cy={at} r={5} fill={color} stroke="var(--surface-1)" strokeWidth={2} />}
             </g>
           );
         })}
 
-        {/* coincident markers: one neutral mark with a text count, never one series' colour */}
-        {endGroups
-          .filter((g) => g.length > 1)
-          .map((g) => {
-            const { cx, cy } = g[0];
-            const left = cx > M.left + plotW * 0.6;
+        {/* a shared run's "N kinds", unless the end marker's label already names the same group */}
+        {runs
+          .filter((r) => !(r.points[r.points.length - 1].round_id === last && endKinds.has(r.kinds.join(" "))))
+          .map((r) => {
+            const mid = r.points[Math.floor((r.points.length - 1) / 2)];
+            const next = r.points[Math.floor((r.points.length - 1) / 2) + 1] ?? mid;
+            const lx = (x(mid.round_id) + x(next.round_id)) / 2;
+            const ly = (y(mid.value) + y(next.value)) / 2 - 8;
             return (
-              <g key={`end-${cx}-${cy}`} data-coincident={g.map((m) => m.kind).join(" ")}>
-                <circle cx={cx} cy={cy} r={4} fill="var(--text-2)" stroke="var(--surface-1)" strokeWidth={2} />
-                <text
-                  data-coincident-label
-                  x={left ? cx - 10 : cx + 10}
-                  y={cy - 10}
-                  textAnchor={left ? "end" : "start"}
-                  fill="var(--text-2)"
-                  className="font-mono text-[11px] tabular-nums"
-                >
-                  {groupLabel(g)}
-                </text>
-              </g>
+              <text
+                key={`runlabel-${r.kinds.join("-")}-${r.points[0].round_id}`}
+                data-coincident-line-label
+                x={lx}
+                y={ly}
+                textAnchor="middle"
+                fill="var(--text-2)"
+                {...HALO}
+                className="font-mono text-[11px] tabular-nums"
+              >
+                {r.kinds.length} kinds
+              </text>
             );
           })}
-        {activeGroups
-          .filter((g) => g.length > 1)
-          .map((g) => (
-            <circle key={`at-${g[0].cy}`} data-coincident-active cx={g[0].cx} cy={g[0].cy} r={5} fill="var(--text-2)" stroke="var(--surface-1)" strokeWidth={2} />
-          ))}
+
+        {/* coincident markers: one neutral mark with a text count, never one series' colour */}
+        {mergedEnds.map((g, i) => {
+          const { cx } = g[0];
+          const cy = endY.get(g)!;
+          const left = cx > M.left + plotW * 0.6;
+          return (
+            <g key={`end-${cx}-${cy}`} data-coincident={g.map((m) => m.kind).join(" ")}>
+              <circle cx={cx} cy={cy} r={4} fill="var(--text-2)" stroke="var(--surface-1)" strokeWidth={2} />
+              <text
+                data-coincident-label
+                x={left ? cx - 10 : cx + 10}
+                y={labelYs[i]}
+                textAnchor={left ? "end" : "start"}
+                fill="var(--text-2)"
+                {...HALO}
+                className="font-mono text-[11px] tabular-nums"
+              >
+                {groupLabel(g)}
+              </text>
+            </g>
+          );
+        })}
+        {activeGroups.map((g, i) =>
+          g.length > 1 ? (
+            <circle key={`at-${g[0].cy}`} data-coincident-active cx={g[0].cx} cy={activeYs[i]} r={5} fill="var(--text-2)" stroke="var(--surface-1)" strokeWidth={2} />
+          ) : null,
+        )}
 
         {labelled &&
           ends.map((e) => (
-            <text key={e.kind} data-end-label x={M.left + plotW + 12} y={e.y} dy="0.32em" fill="var(--text-2)" className="text-[12px]">
+            <text key={e.kind} data-end-label x={M.left + plotW + 12} y={e.y} dy="0.32em" fill="var(--text-2)" {...HALO} className="text-[12px]">
               {seriesLabel(e.kind)}
             </text>
           ))}
@@ -518,6 +652,41 @@ function SeriesTable({ series, rounds }: { series: Series[]; rounds: number[] })
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ notice (M7) */
+
+/**
+ * Fewer than two rounds, or every value 0: a compact notice replaces the plot (UI gate 1, M7).
+ * With one non-zero round it lists that round's figures, one per kind, in slot order.
+ */
+export function IncentiveNotice({ text, series }: { text: string; series: Series[] }) {
+  const ordered = [...series].sort((a, b) => slotOf(a.kind) - slotOf(b.kind));
+  const last = Math.max(...ordered.flatMap((s) => s.points.map((p) => p.round_id)));
+  const rows = ordered.flatMap((s) => {
+    const p = s.points.find((q) => q.round_id === last);
+    return p ? [{ kind: s.kind, value: p.value }] : [];
+  });
+  const zero = rows.every((r) => r.value === 0);
+  return (
+    <div data-testid="chart-notice" className="rounded-panel border border-line bg-surface-1 px-5 py-4 motion-safe:animate-fade-in">
+      <p className="max-w-[70ch] text-meta text-fg-1">{text}</p>
+      {!zero && (
+        <ul className="mt-3 flex flex-wrap gap-x-6 gap-y-2">
+          {rows.map((r) => (
+            <li key={r.kind} className="inline-flex items-center gap-2 text-meta">
+              <span aria-hidden className="h-0.5 w-3 shrink-0 rounded-pill" style={{ background: seriesColor(r.kind) }} />
+              <span className="text-fg-2">{seriesLabel(r.kind)}</span>
+              <span className="font-mono tabular-nums text-fg-1">{fmt(r.value)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="mt-3 text-label text-fg-3">
+        Incentive is read at the start of the next round: round N&apos;s weights show up on-chain one round later.
+      </p>
     </div>
   );
 }

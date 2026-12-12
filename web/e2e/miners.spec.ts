@@ -36,13 +36,19 @@ test.describe("/miners", () => {
     await open(page, "/miners?fixture=incentive");
     await expect(page.getByText("FIXTURE · synthetic data")).toBeVisible();
     await expect(page.getByTestId("incentive-headline")).toContainText("After round 20, the reference detector earns");
-    await expect(page.getByRole("link", { name: "Run a miner" })).toHaveAttribute("href", "https://github.com/1fakhri/quantsnare#run-a-miner");
+    // the repo is private until submission: the primary leads to /judge's step 5, never a 404
+    await expect(page.getByRole("link", { name: "Run a miner" })).toHaveAttribute("href", "/judge#run-a-miner");
+    // M6: the Sybil rule as numbers
+    await expect(page.getByTestId("sybil-rule")).toContainText(/\d hotkeys × 0\.\d{3} = 0\.\d{3}: the same as one hotkey sending that answer/);
     await noHorizontalScroll(page);
     await shot(page, "desktop-incentive");
 
     // six series: legend carries identity (no end labels past 4)
     await expect(page.locator("path[data-line]")).toHaveCount(6);
     await expect(page.locator("[data-end-label]")).toHaveCount(0);
+    // M8: where kinds share a value, the run is one neutral dashed line naming the count
+    await expect(page.locator("path[data-coincident-line]").first()).toHaveAttribute("stroke-dasharray", "4 4");
+    await expect(page.locator("[data-coincident-line-label]").first()).toHaveText(/^\d kinds$/);
 
     // hover: the crosshair snaps to the nearest round and the tooltip lists every series at it
     await chart(page).scrollIntoViewIfNeeded();
@@ -81,9 +87,11 @@ test.describe("/miners", () => {
     await shot(page, "desktop-chart-keyboard");
 
     // table toggle: a real aria-pressed button; every series and round in a <table>
-    const toggle = page.getByRole("button", { name: "Table view" });
-    await toggle.click();
+    // the label switches with the view (UI gate 1 minor); the pressed state is the accent-soft fill
+    await page.getByRole("button", { name: "Table view" }).click();
+    const toggle = page.getByRole("button", { name: "Chart view" });
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveClass(/bg-accent-soft/);
     const table = page.getByRole("table", { name: /incentive per miner kind/i });
     await expect(table.getByRole("columnheader")).toHaveCount(7);
     await expect(table.locator("tbody tr")).toHaveCount(20);
@@ -95,7 +103,16 @@ test.describe("/miners", () => {
     const miners = page.getByRole("table", { name: /per-miner/i });
     await expect(miners).toContainText("over 10 rounds");
     await miners.scrollIntoViewIfNeeded();
+    // M6: the 5 Sybil hotkeys are one summed row, expandable
+    const group = miners.getByRole("button", { name: /5 hotkeys/ });
+    await expect(group).toHaveAttribute("aria-expanded", "false");
+    await expect(miners.locator("tbody tr")).toHaveCount(6);
     await shot(page, "desktop-miner-table");
+    await group.click();
+    await expect(group).toHaveAttribute("aria-expanded", "true");
+    await expect(miners.locator("tbody tr")).toHaveCount(11);
+    await shot(page, "desktop-miner-table-sybil-open");
+    await group.click();
     await shot(page, "desktop-incentive-full", true);
   });
 
@@ -126,39 +143,45 @@ test.describe("/miners", () => {
     await page.getByRole("button", { name: "Table view" }).click();
     await noHorizontalScroll(page);
     await shot(page, "mobile-table-view");
-    await page.getByRole("table", { name: /per-miner/i }).scrollIntoViewIfNeeded();
+    await page.getByRole("button", { name: "Chart view" }).click();
+    // below md the per-miner table is a list of cards: three numbers each, the rest under "More"
+    const cards = page.getByRole("list", { name: /per-miner/i });
+    await expect(page.getByRole("table", { name: /per-miner/i })).toBeHidden();
+    await cards.scrollIntoViewIfNeeded();
+    await expect(cards.locator("> li").first().locator("[data-metric]")).toHaveCount(3);
     await noHorizontalScroll(page);
     await shot(page, "mobile-miner-table");
+    await cards.locator("> li").first().getByText("More").click();
+    await expect(cards.locator("> li").first()).toContainText("EMA");
+    await noHorizontalScroll(page);
+    await shot(page, "mobile-miner-card-more");
     // touch targets
     expect((await page.getByRole("link", { name: "Run a miner" }).boundingBox())!.height).toBeGreaterThanOrEqual(44);
     expect((await page.getByRole("button", { name: "Table view" }).boundingBox())!.height).toBeGreaterThanOrEqual(44);
   });
 
-  test("coincident dots: the live-like single round shows one neutral marker with the count, at 1440 and 390", async ({ page }) => {
+  test("M7: the live-like single all-zero round gets a compact notice, the table first, at 1440 and 390", async ({ page }) => {
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
       await open(page, "/miners?fixture=local");
-      await expect(page.locator("circle[data-dot]")).toHaveCount(0);
-      const label = page.locator("[data-coincident-label]");
-      await expect(label).toHaveCount(1);
-      await expect(label).toHaveText("5 kinds · 0.0000");
-      await chart(page).scrollIntoViewIfNeeded();
-      const frame = (await chart(page).boundingBox())!;
-      const lb = (await label.boundingBox())!;
-      expect(lb.x).toBeGreaterThanOrEqual(frame.x);
-      expect(lb.x + lb.width).toBeLessThanOrEqual(frame.x + frame.width);
+      await expect(chart(page)).toHaveCount(0);
+      const notice = page.getByTestId("chart-notice");
+      await expect(notice).toContainText("Incentive is 0 for every kind after round 1: weights are not on-chain yet.");
+      expect((await notice.boundingBox())!.height).toBeLessThan(160);
+      const minersTop = (await page.locator("#miners").boundingBox())!.y;
+      expect(minersTop).toBeLessThan((await notice.boundingBox())!.y);
       await noHorizontalScroll(page);
-      await shot(page, `coincident-${width}`);
+      await shot(page, `notice-${width}`, true);
     }
   });
 
   for (const [fixture, text, name] of [
-    ["local", /One round recorded so far/, "live-like-one-round-zero"],
+    ["local", /Incentive is 0 for every kind after round 1/, "live-like-one-round-zero"],
     ["incentive-one", /One round recorded so far/, "one-round"],
-    ["incentive-zero", /Incentive 0: validator weights not yet applied\./, "all-zero"],
+    ["incentive-zero", /Incentive is 0 for every kind in all \d+ recorded rounds/, "all-zero"],
     ["no-fp4", /No incentive recorded yet/, "no-series"],
     ["empty", /No incentive recorded yet/, "empty"],
-    ["stale", /No new round from the validator in over 4 h/, "stale"],
+    ["stale", /Data may be stale: the validator hasn't published in over 4 h/, "stale"],
     ["paused", /Rounds are paused/, "paused"],
     ["error", /Couldn't reach the round feed\./, "error"],
   ] as const) {
@@ -171,7 +194,7 @@ test.describe("/miners", () => {
       await shot(page, `desktop-${name}`, true);
       await page.setViewportSize({ width: 390, height: 844 });
       await noHorizontalScroll(page);
-      if (["local", "empty", "error"].includes(fixture)) await shot(page, `mobile-${name}`, true);
+      if (["local", "empty", "error", "stale", "incentive-one"].includes(fixture)) await shot(page, `mobile-${name}`, true);
     });
   }
 

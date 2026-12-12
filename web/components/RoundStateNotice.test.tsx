@@ -40,4 +40,14 @@ describe("RoundStateNotice (UI gate 1, round minors)", () => {
     expect(staged.querySelector("button")).toBeNull();
     expect(screen.getByText(/keeps the last 50 rounds/).textContent).not.toContain("quantsnare verify");
   });
+
+  it("older than the window: honest that the CLI reads through this site too, so it needs a mirror", () => {
+    render(<RoundStateNotice {...base} roundId={12} kind="older_than_window" />);
+    const body = screen.getByText(/keeps the last 50 rounds/).textContent!;
+    // the CLI no longer reads the store directly: never promise it can fetch this round
+    expect(body).not.toMatch(/reads it directly/);
+    expect(body).toMatch(/The CLI reads documents through this site too, so it can't fetch round 12 either/);
+    const staged = document.querySelector("[data-staged]")!;
+    expect(staged.textContent).toContain("quantsnare verify --round 12 --base-url <mirror of the validator's documents>");
+  });
 });

@@ -12,7 +12,7 @@ export function CostPanel({ cost, roundId }: { cost: CostFigures; roundId: numbe
       note: `real-provider endpoints checked${cost.targetsUnavailable ? ` (${cost.targetsUnavailable} unavailable)` : ""}`,
     },
     { label: "Per verdict", value: cost.perVerdict === null ? "—" : usdCompact(cost.perVerdict), note: "cost ÷ verdicts", mark: "¹" },
-    { label: "Miners queried", value: String(cost.queried), note: "sent the probes" },
+    { label: "Miners queried", value: String(cost.queried), note: cost.unprobed ? `${cost.unprobed} not probed` : "sent the probes" },
     { label: "Miners scored", value: String(cost.scored), note: "round score above 0" },
   ];
   return (
@@ -33,6 +33,11 @@ export function CostPanel({ cost, roundId }: { cost: CostFigures; roundId: numbe
           </div>
         ))}
       </dl>
+      {cost.spend && (
+        <p data-testid="spend-summary" className="mt-6 border-t border-line pt-4 font-mono text-label leading-relaxed text-fg-2">
+          {spendSummary(cost.spend, cost.unprobed)}
+        </p>
+      )}
       <p className="mt-6 border-t border-line pt-4 text-meta text-fg-3">
         <span aria-hidden>¹ </span>
         {usd(cost.usd)} audit cost ÷ {cost.verdicts} real-provider verdict{cost.verdicts === 1 ? "" : "s"}
@@ -42,4 +47,19 @@ export function CostPanel({ cost, roundId }: { cost: CostFigures; roundId: numbe
       </p>
     </Panel>
   );
+}
+
+/**
+ * The validator's spend cap, from the round document (security review L-1): sets probed of the
+ * total, the per-set and per-round caps, and the sets whose calls hit their cap. Honest and compact.
+ */
+function spendSummary(s: NonNullable<CostFigures["spend"]>, unprobed: number): string {
+  const parts = [
+    `Spend cap: ${s.sets_probed} of ${s.sets_total} probe set${s.sets_total === 1 ? "" : "s"} probed`,
+    `${usd(s.per_set_cap)} per set`,
+    `${usd(s.round_cap)} per round`,
+    s.sets_refused_calls ? `${s.sets_refused_calls} set${s.sets_refused_calls === 1 ? "" : "s"} had calls refused at ${s.sets_refused_calls === 1 ? "its" : "their"} cap` : "no call refused",
+  ];
+  if (unprobed) parts.push(`${unprobed} miner${unprobed === 1 ? "" : "s"} not probed (not scored)`);
+  return parts.join(" · ");
 }

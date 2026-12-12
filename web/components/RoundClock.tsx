@@ -1,6 +1,5 @@
 "use client";
 
-import { Warning } from "@phosphor-icons/react/dist/ssr";
 import { useEffect, useState } from "react";
 import type { Clock } from "@/lib/board";
 import { cn } from "@/lib/cn";
@@ -12,8 +11,6 @@ type RoundClockProps = {
   clock: Clock;
   /** The newest round's start (ISO); shown relative on the client, absolute on the server. */
   startedAt?: string;
-  /** index.json is older than 2 x round spacing (re-derived on the client). */
-  stale: boolean;
   /** Rounds are paused (audit credit): never pulse. */
   paused: boolean;
   /** "Round N" links to the round view (on the scoreboard; not on the round page itself). */
@@ -32,7 +29,7 @@ const hhmm = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
  * this only counts down to the drand reveal and switches to "revealing…" once it passes. It never
  * fetches: the next server render (revalidation after the reveal ping) brings the revealed round.
  */
-export function RoundClock({ clock, startedAt, stale, paused, linkRound = false, className }: RoundClockProps) {
+export function RoundClock({ clock, startedAt, paused, linkRound = false, className }: RoundClockProps) {
   const revealAtMs = clock.kind === "sealed" ? clock.revealAtMs : null;
   const [now, setNow] = useState<number | null>(null);
 
@@ -119,12 +116,6 @@ export function RoundClock({ clock, startedAt, stale, paused, linkRound = false,
       {/* the sealed countdown stays one line at 390, so the live dot never wraps away from its round
           (UI gate 1 minor); other states may wrap (the pre-hydration "started <ISO time>" is long) */}
       <span className={clock.kind === "sealed" ? "max-sm:whitespace-nowrap" : undefined}>{text}</span>
-      {stale && (
-        <span className="inline-flex items-center gap-1 text-fg-1">
-          <Warning aria-hidden weight="regular" className="size-3.5 text-flagged" />
-          data stale
-        </span>
-      )}
     </p>
   );
 }

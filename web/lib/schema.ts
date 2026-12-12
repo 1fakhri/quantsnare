@@ -134,19 +134,27 @@ const SpendSchema = z.object({
   sets_refused_calls: z.number().int().nonnegative(),
 });
 
-const MinerSchema = z.object({
-  hotkey: z.string(),
-  uid: z.number().int().nonnegative(),
-  kind: z.string(),
-  verdicts: z.record(z.string(), Probability),
-  score: z.number(),
-  /** The hotkey's EMA after this round (Task 14; absent on older documents: shown as "—"). */
-  ema: z.number().nonnegative().optional(),
-  /** The normalized weight set this round, 0 when weights were skipped (Task 14; optional likewise). */
-  weight: z.number().nonnegative().optional(),
-  /** The miner's probe set was not picked this round: not scored (score 0 here), EMA untouched. */
-  unprobed: z.literal(true).optional(),
-});
+const MinerSchema = z
+  .object({
+    hotkey: z.string(),
+    uid: z.number().int().nonnegative(),
+    kind: z.string(),
+    verdicts: z.record(z.string(), Probability),
+    /** Required, except on an unprobed miner (the validator writes 0 there; a missing one reads 0). */
+    score: z.number().optional(),
+    /** The hotkey's EMA after this round (Task 14; absent on older documents: shown as "—"). */
+    ema: z.number().nonnegative().optional(),
+    /** The normalized weight set this round, 0 when weights were skipped (Task 14; optional likewise). */
+    weight: z.number().nonnegative().optional(),
+    /**
+     * The miner's probe set was not picked this round (spend cap rotation): not probed, not scored
+     * (score 0 here), EMA untouched. The UI shows "—" ("not probed this round") and /miners leaves
+     * the round out of that miner's figures.
+     */
+    unprobed: z.literal(true).optional(),
+  })
+  .refine((m) => m.unprobed === true || typeof m.score === "number", { message: "score is required unless unprobed", path: ["score"] })
+  .transform((m) => ({ ...m, score: m.score ?? 0 }));
 
 const RevealedRoundSchema = z.object({
   ...preRevealShape,

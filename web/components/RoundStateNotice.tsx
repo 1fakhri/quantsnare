@@ -45,7 +45,7 @@ const COPY: Record<MissKind, { Icon: typeof XCircle; status: string; title: (n: 
     status: "outside the index window",
     title: (n) => `Round ${n} is older than the 50-round window`,
     body: (p) =>
-      "The public index keeps the last 50 rounds, and this site only reads rounds it lists. The document may still be in the store; the CLI below reads it directly once it ships with the public repo.",
+      `The public index keeps the last 50 rounds, and this site only serves rounds it lists. The CLI reads documents through this site too, so it can't fetch round ${p.roundId} either; it says so and takes --base-url pointing at a mirror of the validator's documents.`,
   },
   unreadable: {
     Icon: FileX,
@@ -79,7 +79,10 @@ export function RoundStateNotice(props: Props) {
         </div>
         <p className="max-w-[58ch] text-pretty text-lead text-fg-2">{c.body(props)}</p>
         {kind === "older_than_window" && (
-          <StagedCommand label="Chain check · CLI" value={`quantsnare verify --round ${roundId}`} />
+          <StagedCommand
+            label="Chain check · CLI, with a mirror"
+            value={`quantsnare verify --round ${roundId} --base-url <mirror of the validator's documents>`}
+          />
         )}
         <div className="flex flex-col gap-3 sm:flex-row">
           {forward !== null && (

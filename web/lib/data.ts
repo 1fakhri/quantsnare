@@ -21,7 +21,10 @@
  *              (even at the Hobby hard limit of 2,000 writes: 500 rounds -> 5,000 / 30 d)
  *   fallback   index + verdicts every 2 h                     =  24/day ->   720 / 30 d
  *   old rounds at most the 50 indexed revealed rounds, daily  <= 50/day -> 1,500 / 30 d
- *   copier adversary + `quantsnare verify`                    ~  50/day -> 1,500 / 30 d
+ *   copier adversary (reads the store directly)               ~  50/day -> 1,500 / 30 d
+ *   `quantsnare verify` reads through this site's /data proxy (the route below), so it shares
+ *              the cached entries and adds nothing here; it can't read a round outside the
+ *              50-round index (it says so and takes --base-url for a mirror)
  *   unlisted / 404 round ids: 0 (never fetched)
  *   missing documents: 0 extra. The entry keeps a 404 (or whole bytes that aren't JSON) as a value,
  *              unlike Next's fetch cache, which keeps only 200s: a missing index.json or

@@ -330,7 +330,7 @@ export function verdictRows(sb: Scoreboard, signedRound: RevealedRound | null = 
         declared,
         agreement:
           round && labels.length
-            ? { n: miners.filter((m) => statusOf(m.p) === v.status).length, of: round.miners.length }
+            ? { n: miners.filter((m) => statusOf(m.p) === v.status).length, of: round.miners.filter((m) => !m.unprobed).length }
             : null,
         auditedAt: round?.started_at ?? null,
         miners,

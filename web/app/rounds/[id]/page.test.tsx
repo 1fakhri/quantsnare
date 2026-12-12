@@ -152,6 +152,15 @@ describe("/rounds/[id]: every state (dev fixtures)", () => {
     expect(screen.queryByRole("region", { name: "Round cost" })).toBeNull();
   });
 
+  it("spend cap: the cost panel summarizes the document's spend; the unprobed miner reads 'not probed'", async () => {
+    const { container } = await renderState("3", "unprobed");
+    expect(screen.getByTestId("spend-summary").textContent).toBe(
+      "Spend cap: 4 of 5 probe sets probed · $0.18 per set · $0.72 per round · 1 set had calls refused at its cap · 1 miner not probed (not scored)",
+    );
+    expect(screen.getByText("1 not probed")).toBeTruthy();
+    expect(container.querySelector('th[data-kind="copier"] [data-unprobed]')!.textContent).toBe("not probed");
+  });
+
   it("stale sealed round: the reveal is marked as missed, never pending", async () => {
     const { container } = await renderState("4", "stale");
     expect(container.textContent).toMatch(/didn.t reveal/);

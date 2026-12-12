@@ -153,3 +153,17 @@ def verify_verdicts(body: dict, validator_ss58: str) -> bool:
 `;
 
 export const DEMO = { uri: DEMO_HOTKEY_URI, ss58: DEMO_HOTKEY_SS58 };
+
+/**
+ * Step 4's expected output as label/value pairs, for the < md definition list (UI gate 1 minor: the
+ * padded columns wrap into a jumble on a phone). "label   value" lines split at the first run of 2+
+ * spaces; indented verdict lines become slug → "P(degraded) p · status"; anything else stays whole.
+ */
+export function expectedPairs(text: string): { k: string; v: string; indent?: true }[] {
+  return text.split("\n").map((line) => {
+    const verdict = /^\s{2,}(\S+)\s+(P\(degraded\))\s+(\S+)\s+(\S+)$/.exec(line);
+    if (verdict) return { k: verdict[1], v: `${verdict[2]} ${verdict[3]} · ${verdict[4]}`, indent: true as const };
+    const pair = /^(\S+)\s{2,}(.+)$/.exec(line);
+    return pair ? { k: pair[1], v: pair[2] } : { k: "", v: line.trim() };
+  });
+}

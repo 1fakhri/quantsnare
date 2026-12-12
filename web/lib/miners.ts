@@ -3,9 +3,14 @@
  * kind, in the design direction's fixed slot order), the data-driven headline sentence, the
  * per-miner table over the lookback, and the y-axis ticks.
  */
-import { pct } from "./format";
 import type { PublicIndex, RevealedRound, Series } from "./schema";
-import { FLAG_P, KIND_ORDER } from "./status";
+import { FLAG_P, KIND_LABEL, KIND_ORDER } from "./status";
+
+/**
+ * Incentive is always a percentage with 1 decimal (UI gate 1, M10): the headline, the y-axis, the
+ * tooltip, the table view, the scoreboard bars and the per-miner weights. One unit, one precision.
+ */
+export const incentivePct = (v: number) => `${(Math.max(0, v) * 100).toFixed(1)}%`;
 
 /** Data-palette slots 1-6 (design direction). Never reordered by rank or by what the data holds. */
 export const SERIES_KINDS = [...KIND_ORDER, "external"] as const;
@@ -25,13 +30,14 @@ const COLOR: Record<SeriesKind, string> = {
   external: "var(--data-external)",
 };
 
+/** One name per kind everywhere (status.ts KIND_LABEL); the Sybil series says what it sums. */
 const LABEL: Record<SeriesKind, string> = {
-  reference: "Reference detector",
-  always_clean: "Always-clean",
-  copier: "Copier",
-  sybil: "Sybil ×5 (summed)",
-  lookup: "Fingerprint lookup",
-  external: "External miners",
+  reference: KIND_LABEL.reference,
+  always_clean: KIND_LABEL.always_clean,
+  copier: KIND_LABEL.copier,
+  sybil: "Sybil ×5 (one answer, split 5 ways)",
+  lookup: KIND_LABEL.lookup,
+  external: KIND_LABEL.external,
 };
 
 export const seriesColor = (kind: string) => COLOR[normalizeKind(kind)];
@@ -65,6 +71,9 @@ export type IncentiveHeadline = { roundId: number; allZero: boolean; text: strin
 /** "a", "a and b", "a, b and c" */
 const joinAnd = (xs: string[]) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
 
+/** The Sybil series is one answer split five ways (UI gate 1, M6): the sentence says so. */
+const SYBIL_PHRASE = "the 5 Sybil hotkeys (one answer, split 5 ways)";
+
 /** The adversary trio, in the order the claim names them. */
 const GAMERS: { kind: SeriesKind; name: string }[] = [
   { kind: "copier", name: "copier" },
@@ -90,7 +99,7 @@ export function incentiveHeadline(series: Series[]): IncentiveHeadline | null {
   if (total <= 0) {
     return { roundId, allZero: true, text: `${lead}every miner kind reads 0 incentive: validator weights aren't applied on-chain yet.` };
   }
-  const share = (k: SeriesKind) => pct((100 * (at.get(k) ?? 0)) / total);
+  const share = (k: SeriesKind) => incentivePct((at.get(k) ?? 0) / total);
   const clauses: string[] = [];
   let named: SeriesKind[];
   if (at.has("reference")) {
@@ -98,7 +107,7 @@ export function incentiveHeadline(series: Series[]): IncentiveHeadline | null {
     named = ["reference"];
   } else {
     const top = [...at.entries()].sort((a, b) => b[1] - a[1] || slotOf(a[0]) - slotOf(b[0]))[0][0];
-    const name = top === "sybil" ? "the Sybil hotkeys" : top === "external" ? "external miners" : LABEL[top].toLowerCase();
+    const name = top === "sybil" ? SYBIL_PHRASE : top === "external" ? "external miners" : LABEL[top].toLowerCase();
     const verb = top === "sybil" || top === "external" ? "earn" : "earns";
     clauses.push(`${name} ${verb} the largest share, ${share(top)} of incentive`);
     named = [top];
@@ -107,9 +116,9 @@ export function incentiveHeadline(series: Series[]): IncentiveHeadline | null {
   if (gamers.length) {
     const sum = gamers.reduce((a, g) => a + (at.get(g.kind) ?? 0), 0);
     const verb = gamers.length > 1 ? "together earn" : "earns";
-    clauses.push(`${joinAnd(gamers.map((g) => g.name))} ${verb} ${pct((100 * sum) / total)}`);
+    clauses.push(`${joinAnd(gamers.map((g) => g.name))} ${verb} ${incentivePct(sum / total)}`);
   }
-  if (at.has("sybil") && !named.includes("sybil")) clauses.push(`the Sybil hotkeys together earn ${share("sybil")}`);
+  if (at.has("sybil") && !named.includes("sybil")) clauses.push(`${SYBIL_PHRASE} together earn ${share("sybil")}`);
   if (at.has("external") && !named.includes("external")) clauses.push(`external miners earn ${share("external")}`);
   return { roundId, allZero: false, text: `${lead}${clauses.join("; ")}.` };
 }
@@ -120,12 +129,17 @@ export type MinerStat = {
   hotkey: string;
   uid: number;
   kind: SeriesKind;
-  /** Rounds in the lookback this hotkey appears in. */
+  /** Rounds in the lookback this hotkey was probed and scored in (its mean and rates use these). */
   rounds: number;
-  meanScore: number;
-  /** Round score in its newest round of the lookback. */
-  lastScore: number;
-  /** From its newest round; null when that document predates the field. */
+  /** Rounds in the lookback it appears in unprobed (its probe set wasn't picked): left out of every figure. */
+  unprobed: number;
+  /** The newest round in the lookback it appears in (probed or not). */
+  lastRound: number;
+  /** Mean round score over the probed rounds; null when it was never probed in the window. */
+  meanScore: number | null;
+  /** Round score in `lastRound`; null when that round didn't probe it ("—", not a 0). */
+  lastScore: number | null;
+  /** From its newest round (an unprobed round keeps the EMA untouched); null when that document predates the field. */
   ema: number | null;
   /**
    * Its weight from the newest round in the lookback that set weights (published weights sum > 0).
@@ -154,35 +168,126 @@ export function minerStats(rounds: RevealedRound[]): MinerStat[] {
     const flagged = (v: Record<string, number>, label: string) => typeof v[label] === "number" && v[label] >= FLAG_P;
     for (const m of round.miners) {
       const a: Acc = acc.get(m.hotkey) ?? {
-        hotkey: m.hotkey, uid: m.uid, kind: "external", rounds: 0, meanScore: 0, lastScore: 0, ema: null, weight: null, weightRound: null,
-        plantAccuracy: null, falseAccusationRate: null, scoreSum: 0, plants: 0, caught: 0, controls: 0, accused: 0,
+        hotkey: m.hotkey, uid: m.uid, kind: "external", rounds: 0, unprobed: 0, lastRound: round.id, meanScore: null, lastScore: null,
+        ema: null, weight: null, weightRound: null, plantAccuracy: null, falseAccusationRate: null,
+        scoreSum: 0, plants: 0, caught: 0, controls: 0, accused: 0,
       };
       // newest round wins for identity and the "last" figures (rounds run oldest -> newest)
       a.uid = m.uid;
       a.kind = normalizeKind(m.kind);
-      a.rounds += 1;
-      a.scoreSum += m.score;
-      a.lastScore = m.score;
+      a.lastRound = round.id;
       a.ema = m.ema ?? null;
       if (weightsSet && m.weight !== undefined) {
         a.weight = m.weight;
         a.weightRound = round.id;
       }
-      a.plants += plants.length;
-      a.caught += plants.filter((l) => flagged(m.verdicts, l)).length;
-      a.controls += controls.length;
-      a.accused += controls.filter((l) => flagged(m.verdicts, l)).length;
+      if (m.unprobed) {
+        // not probed this round: its score 0 is no answer, so the round counts nowhere
+        a.unprobed += 1;
+        a.lastScore = null;
+      } else {
+        a.rounds += 1;
+        a.scoreSum += m.score;
+        a.lastScore = m.score;
+        a.plants += plants.length;
+        a.caught += plants.filter((l) => flagged(m.verdicts, l)).length;
+        a.controls += controls.length;
+        a.accused += controls.filter((l) => flagged(m.verdicts, l)).length;
+      }
       acc.set(m.hotkey, a);
     }
   }
   return [...acc.values()]
     .map(({ scoreSum, plants, caught, controls, accused, ...m }) => ({
       ...m,
-      meanScore: scoreSum / m.rounds,
+      meanScore: m.rounds ? scoreSum / m.rounds : null,
       plantAccuracy: plants ? caught / plants : null,
       falseAccusationRate: controls ? accused / controls : null,
     }))
     .sort((a, b) => slotOf(a.kind) - slotOf(b.kind) || a.uid - b.uid);
+}
+
+/** The figures a grouped Sybil row shows: scores, EMA and weight summed; the shared rates averaged. */
+export type SybilSum = Pick<MinerStat, "meanScore" | "lastScore" | "ema" | "weight" | "plantAccuracy" | "falseAccusationRate">;
+export type MinerRow = { type: "miner"; stat: MinerStat } | { type: "sybils"; members: MinerStat[]; sum: SybilSum };
+
+const sumOf = (xs: (number | null)[]) => (xs.some((x) => x === null) ? null : xs.reduce<number>((t, x) => t + (x as number), 0));
+const meanOf = (xs: (number | null)[]) => {
+  const v = xs.filter((x): x is number => x !== null);
+  return v.length ? v.reduce((t, x) => t + x, 0) / v.length : null;
+};
+
+/**
+ * Table rows: two or more Sybil hotkeys fold into one expandable row in the Sybil slot (UI gate 1,
+ * M6). Its score, EMA and weight are the members' sum: five copies split one answer's score, so the
+ * sum is what that one answer earns. Plant accuracy and false accusations are shared (identical
+ * answers), shown as the members' mean.
+ */
+export function minerRows(stats: MinerStat[]): MinerRow[] {
+  const sybils = stats.filter((m) => m.kind === "sybil");
+  if (sybils.length < 2) return stats.map((stat) => ({ type: "miner", stat }));
+  const rows: MinerRow[] = [];
+  for (const stat of stats) {
+    if (stat.kind !== "sybil") rows.push({ type: "miner", stat });
+    else if (stat === sybils[0]) {
+      rows.push({
+        type: "sybils",
+        members: sybils,
+        sum: {
+          meanScore: sumOf(sybils.map((m) => m.meanScore)),
+          lastScore: sumOf(sybils.map((m) => m.lastScore)),
+          ema: sumOf(sybils.map((m) => m.ema)),
+          weight: sumOf(sybils.map((m) => m.weight)),
+          plantAccuracy: meanOf(sybils.map((m) => m.plantAccuracy)),
+          falseAccusationRate: meanOf(sybils.map((m) => m.falseAccusationRate)),
+        },
+      });
+    }
+  }
+  return rows;
+}
+
+/**
+ * "5 hotkeys × 0.139 = 0.695" from the newest round with two or more probed Sybils. The total is
+ * taken over the shown 3-decimal share, so the arithmetic on screen is exact. null: no such round.
+ */
+export function sybilRule(rounds: RevealedRound[]): { roundId: number; n: number; each: string; total: string } | null {
+  for (const r of [...rounds].sort((a, b) => b.id - a.id)) {
+    const s = r.miners.filter((m) => normalizeKind(m.kind) === "sybil" && !m.unprobed);
+    if (s.length < 2) continue;
+    const each = Number(s[0].score.toFixed(3));
+    return { roundId: r.id, n: s.length, each: each.toFixed(3), total: (s.length * each).toFixed(3) };
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------ chart notice (M7) */
+
+/**
+ * With fewer than two recorded rounds, or every value 0, a plot is a large empty frame: a compact
+ * notice replaces it (and the page moves the per-miner table first). null: draw the plot (or, with
+ * no series at all, the chart's own empty state).
+ */
+export function chartNotice(series: Series[]): { kind: "zero" | "one"; text: string } | null {
+  const ids = [...new Set(series.flatMap((s) => s.points.map((p) => p.round_id)))].sort((a, b) => a - b);
+  if (!ids.length) return null;
+  const allZero = series.every((s) => s.points.every((p) => p.value === 0));
+  const first = ids[0];
+  const last = ids[ids.length - 1];
+  const tail = "weights are not on-chain yet. The chart starts at the first non-zero round.";
+  if (allZero) {
+    return {
+      kind: "zero",
+      text:
+        ids.length === 1
+          ? `Incentive is 0 for every kind after round ${last}: ${tail}`
+          : `Incentive is 0 for every kind in all ${ids.length} recorded rounds (${first}–${last}): ${tail}`,
+    };
+  }
+  if (ids.length === 1) {
+    return { kind: "one", text: `One round recorded so far (round ${last}). The chart draws from the second round; this round's incentive:` };
+  }
+  return null;
 }
 
 /* ------------------------------------------------------------------ axis */

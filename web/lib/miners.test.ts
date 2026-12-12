@@ -2,10 +2,15 @@ import { describe, expect, it } from "vitest";
 import roundFixture from "./fixtures/round-1-revealed.json";
 import indexFixture from "./fixtures/index.json";
 import {
+  chartNotice,
   incentiveHeadline,
+  incentivePct,
   incentiveSeries,
+  minerRows,
   minerStats,
   niceTicks,
+  sybilRule,
+  type MinerStat,
   SERIES_KINDS,
   seriesColor,
   seriesLabel,
@@ -29,8 +34,8 @@ describe("series identity: colour and label follow the kind, in the direction's 
 
   it("an unknown kind is external; Sybil is one summed series", () => {
     expect(seriesColor("someone-else")).toBe("var(--data-external)");
-    expect(seriesLabel("someone-else")).toBe("External miners");
-    expect(seriesLabel("sybil")).toBe("Sybil ×5 (summed)");
+    expect(seriesLabel("someone-else")).toBe("External");
+    expect(seriesLabel("sybil")).toBe("Sybil ×5 (one answer, split 5 ways)");
     expect(seriesLabel("reference")).toBe("Reference detector");
   });
 });
@@ -69,18 +74,18 @@ describe("incentiveHeadline (from the last recorded round, never inventing a cla
     expect(h).toEqual({
       roundId: 2,
       allZero: false,
-      text: "After round 2, the reference detector earns 60% of incentive; copier, lookup and always-clean together earn 10%; the Sybil hotkeys together earn 30%.",
+      text: "After round 2, the reference detector earns 60.0% of incentive; copier, lookup and always-clean together earn 10.0%; the 5 Sybil hotkeys (one answer, split 5 ways) together earn 30.0%.",
     });
   });
 
   it("only names the kinds the data has", () => {
     expect(incentiveHeadline([s("reference", 0.75), s("copier", 0.25)])!.text).toBe(
-      "After round 1, the reference detector earns 75% of incentive; copier earns 25%.",
+      "After round 1, the reference detector earns 75.0% of incentive; copier earns 25.0%.",
     );
     // no reference series: no claim about it
     const h = incentiveHeadline([s("copier", 0.2), s("external", 0.8)])!;
     expect(h.text).not.toMatch(/reference/);
-    expect(h.text).toBe("After round 1, external miners earn the largest share, 80% of incentive; copier earns 20%.");
+    expect(h.text).toBe("After round 1, external miners earn the largest share, 80.0% of incentive; copier earns 20.0%.");
   });
 
   it("all zero: says so, and claims no earner", () => {
@@ -139,6 +144,8 @@ describe("minerStats (the per-miner table over the lookback)", () => {
       uid: 2,
       kind: "reference",
       rounds: 2,
+      unprobed: 0,
+      lastRound: 2,
       meanScore: expect.closeTo(0.6, 9),
       lastScore: 0.8,
       ema: 0.5,
@@ -189,6 +196,126 @@ describe("minerStats (the per-miner table over the lookback)", () => {
     const [a] = minerStats([r]);
     expect(a.plantAccuracy).toBeNull();
     expect(a.falseAccusationRate).toBeNull();
+  });
+});
+
+describe("minerStats: an unprobed round is left out of that miner's figures", () => {
+  function rounds(): RevealedRound[] {
+    const base = clone(roundFixture) as unknown as RevealedRound;
+    const plan = {
+      ...base.plan,
+      endpoints: [
+        { ...base.plan.endpoints[0], label: "ep-01", role: "plant" as const },
+        { ...base.plan.endpoints[0], label: "ep-02", role: "control" as const },
+      ],
+    };
+    const mk = (id: number, miners: RevealedRound["miners"]): RevealedRound => ({ ...base, id, plan: { ...plan, round_id: id }, unavailable: [], miners });
+    return [
+      mk(1, [{ hotkey: "5A", uid: 2, kind: "reference", verdicts: { "ep-01": 0.9, "ep-02": 0.1 }, score: 0.6, ema: 0.3, weight: 1 }]),
+      // round 2: 5A's probe set wasn't picked (score 0, no verdicts): not a 0 score, not a missed plant
+      mk(2, [{ hotkey: "5A", uid: 2, kind: "reference", verdicts: {}, score: 0, ema: 0.3, weight: 1, unprobed: true }]),
+      mk(3, [{ hotkey: "5A", uid: 2, kind: "reference", verdicts: { "ep-01": 0.2, "ep-02": 0.7 }, score: 0.2, ema: 0.25, weight: 1 }]),
+    ];
+  }
+
+  it("mean, rates and n/N count only the probed rounds; the unprobed one is counted apart", () => {
+    const [a] = minerStats(rounds());
+    expect(a).toMatchObject({ rounds: 2, unprobed: 1, lastRound: 3, lastScore: 0.2, ema: 0.25, weight: 1, weightRound: 3 });
+    expect(a.meanScore).toBeCloseTo(0.4, 9);
+    expect(a.plantAccuracy).toBe(0.5);
+    expect(a.falseAccusationRate).toBe(0.5);
+  });
+
+  it("newest round unprobed: no last score (null, shown —), EMA and weight still from it", () => {
+    const rs = rounds().slice(0, 2);
+    const [a] = minerStats(rs);
+    expect(a).toMatchObject({ rounds: 1, unprobed: 1, lastRound: 2, lastScore: null, ema: 0.3, weightRound: 2 });
+    expect(a.meanScore).toBeCloseTo(0.6, 9);
+  });
+
+  it("never probed in the window: no mean and no rates (null), never 0", () => {
+    const [a] = minerStats([rounds()[1]]);
+    expect(a).toMatchObject({ rounds: 0, unprobed: 1, meanScore: null, lastScore: null, plantAccuracy: null, falseAccusationRate: null });
+  });
+});
+
+describe("minerRows: the Sybil hotkeys group under one summed row", () => {
+  const stat = (over: Partial<MinerStat>): MinerStat => ({
+    hotkey: "5X", uid: 1, kind: "reference", rounds: 10, unprobed: 0, lastRound: 20, meanScore: 0.5, lastScore: 0.5, ema: 0.5,
+    weight: 0.4, weightRound: 20, plantAccuracy: 0.8, falseAccusationRate: 0.1, ...over,
+  });
+  const syb = (uid: number) => stat({ hotkey: `5S${uid}`, uid, kind: "sybil", meanScore: 0.125, lastScore: 0.136, ema: 0.129, weight: 0.068, plantAccuracy: 0.86, falseAccusationRate: 0.12 });
+
+  it("two or more Sybils: one group in the Sybil slot with summed scores, EMA and weight; shared rates", () => {
+    const rows = minerRows([stat({}), syb(6), syb(7), syb(8), stat({ hotkey: "5E", uid: 11, kind: "external" })]);
+    expect(rows.map((r) => r.type)).toEqual(["miner", "sybils", "miner"]);
+    const g = rows[1];
+    if (g.type !== "sybils") throw new Error("no group");
+    expect(g.members.map((m) => m.uid)).toEqual([6, 7, 8]);
+    expect(g.sum.meanScore).toBeCloseTo(0.375, 9);
+    expect(g.sum.lastScore).toBeCloseTo(0.408, 9);
+    expect(g.sum.ema).toBeCloseTo(0.387, 9);
+    expect(g.sum.weight).toBeCloseTo(0.204, 9);
+    expect(g.sum.plantAccuracy).toBeCloseTo(0.86, 9);
+    expect(g.sum.falseAccusationRate).toBeCloseTo(0.12, 9);
+  });
+
+  it("a lone Sybil stays a plain row", () => {
+    expect(minerRows([stat({}), syb(6)]).map((r) => r.type)).toEqual(["miner", "miner"]);
+  });
+});
+
+describe("sybilRule: the split shown as numbers from the newest round", () => {
+  it("n hotkeys × the per-hotkey score = the one answer's score (arithmetic on the shown values)", () => {
+    const base = clone(roundFixture) as unknown as RevealedRound;
+    const sy = (uid: number) => ({ hotkey: `5S${uid}`, uid, kind: "sybil", verdicts: {}, score: 0.138954 });
+    const r: RevealedRound = { ...base, id: 4, miners: [{ hotkey: "5A", uid: 2, kind: "reference", verdicts: {}, score: 0.7 }, ...[6, 7, 8, 9, 10].map(sy)] };
+    expect(sybilRule([r])).toEqual({ roundId: 4, n: 5, each: "0.139", total: "0.695" });
+  });
+
+  it("unprobed Sybils and fewer than two: no rule (null)", () => {
+    const base = clone(roundFixture) as unknown as RevealedRound;
+    const r: RevealedRound = { ...base, id: 4, miners: [{ hotkey: "5S", uid: 6, kind: "sybil", verdicts: {}, score: 0.2 }] };
+    expect(sybilRule([r])).toBeNull();
+    expect(sybilRule([])).toBeNull();
+  });
+});
+
+describe("incentive figures: one unit, a percentage with 1 decimal", () => {
+  it("incentivePct", () => {
+    expect(incentivePct(0.3532)).toBe("35.3%");
+    expect(incentivePct(0)).toBe("0.0%");
+    expect(incentivePct(0.6)).toBe("60.0%");
+    expect(incentivePct(0.00017)).toBe("0.0%");
+  });
+});
+
+describe("chartNotice (M7): a compact notice replaces an empty-looking plot", () => {
+  const s = (kind: string, ...values: number[]): Series => ({ kind, points: values.map((value, i) => ({ round_id: i + 1, value })) });
+
+  it("one round, all zero (the live state)", () => {
+    expect(chartNotice([s("reference", 0), s("copier", 0)])).toEqual({
+      kind: "zero",
+      text: "Incentive is 0 for every kind after round 1: weights are not on-chain yet. The chart starts at the first non-zero round.",
+    });
+  });
+
+  it("several rounds, all zero", () => {
+    expect(chartNotice([s("reference", 0, 0, 0)])!.text).toBe(
+      "Incentive is 0 for every kind in all 3 recorded rounds (1–3): weights are not on-chain yet. The chart starts at the first non-zero round.",
+    );
+  });
+
+  it("one round with incentive: a notice plus that round's shares", () => {
+    expect(chartNotice([s("reference", 0.75), s("copier", 0.25)])).toEqual({
+      kind: "one",
+      text: "One round recorded so far (round 1). The chart draws from the second round; this round's incentive:",
+    });
+  });
+
+  it("two or more rounds with any non-zero value: the plot (null); no series: null (the empty state)", () => {
+    expect(chartNotice([s("reference", 0, 0.5)])).toBeNull();
+    expect(chartNotice([])).toBeNull();
   });
 });
 

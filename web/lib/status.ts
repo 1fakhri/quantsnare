@@ -59,7 +59,7 @@ export const KIND_LABEL: Record<string, string> = {
   copier: "Copier",
   sybil: "Sybil ×5",
   lookup: "Fingerprint lookup",
-  external: "External miners",
+  external: "External",
 };
 
 export function kindRank(kind: string): number {

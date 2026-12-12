@@ -37,8 +37,32 @@ for (const [name, width] of [
     test("revealed: checklist, LIVE vs STAGED, API docs; the primary copy works", async ({ page, context }) => {
       await context.grantPermissions(["clipboard-read", "clipboard-write"]);
       await open(page, "/judge?fixture=revealed");
-      await expect(page.getByRole("heading", { level: 1 })).toHaveText("Verify it yourself in 60 seconds");
+      // honest about STAGED steps: on testnet four of the five run, the miner step waits for the public repo
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText("Verify it yourself: four checks run now");
       await expect(page.locator("ol > li")).toHaveCount(5);
+      // C5: staged commands are read-only (no Copy); step badges sit above their titles
+      for (const label of ["quantsnare CLI", "Reference miner"]) {
+        const staged = page.locator("[data-staged]").filter({ hasText: label });
+        await expect(staged).toContainText("STAGED");
+        await expect(staged.getByRole("button")).toHaveCount(0);
+      }
+      for (let i = 0; i < 5; i++) {
+        const li = page.locator("ol > li").nth(i);
+        const tag = (await li.locator("[data-state-tag]").boundingBox())!;
+        const h3 = (await li.locator("h3").boundingBox())!;
+        expect(tag.y + tag.height).toBeLessThanOrEqual(h3.y + 1);
+      }
+      if (name === "mobile") {
+        await expect(page.getByTestId("expected-pairs")).toBeVisible();
+        await page.getByTestId("expected-pairs").scrollIntoViewIfNeeded();
+        await shot(page, `${name}-step4-pairs`);
+      } else {
+        // C8: the API docs' heading, lede and mini TOC stay beside the long right column
+        const toc = page.getByRole("navigation", { name: "Signed buyer API sections" });
+        await page.locator("#api-errors").scrollIntoViewIfNeeded();
+        await expect(toc).toBeInViewport();
+        await shot(page, `${name}-api-sticky`);
+      }
       await expect(page.getByRole("heading", { name: "Signed buyer API" })).toBeVisible();
       await noHorizontalScroll(page);
       await shot(page, `${name}-revealed`);
@@ -69,6 +93,9 @@ for (const [name, width] of [
       await open(page, "/judge?fixture=empty");
       await expect(page.getByText("No round has been revealed yet.")).toBeVisible();
       await expect(page.locator("ol > li")).toHaveCount(5);
+      // nothing dead to copy before the first reveal
+      const hero = page.locator("main > section").first();
+      await expect(hero.getByRole("button", { name: "Available after the first reveal" })).toBeDisabled();
       await noHorizontalScroll(page);
       await shot(page, `${name}-empty`);
     });

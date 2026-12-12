@@ -49,7 +49,7 @@ afterEach(() => {
 });
 
 describe("/miners: live data path (round 1 on the local chain)", () => {
-  it("one round, all zero: dots + both notes, the honest headline, the Run a miner action and the table", async () => {
+  it("one round, all zero: a compact notice instead of an empty plot, the table first, the honest headline", async () => {
     serve(LIVE);
     const { container } = await renderMiners();
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Incentive by miner kind");
@@ -57,18 +57,23 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     expect(screen.getByTestId("incentive-headline").textContent).toBe(
       "After round 1, every miner kind reads 0 incentive: validator weights aren't applied on-chain yet.",
     );
+    // the repo is private until submission: the primary never leads to a 404
     const cta = screen.getByRole("link", { name: "Run a miner" });
-    expect(cta.getAttribute("href")).toBe("https://github.com/1fakhri/quantsnare#run-a-miner");
-    expect(screen.getByText(/One round recorded so far/)).toBeTruthy();
-    expect(screen.getByText("Incentive 0: validator weights not yet applied.")).toBeTruthy();
-    // the 5 kinds coincide at 0: one neutral marker with the count, not the colour painted last
-    expect(container.querySelectorAll("circle[data-dot]")).toHaveLength(0);
-    expect(container.querySelector("[data-coincident-label]")!.textContent).toBe("5 kinds · 0.0000");
+    expect(cta.getAttribute("href")).toBe("/judge#run-a-miner");
+    // M7: no 300 px frame around one grey dot; a compact notice, and the table is the first block
+    expect(screen.getByTestId("chart-notice").textContent).toContain(
+      "Incentive is 0 for every kind after round 1: weights are not on-chain yet. The chart starts at the first non-zero round.",
+    );
+    expect(screen.queryByRole("group", { name: /incentive by round chart/i })).toBeNull();
+    expect(container.querySelector("path[data-line], circle[data-dot], [data-coincident]")).toBeNull();
+    const order = [...container.querySelectorAll("main h2")].map((h) => h.textContent);
+    expect(order.indexOf("Miners")).toBeLessThan(order.indexOf("Incentive by round"));
     // per-miner table over the lookback; EMA and weight aren't in this older document: "—"
     const table = screen.getByRole("table", { name: /per-miner/i });
     expect(within(table).getByText(/over 1 round/i)).toBeTruthy();
     const rows = within(table).getAllByRole("row").slice(1);
-    expect(rows).toHaveLength(roundFixture.miners.length);
+    // the 5 Sybil hotkeys share one grouped row (M6)
+    expect(rows).toHaveLength(roundFixture.miners.length - 4);
     expect(rows[0].textContent).toMatch(/Reference detector/);
     expect(within(rows[0]).getByRole("button", { name: /copy .*hotkey/i })).toBeTruthy();
     expect(within(rows[0]).getAllByText("—").length).toBeGreaterThanOrEqual(2);
@@ -110,26 +115,40 @@ describe("/miners: every state (dev fixtures)", () => {
     const { container } = await renderState("incentive");
     expect(screen.getByText(/fixture · synthetic data/i)).toBeTruthy();
     expect(screen.getByTestId("incentive-headline").textContent).toMatch(
-      /^After round 20, the reference detector earns \d+(\.\d)?% of incentive; copier, lookup and always-clean together earn \d+(\.\d)?%; the Sybil hotkeys together earn \d+(\.\d)?%; external miners earn \d+(\.\d)?%\.$/,
+      /^After round 20, the reference detector earns \d+\.\d% of incentive; copier, lookup and always-clean together earn \d+\.\d%; the 5 Sybil hotkeys \(one answer, split 5 ways\) together earn \d+\.\d%; external miners earn \d+\.\d%\.$/,
     );
     expect(container.querySelectorAll("path[data-line]")).toHaveLength(6);
+    // M6: the Sybil rule as numbers from the newest round, arithmetic exact on the shown values
+    const rule = screen.getByTestId("sybil-rule").textContent!;
+    const [, n, each, total] = /(\d+) hotkeys × (0\.\d{3}) = (0\.\d{3}): the same as one hotkey sending that answer/.exec(rule)!;
+    expect((Number(n) * Number(each)).toFixed(3)).toBe(total);
+    expect(rule).toMatch(/round 20/);
+    // the plot comes first when there is a plot
+    const order = [...container.querySelectorAll("main h2")].map((h) => h.textContent);
+    expect(order.indexOf("Incentive by round")).toBeLessThan(order.indexOf("Miners"));
     const table = screen.getByRole("table", { name: /per-miner/i });
     expect(within(table).getByText(/over 10 rounds/i)).toBeTruthy();
     const first = within(table).getAllByRole("row")[1];
     expect(first.textContent).toMatch(/Reference detector/);
     expect(within(first).queryAllByText("—")).toHaveLength(0);
+    // round 15 didn't probe the external miner: its mean is over 9 of the 10 rounds, and says why
+    const ext = within(table).getAllByRole("row").find((r) => /External/.test(r.textContent ?? ""))!;
+    expect(within(ext).getByTitle("Mean over 9 of 10 rounds (1 not probed)").textContent).toBe("9/10");
   });
 
-  it("one round with incentive: dots and the single-round note, no all-zero note", async () => {
+  it("one round with incentive: the notice lists that round's shares (1 decimal), no plot", async () => {
     await renderState("incentive-one");
-    expect(screen.getByText(/One round recorded so far/)).toBeTruthy();
-    expect(screen.queryByText(/validator weights not yet applied/)).toBeNull();
+    const notice = screen.getByTestId("chart-notice");
+    expect(notice.textContent).toMatch(/One round recorded so far \(round \d+\)/);
+    expect(within(notice).getAllByRole("listitem").length).toBeGreaterThan(1);
+    for (const li of within(notice).getAllByRole("listitem")) expect(li.textContent).toMatch(/\d+\.\d%/);
+    expect(screen.queryByRole("group", { name: /incentive by round chart/i })).toBeNull();
   });
 
-  it("all-zero over several rounds: lines at 0 with the note", async () => {
+  it("all-zero over several rounds: the notice, not a plot of flat lines", async () => {
     const { container } = await renderState("incentive-zero");
-    expect(container.querySelectorAll("path[data-line]").length).toBeGreaterThan(0);
-    expect(screen.getByText("Incentive 0: validator weights not yet applied.")).toBeTruthy();
+    expect(container.querySelectorAll("path[data-line]")).toHaveLength(0);
+    expect(screen.getByTestId("chart-notice").textContent).toMatch(/Incentive is 0 for every kind in all \d+ recorded rounds/);
     // every published weight is 0 (never set): the table claims no last weight
     const table = screen.getByRole("table", { name: /per-miner/i });
     for (const c of table.querySelectorAll("[data-weight]")) expect(c.textContent).toMatch(/—$/);
@@ -141,9 +160,9 @@ describe("/miners: every state (dev fixtures)", () => {
     expect(screen.getByRole("table", { name: /per-miner/i })).toBeTruthy();
   });
 
-  it("stale: an honest notice", async () => {
+  it("stale: the one slim banner under the header", async () => {
     await renderState("stale");
-    expect(screen.getByText(/No new round from the validator in over 4 h/)).toBeTruthy();
+    expect(screen.getByTestId("stale-banner").textContent).toMatch(/Data may be stale/);
   });
 
   it("paused: an honest notice", async () => {
@@ -172,5 +191,10 @@ describe("/miners: loading and error boundaries", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(retry).toHaveBeenCalledOnce();
     expect(screen.getByRole("link", { name: "Scoreboard" }).getAttribute("href")).toBe("/");
+    // static parts don't depend on the feed: they stay (UI gate 1 minor)
+    expect(screen.getByRole("heading", { name: "How a miner earns" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Run a miner" }).className).toContain("bg-accent");
+    // the ghost chart carries the notice, so it never reads as a broken load
+    expect(screen.getByTestId("chart-error").textContent).toMatch(/Incentive didn't load/);
   });
 });

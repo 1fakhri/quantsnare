@@ -208,3 +208,17 @@ describe("RevealMatrix: UI gate 1 (pass A)", () => {
     expect(screen.getByTestId("matrix-readout").textContent).toContain("P 0.5996 (< 0.6)");
   });
 });
+
+describe("RevealMatrix: an unprobed miner (spend cap rotation)", () => {
+  it("its header reads 'not probed' (no score) and its cells say so, never 'scored 0.5'", () => {
+    const r = JSON.parse(JSON.stringify(round)) as RevealedRound;
+    Object.assign(r.miners.find((m) => m.kind === "copier")!, { verdicts: {}, score: 0, unprobed: true });
+    const { container } = render(<RevealMatrix revealed={revealedMatrix(r)} />);
+    const head = container.querySelector('th[data-kind="copier"]')!;
+    expect(head.querySelector("[data-unprobed]")!.textContent).toBe("not probed");
+    expect(head.textContent).not.toMatch(/score/);
+    expect(screen.getAllByTitle(/^Not probed this round/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/not probed this round$/).length).toBeGreaterThan(0); // sr text per cell
+    expect(screen.getByRole("list", { name: "Legend" }).textContent).toMatch(/not probed/);
+  });
+});

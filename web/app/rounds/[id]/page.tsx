@@ -125,6 +125,7 @@ export default async function RoundPage({ params, searchParams }: PageProps<"/ro
           ) : undefined
         }
         meta={index ? `netuid ${index.netuid}` : undefined}
+        stale={index ? { updatedAt: index.updated_at, renderedAtMs: nowMs } : undefined}
       />
       {/* the designed notices carry their own way back */}
       {showBreadcrumb && (

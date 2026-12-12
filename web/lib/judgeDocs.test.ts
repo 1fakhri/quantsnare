@@ -12,6 +12,7 @@ import {
   apiExampleBody,
   callApiCommand,
   callApiExpected,
+  expectedPairs,
   hashCheckCommand,
   hashCheckExpected,
 } from "./judgeDocs";
@@ -102,5 +103,24 @@ describe("/judge docs", () => {
     expect(body.payload_json).toBe(verdictsFixture.payload_json);
     expect(body.payload).toEqual(JSON.parse(verdictsFixture.payload_json));
     expect(body.ignore).toEqual([]);
+  });
+});
+
+describe("expectedPairs: step 4's output as label/value pairs (the < md definition list)", () => {
+  it("splits the padded label column; verdict rows keep the slug as the label", () => {
+    const text = readFileSync(join(__dirname, "fixtures", "call-api-output.txt"), "utf8").replace(/\r\n/g, "\n").trimEnd();
+    const pairs = expectedPairs(text);
+    expect(pairs[0]).toEqual({ k: "caller", v: "5HStM5GogAMDavcNZFJfcDBNA2rEA6aQKfHenYqcBY4gkXWV  (public demo hotkey)" });
+    expect(pairs[2]).toEqual({ k: "HTTP", v: "200" });
+    expect(pairs.find((p) => p.k === "alibaba")).toEqual({ k: "alibaba", v: "P(degraded) 0.5453 · uncertain", indent: true });
+    expect(pairs.at(-1)).toEqual({ k: "ignore", v: '{"provider": {"ignore": []}}' });
+    expect(pairs).toHaveLength(10);
+  });
+
+  it("a line without a label column stays whole", () => {
+    expect(expectedPairs('HTTP       503\n{"error":"no_revealed_round"}')).toEqual([
+      { k: "HTTP", v: "503" },
+      { k: "", v: '{"error":"no_revealed_round"}' },
+    ]);
   });
 });

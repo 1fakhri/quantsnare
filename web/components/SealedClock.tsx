@@ -11,5 +11,5 @@ import { RoundClock } from "./RoundClock";
  */
 export function SealedClock({ clock, renderedAtMs }: { clock: Clock; renderedAtMs: number }) {
   const now = useNow();
-  return <RoundClock clock={effectiveClock(clock, now ?? renderedAtMs)} stale={false} paused={false} />;
+  return <RoundClock clock={effectiveClock(clock, now ?? renderedAtMs)} paused={false} />;
 }

@@ -1,5 +1,6 @@
 import type { IncentiveShares } from "@/lib/board";
 import { cn } from "@/lib/cn";
+import { incentivePct } from "@/lib/miners";
 import { kindBg } from "./KindDot";
 
 /** Last recorded round's incentive share per miner kind, as a compact bar list (Task 14 charts it). */
@@ -31,8 +32,8 @@ export function IncentivePreview({ shares }: { shares: IncentiveShares | null })
                     style={{ width: `${Math.max(r.share * 100, r.share > 0 ? 1.5 : 0)}%` }}
                   />
                 </span>
-                <span className="text-right font-mono text-meta tabular-nums text-fg-1">
-                  {(r.share * 100).toFixed(r.share > 0 && r.share < 0.1 ? 1 : 0)}%
+                <span data-testid="share" className="text-right font-mono text-meta tabular-nums text-fg-1">
+                  {incentivePct(r.share)}
                 </span>
               </li>
             ))}

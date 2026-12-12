@@ -6,6 +6,7 @@ import { CopyInline } from "@/components/CopyInline";
 import { ErrorBanner } from "@/components/ErrorBanner";
 import { SiteFooter } from "@/components/SiteFooter";
 import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
+import { StagedCommand } from "@/components/StagedCommand";
 import { API_PATH } from "@/lib/buyerApi";
 import { cn } from "@/lib/cn";
 import { feedSourceFor } from "@/lib/devFixtures";
@@ -22,12 +23,19 @@ import {
   apiExampleBody,
   callApiCommand,
   callApiExpected,
+  expectedPairs,
   hashCheckCommand,
   hashCheckExpected,
 } from "@/lib/judgeDocs";
 import { networkLabel, verifyCommand } from "@/lib/round";
 import type { Scoreboard } from "@/lib/schema";
+import { REPO_URL } from "@/lib/repo";
 import { isLocalNetwork } from "@/lib/status";
+
+const WORDS = ["no", "one", "two", "three", "four", "five"];
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+/** Nothing round-bound to copy before the first reveal. */
+const NO_ROUND = "Available after the first reveal";
 
 /*
  * ISR like `/`: re-render at most every 5 min from the read cache (no Blob read). Reads the cached
@@ -36,10 +44,9 @@ import { isLocalNetwork } from "@/lib/status";
  */
 export const revalidate = 300;
 
-export const metadata: Metadata = { title: "Verify in 60 seconds · Quantsnare" };
+export const metadata: Metadata = { title: "Verify it yourself · Quantsnare" };
 
 const CONTAINER = "mx-auto max-w-[1240px] px-6 md:px-10";
-const REPO_URL = "https://github.com/1fakhri/quantsnare";
 const PLACEHOLDER_VALIDATOR = "<validator ss58>";
 
 type Live = "live" | "staged";
@@ -70,6 +77,11 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
   const nowMs = Date.now();
   const n = m.roundId ?? 1;
   const validator = m.validator ?? PLACEHOLDER_VALIDATOR;
+  // the five steps' states, so the H1 counts what runs today (UI gate 1 minor: honest about STAGED)
+  const states: Live[] = [m.local ? "staged" : "live", m.local ? "staged" : "live", "live", "live", "staged"];
+  const live = states.filter((s) => s === "live").length;
+  const checks = `${WORDS[live]} ${live === 1 ? "check runs" : "checks run"} now`;
+  const off = m.roundId === null ? NO_ROUND : undefined;
 
   return (
     <div className={CONTAINER}>
@@ -86,6 +98,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
           </>
         }
         meta={m.netuid !== null ? `netuid ${m.netuid}` : undefined}
+        stale={sb ? { updatedAt: sb.index.updated_at, renderedAtMs: nowMs } : undefined}
       />
       <nav aria-label="Breadcrumb" className="pt-6">
         <a
@@ -123,9 +136,11 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               {m.netuid !== null ? ` netuid ${m.netuid}` : ""}
             </p>
             <h1 className="mt-4 text-h2 font-semibold tracking-tight text-balance text-fg-1 sm:text-h1">
-              Verify it yourself in 60 seconds
+              Verify it yourself: {checks}
             </h1>
-            <p className="mt-5 max-w-[60ch] text-pretty text-lead text-fg-2">
+            <p data-testid="judge-lede" className="mt-5 max-w-[60ch] text-pretty text-lead text-fg-2">
+              The plan-hash check below takes under a minute.{" "}
+              {live === 5 ? "" : `${cap(WORDS[5 - live])} more ${5 - live === 1 ? "turns" : "turn"} on with ${m.local ? "the testnet deploy and the public repo" : "the public repo"}. `}
               Each round&apos;s plan is hashed and committed before any probe runs, miners&apos; verdicts stay sealed
               until it reveals, and the buyer list is signed by the validator. Nothing here needs an account.
             </p>
@@ -134,6 +149,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 primary
                 label={m.roundId === null ? "Recompute a round's plan hash" : `Recompute round ${n}'s plan hash`}
                 buttonLabel="Copy verify command"
+                disabled={off}
                 value={hashCheckCommand(n)}
                 secondary={
                   m.roundId !== null && (
@@ -179,7 +195,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
           <ol className="mt-10 flex flex-col">
             <Step
               n={1}
-              state={m.local ? "staged" : "live"}
+              state={states[0]}
               title="Find the subnet on the chain"
               body={
                 m.local
@@ -217,7 +233,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
 
             <Step
               n={2}
-              state={m.local ? "staged" : "live"}
+              state={states[1]}
               title={`Match the plan commitment to round ${m.roundId ?? "N"}'s hash`}
               body={
                 <>
@@ -228,13 +244,13 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 </>
               }
             >
-              <CopyField label={`Round ${m.roundId ?? "N"} · committed plan hash`} value={m.round?.plan_hash ?? "<plan_hash of round N>"} />
+              <CopyField label={`Round ${m.roundId ?? "N"} · committed plan hash`} value={m.round?.plan_hash ?? "<plan_hash of round N>"} disabled={off} />
               <Expected>{`commitment on netuid ${m.netuid ?? "N"} by ${m.validator ? shortKey(m.validator) : "the validator"} = the same 64 hex chars`}</Expected>
             </Step>
 
             <Step
               n={3}
-              state="live"
+              state={states[2]}
               title="Recompute the plan hash"
               body={
                 <>
@@ -244,8 +260,8 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 </>
               }
             >
-              <CopyField label="curl + sha256 (runs now)" value={hashCheckCommand(n)} />
-              <CopyField label="quantsnare CLI (staged)" value={`uvx ${verifyCommand(n, validator)}`} />
+              <CopyField label="curl + sha256 (runs now)" value={hashCheckCommand(n)} disabled={off} />
+              <StagedCommand label="quantsnare CLI" value={`uvx ${verifyCommand(n, validator)}`} />
               <Expected label="Expected from curl + sha256">
                 <span className="break-all">{hashCheckExpected(m.round?.plan_hash)}</span>
               </Expected>
@@ -253,7 +269,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
 
             <Step
               n={4}
-              state="live"
+              state={states[3]}
               title="Call the signed API with the demo hotkey"
               body={
                 <>
@@ -266,13 +282,14 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 </>
               }
             >
-              <CopyField label="Signed API call" value={callApiCommand(validator)} />
-              <Expected>{callApiExpected(m.list?.payload ?? null, m.list?.validatorSs58 ?? null)}</Expected>
+              <CopyField label="Signed API call" value={callApiCommand(validator)} disabled={m.validator ? undefined : NO_ROUND} />
+              <ExpectedOutput text={callApiExpected(m.list?.payload ?? null, m.list?.validatorSs58 ?? null)} />
             </Step>
 
             <Step
               n={5}
-              state="staged"
+              id="run-a-miner"
+              state={states[4]}
               title="Run the reference miner"
               body={
                 <>
@@ -281,7 +298,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 </>
               }
             >
-              <CopyField
+              <StagedCommand
                 label="Reference miner"
                 value={`git clone ${REPO_URL} && cd quantsnare\ndocker compose run --rm dev uv run quantsnare miner --kind reference`}
               />
@@ -360,33 +377,32 @@ function ScopeRow({ state, what }: { state: Live; what: string }) {
 /** LIVE / STAGED: icon + label (never colour alone); no status colours (those are for verdicts). */
 function StateTag({ state }: { state: Live }) {
   return state === "live" ? (
-    <span className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-control bg-surface-2 pr-2 pl-1.5 font-mono text-label tracking-[0.08em] text-fg-1">
+    <span data-state-tag className="inline-flex h-6 w-fit shrink-0 items-center gap-1.5 rounded-control bg-surface-2 pr-2 pl-1.5 font-mono text-label tracking-[0.08em] text-fg-1">
       <CheckCircle aria-hidden weight="regular" className="size-3.5" />
       LIVE
     </span>
   ) : (
-    <span className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-control border border-dashed border-fg-3 pr-2 pl-1.5 font-mono text-label tracking-[0.08em] text-fg-2">
+    <span data-state-tag className="inline-flex h-6 w-fit shrink-0 items-center gap-1.5 rounded-control border border-dashed border-fg-3 pr-2 pl-1.5 font-mono text-label tracking-[0.08em] text-fg-2">
       <Hourglass aria-hidden weight="regular" className="size-3.5" />
       STAGED
     </span>
   );
 }
 
-function Step({ n, state, title, body, children }: { n: number; state: Live; title: string; body: ReactNode; children: ReactNode }) {
+function Step({ n, id, state, title, body, children }: { n: number; id?: string; state: Live; title: string; body: ReactNode; children: ReactNode }) {
   return (
-    <li className="grid grid-cols-1 gap-5 border-t border-line py-8 first:border-t-0 first:pt-0 lg:grid-cols-12 lg:gap-10">
+    <li id={id} className="grid scroll-mt-6 grid-cols-1 gap-5 border-t border-line py-8 first:border-t-0 first:pt-0 lg:grid-cols-12 lg:gap-10">
       <div className="flex gap-4 lg:col-span-5">
         <span aria-hidden className="mt-0.5 font-mono text-lead text-fg-3 tabular-nums">
           {String(n).padStart(2, "0")}
         </span>
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <h3 className="text-lead font-medium text-fg-1">
-              <span className="sr-only">Step {n}: </span>
-              {title}
-            </h3>
-            <StateTag state={state} />
-          </div>
+          {/* the badge always sits on its own line above the title (UI gate 1 minor) */}
+          <StateTag state={state} />
+          <h3 className="mt-2 text-lead font-medium text-fg-1">
+            <span className="sr-only">Step {n}: </span>
+            {title}
+          </h3>
           <p className="mt-2 max-w-[52ch] text-pretty text-meta text-fg-2">{body}</p>
         </div>
       </div>
@@ -406,13 +422,35 @@ function Expected({ children, className, label = "Expected" }: { children: React
   );
 }
 
+/** Step 4's output: the padded columns at md and up; a 2-column definition list below md. */
+function ExpectedOutput({ text }: { text: string }) {
+  return (
+    <>
+      <Expected className="max-md:hidden">{text}</Expected>
+      <div className="min-w-0 md:hidden">
+        <p className="eyebrow">Expected</p>
+        <dl data-testid="expected-pairs" className="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-control border border-line bg-bg px-3 py-2 font-mono text-label leading-relaxed">
+          {expectedPairs(text).map((p, i) => (
+            <div key={i} className="contents">
+              <dt className={cn("text-fg-3", p.indent && "pl-2 text-fg-2", !p.k && "hidden")}>{p.k}</dt>
+              <dd className={cn("min-w-0 text-fg-2 [overflow-wrap:anywhere]", !p.k && "col-span-2")}>{p.v}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </>
+  );
+}
+
 function ApiDocs({ list, model }: { list: Scoreboard["verdicts"]; model: string }) {
   const example = list
     ? apiExampleBody({ payload_json: list.payloadJson, signature_hex: list.signatureHex, validator_ss58: list.validatorSs58 })
     : apiExampleBody(liveListFixture);
   return (
     <section aria-labelledby="api" className="grid grid-cols-1 gap-6 border-t border-line py-14 md:py-20 lg:grid-cols-12 lg:gap-10">
-      <div className="lg:col-span-4">
+      {/* C8: the long right column would leave a dead gutter: the heading, lede and a mini table
+          of contents stick beside it */}
+      <div data-sticky className="lg:sticky lg:top-6 lg:col-span-4 lg:self-start">
         <h2 id="api" className="text-h3 font-medium tracking-tight text-fg-1">
           Signed buyer API
         </h2>
@@ -425,9 +463,25 @@ function ApiDocs({ list, model }: { list: Scoreboard["verdicts"]; model: string 
           <span className="font-mono">{DEMO.uri}</span>). Verify the response with the snippets, never by trusting this
           site.
         </p>
+        <nav aria-label="Signed buyer API sections" className="mt-6">
+          <ul className="flex flex-wrap gap-x-1 gap-y-0 lg:flex-col">
+            {[
+              ["Headers", "api-headers"],
+              ["Response", "api-response"],
+              ["Errors", "api-errors"],
+              ["Verify", "api-verify"],
+            ].map(([label, id]) => (
+              <li key={id}>
+                <a href={`#${id}`} className={linkButton}>
+                  {label}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </nav>
       </div>
       <div className="flex min-w-0 flex-col gap-6 lg:col-span-8">
-        <DocBlock title="Request headers">
+        <DocBlock id="api-headers" title="Request headers">
           <dl className="divide-y divide-line">
             {REQUEST_HEADERS.map((h) => (
               <div key={h.name} className="grid grid-cols-1 gap-1 px-5 py-2.5 sm:grid-cols-[15rem_1fr] sm:gap-4">
@@ -438,14 +492,15 @@ function ApiDocs({ list, model }: { list: Scoreboard["verdicts"]; model: string 
           </dl>
           <div className="border-t border-line px-5 py-3">
             <p className="eyebrow">Signed payload (8 lines, UTF-8)</p>
-            <pre className="mt-1.5 overflow-x-auto font-mono text-label leading-relaxed text-fg-2">
+            <pre className="mt-1.5 font-mono text-label leading-relaxed whitespace-pre-wrap text-fg-2 [overflow-wrap:anywhere]">
               {SIGNED_PAYLOAD_LINES.join("\n")}
             </pre>
           </div>
         </DocBlock>
 
-        <DocBlock title={`200 · ${list ? `the live list (round ${list.payload.round_id})` : "example (a real signed list)"}`}>
-          <pre className="max-h-96 overflow-auto px-5 py-4 font-mono text-label leading-relaxed text-fg-1">
+        <DocBlock id="api-response" title={`200 · ${list ? `the live list (round ${list.payload.round_id})` : "example (a real signed list)"}`}>
+          {/* M13: wraps at full height, never clipped inside a scroll box */}
+          <pre className="px-5 py-4 font-mono text-label leading-relaxed whitespace-pre-wrap text-fg-1 [overflow-wrap:anywhere]">
             {JSON.stringify(example, null, 2)}
           </pre>
           <p className="border-t border-line px-5 py-3 text-meta text-fg-2">
@@ -455,7 +510,7 @@ function ApiDocs({ list, model }: { list: Scoreboard["verdicts"]; model: string 
           </p>
         </DocBlock>
 
-        <DocBlock title="Errors">
+        <DocBlock id="api-errors" title="Errors">
           <table className="w-full text-left text-meta">
             <caption className="sr-only">Error responses: status, error code, when</caption>
             <thead className="sr-only sm:not-sr-only">
@@ -487,7 +542,7 @@ function ApiDocs({ list, model }: { list: Scoreboard["verdicts"]; model: string 
           </p>
         </DocBlock>
 
-        <div className="grid min-w-0 grid-cols-1 gap-6">
+        <div id="api-verify" className="grid min-w-0 scroll-mt-6 grid-cols-1 gap-6">
           <CopyField label="Verify the signature · Python" value={PY_VERIFY_SNIPPET} />
           <CopyField label="Verify the signature · TypeScript / Node" value={TS_VERIFY_SNIPPET} />
         </div>
@@ -496,9 +551,9 @@ function ApiDocs({ list, model }: { list: Scoreboard["verdicts"]; model: string 
   );
 }
 
-function DocBlock({ title, children }: { title: string; children: ReactNode }) {
+function DocBlock({ id, title, children }: { id?: string; title: string; children: ReactNode }) {
   return (
-    <section aria-label={title} className="min-w-0 overflow-hidden rounded-panel border border-line bg-surface-1">
+    <section id={id} aria-label={title} className="min-w-0 scroll-mt-6 overflow-hidden rounded-panel border border-line bg-surface-1">
       <h3 className="eyebrow border-b border-line px-5 py-3">{title}</h3>
       {children}
     </section>

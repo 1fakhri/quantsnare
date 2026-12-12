@@ -33,7 +33,7 @@ describe("StripPanel (client re-derivation, no fetch)", () => {
     expect(container.textContent).toContain("wafer");
   });
 
-  it("re-derives the stale-data pill from updated_at", () => {
+  it("carries no stale chip of its own: staleness is the one banner under the header", () => {
     const { container } = render(
       <StripPanel
         clock={{ kind: "revealed", roundId: 3, startedAt: new Date(Date.now() - 5 * 3600_000).toISOString() }}
@@ -45,7 +45,7 @@ describe("StripPanel (client re-derivation, no fetch)", () => {
         paused={false}
       />,
     );
-    expect(container.textContent).toContain("data stale");
+    expect(container.textContent).not.toContain("data stale");
     expect(container.textContent).toContain("started 5 h ago");
   });
 

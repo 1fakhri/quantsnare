@@ -41,7 +41,8 @@ export function truthOf(role: Role, p: number | null): Truth {
 export const MATRIX_KIND_ORDER = ["reference", "sybil", "copier", "lookup", "always_clean", "external"] as const;
 const groupOf = (kind: string) => ((MATRIX_KIND_ORDER as readonly string[]).includes(kind) ? kind : "external");
 
-export type MatrixColumn = { hotkey: string; uid: number; kind: string; score: number };
+/** `unprobed`: the miner's probe set wasn't picked this round (spend cap rotation): no answers, not scored. */
+export type MatrixColumn = { hotkey: string; uid: number; kind: string; score: number; unprobed: boolean };
 export type MatrixGroup = { kind: string; label: string; columns: MatrixColumn[] };
 export type MatrixCell = { p: number | null; status: VerdictStatus | null; truth: Truth };
 export type MatrixRow = {
@@ -72,7 +73,7 @@ export function revealedMatrix(round: RevealedRound): RevealedMatrix {
     columns: round.miners
       .filter((m) => groupOf(m.kind) === kind)
       .sort((a, b) => a.uid - b.uid)
-      .map(({ hotkey, uid, kind, score }) => ({ hotkey, uid, kind, score })),
+      .map(({ hotkey, uid, kind, score, unprobed }) => ({ hotkey, uid, kind, score, unprobed: unprobed === true })),
   })).filter((g) => g.columns.length > 0);
   const columns = groups.flatMap((g) => g.columns);
   const minerBy = new Map(round.miners.map((m) => [m.hotkey, m]));
@@ -232,6 +233,10 @@ export type CostFigures = {
   scored: number;
   /** Real targets planned but unavailable this round (no verdict from them). */
   targetsUnavailable: number;
+  /** Miners whose probe set wasn't picked this round (not queried, not scored). */
+  unprobed: number;
+  /** The validator's spend-cap accounting, when the document carries it. */
+  spend: NonNullable<RevealedRound["spend"]> | null;
 };
 
 /** $ per verdict uses the scoreboard's formula: cost over real-provider verdicts. */
@@ -240,8 +245,10 @@ export function costFigures(round: RevealedRound): CostFigures {
     usd: round.cost_usd,
     verdicts: Object.keys(round.real_target_verdicts).length,
     perVerdict: costPerVerdict(round),
-    queried: round.miners.length,
+    queried: round.miners.filter((m) => !m.unprobed).length,
     scored: round.miners.filter((m) => m.score > 0).length,
     targetsUnavailable: round.plan.endpoints.filter((e) => e.role === "target" && round.unavailable.includes(e.label)).length,
+    unprobed: round.miners.filter((m) => m.unprobed).length,
+    spend: round.spend ?? null,
   };
 }

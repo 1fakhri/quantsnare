@@ -1,14 +1,15 @@
-import { ArrowLeft, ArrowUpRight } from "@phosphor-icons/react/dist/ssr";
+import { ArrowLeft, ArrowRight, ArrowUpRight } from "@phosphor-icons/react/dist/ssr";
 import type { Metadata } from "next";
 import { ErrorBanner } from "@/components/ErrorBanner";
-import { IncentiveChart } from "@/components/IncentiveChart";
+import { IncentiveChart, IncentiveNotice } from "@/components/IncentiveChart";
+import { MinerRules } from "@/components/MinerRules";
 import { MinerTable } from "@/components/MinerTable";
 import { SiteFooter } from "@/components/SiteFooter";
 import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
-import { StaleNotice } from "@/components/StaleNotice";
 import { controlClass } from "@/components/styles";
 import { feedSourceFor } from "@/lib/devFixtures";
-import { incentiveHeadline, minerStats } from "@/lib/miners";
+import { chartNotice, incentiveHeadline, minerStats, sybilRule } from "@/lib/miners";
+import { REPO_PUBLIC, RUN_A_MINER_URL } from "@/lib/repo";
 import { networkLabel } from "@/lib/round";
 import { isLocalNetwork } from "@/lib/status";
 
@@ -21,18 +22,8 @@ export const revalidate = 300;
 
 export const metadata: Metadata = { title: "Incentive · Quantsnare" };
 
-/** The quickstart anchor in the repo README (written with the README in Task 16). */
-const RUN_A_MINER_URL = "https://github.com/1fakhri/quantsnare#run-a-miner";
 const CONTAINER = "mx-auto max-w-[1240px] px-6 md:px-10";
 const DEFAULT_MODEL = "qwen/qwen3.8-27b";
-
-/** How a miner's score is made: why copying, always-clean and Sybils don't pay (subnet scoring). */
-const RULES: { term: string; body: string }[] = [
-  { term: "Scored on known truth", body: "Only planted faults and known-clean controls count. Plants are new each round and stay secret until the reveal, so last round’s public verdicts are no answer key." },
-  { term: "False accusations cost 3×", body: "Flagging a clean control weighs three times a missed plant, so “flag everything” loses." },
-  { term: "Beat the coin flip", body: "The score is Brier skill over P = 0.5 for every endpoint: always-clean and other zero-effort answers earn 0." },
-  { term: "Identical answers split one score", body: "Five hotkeys sending the same sealed vector share a single score, so Sybils gain nothing." },
-];
 
 export default async function MinersPage({ searchParams }: PageProps<"/miners">) {
   // dev-only ?fixture=; in production searchParams is never read, so the route stays static
@@ -42,9 +33,21 @@ export default async function MinersPage({ searchParams }: PageProps<"/miners">)
   const local = !!index && (index.status === "local_chain" || isLocalNetwork(index.network));
   const headline = incentiveHeadline(series);
   const stats = minerStats(rounds);
+  // M7: with < 2 rounds or every value 0 a notice replaces the plot and the table leads
+  const notice = chartNotice(series);
   const model = rounds[0]?.plan.model ?? DEFAULT_MODEL;
   const latestId = rounds[0]?.id ?? null;
   const validator = rounds[0]?.validator_ss58 ?? null;
+
+  const minersSection = index && (
+    <Section
+      id="miners"
+      title="Miners"
+      lede="Every hotkey over the newest revealed rounds. Plant accuracy is the share of planted faults it flagged (P ≥ 0.6); false accusations, the share of known-clean controls it flagged. A missing answer counts as not flagged; a round that didn't probe a miner counts nowhere for it."
+    >
+      <MinerTable stats={stats} rounds={rounds.length} />
+    </Section>
+  );
 
   return (
     <div className={CONTAINER}>
@@ -60,6 +63,7 @@ export default async function MinersPage({ searchParams }: PageProps<"/miners">)
           </>
         }
         meta={index ? `netuid ${index.netuid}` : undefined}
+        stale={index ? { updatedAt: index.updated_at, renderedAtMs: nowMs } : undefined}
       />
       <nav aria-label="Breadcrumb" className="pt-6">
         <a
@@ -80,7 +84,6 @@ export default async function MinersPage({ searchParams }: PageProps<"/miners">)
             detail="Incentive and miner results below are from the last revealed rounds. New rounds start once credit is topped up."
           />
         )}
-        {index && <StaleNotice className="mt-6" updatedAt={index.updated_at} renderedAtMs={nowMs} />}
 
         <section className="grid grid-cols-1 gap-10 pt-8 pb-14 md:pb-20 xl:grid-cols-12 xl:gap-10">
           <div className="flex min-w-0 flex-col xl:col-span-7">
@@ -101,7 +104,12 @@ export default async function MinersPage({ searchParams }: PageProps<"/miners">)
             <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
               <a href={RUN_A_MINER_URL} className={controlClass("primary", "w-full sm:w-auto")}>
                 Run a miner
-                <ArrowUpRight aria-hidden weight="regular" className="size-4" />
+                {/* off-site (the README) only once the repo is public; until then /judge step 5 */}
+                {REPO_PUBLIC ? (
+                  <ArrowUpRight aria-hidden weight="regular" className="size-4" />
+                ) : (
+                  <ArrowRight aria-hidden weight="regular" className="size-4" />
+                )}
               </a>
               {latestId !== null && (
                 <a href={`/rounds/${latestId}`} className={controlClass("ghost", "w-full sm:w-auto")}>
@@ -111,37 +119,27 @@ export default async function MinersPage({ searchParams }: PageProps<"/miners">)
             </div>
           </div>
 
-          <aside aria-labelledby="rules" className="min-w-0 rounded-panel border border-line bg-surface-1 xl:col-span-5">
-            <h2 id="rules" className="eyebrow border-b border-line px-5 py-3">
-              How a miner earns
-            </h2>
-            <dl className="flex flex-col divide-y divide-line">
-              {RULES.map((r) => (
-                <div key={r.term} className="px-5 py-3.5">
-                  <dt className="text-meta font-medium text-fg-1">{r.term}</dt>
-                  <dd className="mt-1 text-meta text-fg-2">{r.body}</dd>
-                </div>
-              ))}
-            </dl>
-          </aside>
+          <MinerRules sybil={sybilRule(rounds)} className="min-w-0 rounded-panel border border-line bg-surface-1 xl:col-span-5" />
         </section>
 
-        <Section
-          id="chart"
-          title="Incentive by round"
-          lede="Each miner kind's on-chain incentive, set by the validator's weights. Hover or focus the chart for every kind at a round; click the legend to hide one."
-        >
-          <IncentiveChart series={series} />
-        </Section>
-
-        {index && (
-          <Section
-            id="miners"
-            title="Miners"
-            lede="Every hotkey over the newest revealed rounds. Plant accuracy is the share of planted faults it flagged (P ≥ 0.6); false accusations, the share of known-clean controls it flagged. A missing answer counts as not flagged."
-          >
-            <MinerTable stats={stats} rounds={rounds.length} />
-          </Section>
+        {notice ? (
+          <>
+            {minersSection}
+            <Section id="chart" title="Incentive by round" lede="Each miner kind's on-chain incentive, set by the validator's weights. The chart starts once there is something to draw.">
+              <IncentiveNotice text={notice.text} series={series} />
+            </Section>
+          </>
+        ) : (
+          <>
+            <Section
+              id="chart"
+              title="Incentive by round"
+              lede="Each miner kind's on-chain incentive, set by the validator's weights. Hover or focus the chart for every kind at a round; click the legend to hide one."
+            >
+              <IncentiveChart series={series} />
+            </Section>
+            {minersSection}
+          </>
         )}
       </main>
       <SiteFooter netuid={index?.netuid} validatorSs58={validator} updatedAt={index?.updated_at} nowMs={nowMs} />

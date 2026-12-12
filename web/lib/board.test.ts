@@ -391,6 +391,13 @@ describe("UI gate 1 (pass A)", () => {
     expect(by("parasail/fp8")).toEqual({ n: 9, of: 9 });
   });
 
+  it("agreement: an unprobed miner was not queried, so it is in neither count", () => {
+    const r = clone(ROUND);
+    Object.assign(r.miners.find((m) => m.kind === "always_clean")!, { verdicts: {}, score: 0, unprobed: true });
+    const rows = verdictRows(board({ latestRevealed: r }));
+    expect(rows.find((x) => x.slug === "parasail/fp8")!.agreement).toEqual({ n: 8, of: 8 });
+  });
+
   it("verdict rows use the signed list's own round when the latest revealed round is newer", () => {
     const newer = clone(ROUND);
     newer.id = 2;

@@ -211,7 +211,7 @@ function Revealed({ m }: { m: RevealedMatrix }) {
             </button>
           ))}
         </div>
-        <Legend />
+        <Legend unprobed={columns.some((c) => c.unprobed)} />
         <p className="font-mono text-label text-fg-3">{CONTROL_DEFINITION}</p>
       </div>
 
@@ -340,6 +340,7 @@ const Row = memo(function Row({
           cell={cell}
           row={row}
           who={minerName(columns[i])}
+          unprobed={columns[i].unprobed}
           hiddenBelowMd={folded.has(i + 1)}
           {...nav(i + 1)}
         />
@@ -388,9 +389,19 @@ function MinerHeader({ col, className }: { col: MatrixColumn; className?: string
       </span>
       <span className="mt-0.5 block whitespace-nowrap font-mono text-label text-fg-3">uid {col.uid}</span>
       {/* "score" may wrap above the number in a tight column; the number never breaks (1440 fits) */}
-      <span className={cn("block font-mono text-label", col.score > 0 ? "text-fg-1" : "text-fg-3")}>
-        <span className="text-fg-3">score</span> <span className="whitespace-nowrap">{col.score.toFixed(3)}</span>
-      </span>
+      {col.unprobed ? (
+        <span
+          data-unprobed
+          className="block font-mono text-label text-fg-3"
+          title="Not probed this round: its probe set wasn't picked under the spend cap, so it isn't scored (EMA unchanged)"
+        >
+          not probed
+        </span>
+      ) : (
+        <span className={cn("block font-mono text-label", col.score > 0 ? "text-fg-1" : "text-fg-3")}>
+          <span className="text-fg-3">score</span> <span className="whitespace-nowrap">{col.score.toFixed(3)}</span>
+        </span>
+      )}
     </th>
   );
 }
@@ -441,12 +452,15 @@ function Cell({
   network = false,
   sticky = false,
   hiddenBelowMd = false,
+  unprobed = false,
   ...nav
 }: {
   cell: MatrixCell;
   row: MatrixRow;
   who: string;
   network?: boolean;
+  /** The column's miner wasn't probed this round: its "—" means "not probed", not a 0.5 answer. */
+  unprobed?: boolean;
   /** The Network copy that sticks below md (the other copy shows at md and up). */
   sticky?: boolean;
   hiddenBelowMd?: boolean;
@@ -460,7 +474,7 @@ function Cell({
     row.unavailable && !sticky && "opacity-60",
   );
   if (cell.p === null) {
-    const why = missing(row, network);
+    const why = missing(row, network, unprobed);
     return (
       <td {...nav} className={td}>
         <span className={cn("flex h-9 items-center justify-center rounded-[6px]", row.unavailable && sticky ? "text-fg-3/60" : "text-fg-3")} title={why.title}>
@@ -495,7 +509,11 @@ function Cell({
 }
 
 /** What a "—" means depends on where it is: only a miner's missing answer on a scored row is 0.5. */
-function missing(row: MatrixRow, network: boolean): { title: string; sr: (who: string) => string; readout: string } {
+function missing(row: MatrixRow, network: boolean, unprobed = false): { title: string; sr: (who: string) => string; readout: string } {
+  if (unprobed && !network) {
+    const t = "not probed this round (its probe set wasn't picked under the spend cap), not scored";
+    return { title: "Not probed this round: its probe set wasn't picked under the spend cap, so it isn't scored", sr: (who) => `${who} not probed this round`, readout: t };
+  }
   if (row.unavailable) {
     const t = "unavailable this round, not scored";
     return { title: "Unavailable this round: not scored", sr: () => t, readout: t };
@@ -531,16 +549,17 @@ function readout(row: MatrixRow, c: number, columns: MatrixColumn[]): string {
   if (c === 0) return ep;
   const isNetwork = c === columns.length + 1;
   const cell = isNetwork ? row.network : row.cells[c - 1];
-  const who = isNetwork ? `Network (score-weighted, ${row.network.agreement} scoring miners)` : `${minerName(columns[c - 1])}, round score ${columns[c - 1].score.toFixed(3)}`;
+  const col = isNetwork ? null : columns[c - 1];
+  const who = col === null ? `Network (score-weighted, ${row.network.agreement} scoring miners)` : col.unprobed ? minerName(col) : `${minerName(col)}, round score ${col.score.toFixed(3)}`;
   const note = cell.p === null ? null : thresholdNote(cell.p, cell.status!);
   const reading =
     cell.p === null
-      ? missing(row, isNetwork).readout
+      ? missing(row, isNetwork, col?.unprobed).readout
       : `P ${formatP(cell.p, cell.status!)}${note ? ` (${note})` : ""} · ${STATUS_LABEL[cell.status!]}${cell.truth ? ` → ${TRUTH[cell.truth].text}` : row.role === "target" ? " (no planted truth)" : ""}`;
   return `${ep} — ${who}: ${reading}`;
 }
 
-function Legend() {
+function Legend({ unprobed }: { unprobed: boolean }) {
   /* each swatch is drawn like a cell: tint, a 1 px border in the mark colour, and the same left bar */
   const swatch = "inline-block h-3 w-4 rounded-[3px] border";
   return (
@@ -569,6 +588,11 @@ function Legend() {
       <li className="inline-flex items-center gap-1.5">
         <span aria-hidden className="font-mono text-fg-2">—</span> no answer (scored 0.5)
       </li>
+      {unprobed && (
+        <li className="inline-flex items-center gap-1.5">
+          <span aria-hidden className="font-mono text-fg-2">—</span> under “not probed”: probe set not picked this round (spend cap), not scored
+        </li>
+      )}
     </ul>
   );
 }

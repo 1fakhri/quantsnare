@@ -47,7 +47,9 @@ describe("/judge", () => {
   it("live data: round 1's hash in the primary copy and the expected output, the local chain said plainly", async () => {
     serve({ "index.json": indexFixture, "rounds/1.json": roundFixture, "verdicts/latest.json": verdictsFixture });
     await renderJudge();
-    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Verify it yourself in 60 seconds");
+    // honest about STAGED steps: on the local chain two of the five checks run today
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Verify it yourself: two checks run now");
+    expect(screen.getByTestId("judge-lede").textContent).toMatch(/^The plan-hash check below takes under a minute\. Three more turn on with the testnet deploy and the public repo\./);
     expect(screen.getByRole("button", { name: "Copy verify command" })).toBeTruthy();
     const cmd = copyValue("Recompute round 1's plan hash");
     expect(cmd.split("\n")[0]).toBe("curl -s https://quantsnare.vercel.app/data/rounds/1.json | python3 -c '");
@@ -56,7 +58,32 @@ describe("/judge", () => {
     expect(screen.getByText(/Local chain: the explorer link appears after the testnet deploy/)).toBeTruthy();
     expect(screen.queryByRole("link", { name: /taostats/i })).toBeNull(); // no dead explorer link
     expect(copyValue("Signed API call")).toContain(`--receiver ${verdictsFixture.validator_ss58}`);
-    expect(copyValue("quantsnare CLI (staged)")).toBe(`uvx quantsnare verify --round 1 --validator ${verdictsFixture.validator_ss58}`);
+    // C5: a STAGED command is read-only, with no Copy button (step 3's CLI, step 5's clone)
+    const cli = screen.getByLabelText("quantsnare CLI (staged, not runnable yet)", { selector: "pre" });
+    expect(cli.textContent).toBe(`uvx quantsnare verify --round 1 --validator ${verdictsFixture.validator_ss58}`);
+    expect(cli.closest("[data-staged]")!.querySelector("button")).toBeNull();
+    const clone = screen.getByLabelText("Reference miner (staged, not runnable yet)", { selector: "pre" });
+    expect(clone.textContent).toMatch(/^git clone /);
+    expect(clone.closest("[data-staged]")!.querySelector("button")).toBeNull();
+    expect(document.getElementById("run-a-miner")).toBeTruthy();
+    // step badges always sit on their own line above the title
+    for (const li of document.querySelectorAll("ol > li")) {
+      const tag = li.querySelector("[data-state-tag]")!;
+      const h3 = li.querySelector("h3")!;
+      expect(tag.compareDocumentPosition(h3) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    // step 4's output also reads as a definition list (shown below md)
+    expect(screen.getByTestId("expected-pairs").querySelectorAll("dt").length).toBeGreaterThan(5);
+    // C8: the API docs' left column is sticky navigation
+    const toc = screen.getByRole("navigation", { name: "Signed buyer API sections" });
+    expect([...toc.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+      ["Headers", "#api-headers"],
+      ["Response", "#api-response"],
+      ["Errors", "#api-errors"],
+      ["Verify", "#api-verify"],
+    ]);
+    for (const id of ["api-headers", "api-response", "api-errors", "api-verify"]) expect(document.getElementById(id)).toBeTruthy();
+    expect(toc.closest("[data-sticky]")!.className).toContain("lg:sticky");
     // the header links here, marked current
     expect(screen.getByRole("link", { name: "Verify in 60 s" }).getAttribute("aria-current")).toBe("page");
     // API docs: every error status, the live list served verbatim in the 200 example
@@ -86,6 +113,11 @@ describe("/judge", () => {
     await renderJudge();
     expect(screen.getByText("No round has been revealed yet.")).toBeTruthy();
     expect(copyValue("Recompute a round's plan hash")).toContain("https://quantsnare.vercel.app/data/rounds/1.json");
+    // nothing dead to copy: the primary and the round-bound copies are disabled with the reason
+    expect(screen.queryByRole("button", { name: "Copy verify command" })).toBeNull();
+    const off = screen.getAllByRole("button", { name: "Available after the first reveal" });
+    expect(off.length).toBeGreaterThanOrEqual(3);
+    for (const b of off) expect((b as HTMLButtonElement).disabled).toBe(true);
     expect(document.documentElement.outerHTML).not.toContain("blob.vercel-storage.com");
     expect(copyValue("Signed API call")).toContain("--receiver <validator ss58>");
     expect(screen.getByText(/HTTP\s+503\s+\{"error":"no_revealed_round"\}$/)).toBeTruthy();

@@ -36,7 +36,7 @@
   --data-copier: #00a888;
   --data-sybil: #d28e05;
   --data-lookup: #e24d8b;
-  --data-external: #0aac23;
+  --data-external: #9b7bf0; /* violet, a non-status hue (UI gate 1, C7) */
 }
 
 @theme {

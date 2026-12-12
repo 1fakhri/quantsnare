@@ -15,6 +15,8 @@ type CopyFieldProps = {
   primary?: boolean;
   /** Beside the button, e.g. a ghost link to the next step. */
   secondary?: React.ReactNode;
+  /** Nothing runnable to copy yet: the button is disabled and reads this reason instead. */
+  disabled?: string;
   className?: string;
 };
 
@@ -32,7 +34,7 @@ const COLLAPSED_LINES = 12;
  * instead of running off the panel edge, and a snippet over 16 lines shows 12 with a fade and a
  * "Show all N lines" expander. The copy is always the full value.
  */
-export function CopyField({ value, label, buttonLabel = "Copy", primary = false, secondary, className }: CopyFieldProps) {
+export function CopyField({ value, label, buttonLabel = "Copy", primary = false, secondary, disabled, className }: CopyFieldProps) {
   const [state, setState] = useState<"idle" | "copied" | "selected">("idle");
   const lines = value.split("\n").length;
   const long = lines > COLLAPSE_OVER;
@@ -72,7 +74,10 @@ export function CopyField({ value, label, buttonLabel = "Copy", primary = false,
           ref={valueRef}
           tabIndex={0}
           aria-label={label}
-          className="overflow-hidden whitespace-pre-wrap px-4 py-3 font-mono text-meta leading-relaxed text-fg-1 [overflow-wrap:anywhere]"
+          className={cn(
+            "overflow-hidden whitespace-pre-wrap px-4 py-3 font-mono text-meta leading-relaxed [overflow-wrap:anywhere]",
+            disabled ? "text-fg-3" : "text-fg-1",
+          )}
           style={collapsed ? { maxHeight: `calc(${COLLAPSED_LINES} * 1.625em + 1.5rem)` } : undefined}
         >
           {value}
@@ -97,15 +102,19 @@ export function CopyField({ value, label, buttonLabel = "Copy", primary = false,
         <button
           type="button"
           onClick={copy}
+          disabled={!!disabled}
           // a long label (the empty-list state) wraps below sm rather than running past the panel
-          className={controlClass(primary ? "primary" : "ghost", "w-full text-balance sm:w-auto max-sm:h-auto max-sm:min-h-11 max-sm:py-2.5")}
+          className={controlClass(
+            primary && !disabled ? "primary" : "ghost",
+            "w-full text-balance sm:w-auto max-sm:h-auto max-sm:min-h-11 max-sm:py-2.5 disabled:cursor-not-allowed disabled:border-dashed disabled:text-fg-3 disabled:hover:border-line-strong disabled:hover:bg-transparent disabled:active:scale-100",
+          )}
         >
           {state === "copied" ? (
             <Check aria-hidden weight="regular" className="size-4" />
           ) : (
             <Copy aria-hidden weight="regular" className="size-4" />
           )}
-          <span>{state === "copied" ? "Copied" : state === "selected" ? "Selected: press Ctrl+C" : buttonLabel}</span>
+          <span>{disabled ?? (state === "copied" ? "Copied" : state === "selected" ? "Selected: press Ctrl+C" : buttonLabel)}</span>
         </button>
         {secondary}
         <span aria-live="polite" className="sr-only">

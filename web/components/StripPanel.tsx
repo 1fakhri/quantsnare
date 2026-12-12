@@ -1,7 +1,7 @@
 "use client";
 
 import { Check, LockSimple, PauseCircle, X } from "@phosphor-icons/react/dist/ssr";
-import { effectiveClock, isStaleAt, type Clock, type StripModel } from "@/lib/board";
+import { effectiveClock, type Clock, type StripModel } from "@/lib/board";
 import { thresholdNote } from "@/lib/format";
 import { STATUS_LABEL } from "@/lib/status";
 import { useNow } from "@/lib/useNow";
@@ -19,6 +19,7 @@ type StripPanelProps = {
   /** Server render time (ISR may serve this render much later). */
   renderedAtMs: number;
   startedAt?: string;
+  /** index.json updated_at (staleness itself is the header banner's job). */
   updatedAt: string;
   paused: boolean;
 };
@@ -26,19 +27,18 @@ type StripPanelProps = {
 /**
  * Round clock + note + endpoint strip + legend. The server decides every state at render time;
  * because a cached render can be served long after, the client re-derives "didn't reveal" (15 min
- * past the drand reveal time) and the 4 h data-staleness flag from the embedded timestamps on
+ * past the drand reveal time) from the embedded timestamps on
  * load and every 30 s. No fetch, no change to the read budget.
  *
  * A paused newest round (UI gate 1, M14) never heads the tiles of the round they show: the pill
  * names the revealed round on screen, a separate chip names the paused one, and an inline notice
  * says which is shown (the same pattern as "didn't reveal").
  */
-export function StripPanel({ clock, strip, fallbackStrip, renderedAtMs, startedAt, updatedAt, paused }: StripPanelProps) {
+export function StripPanel({ clock, strip, fallbackStrip, renderedAtMs, startedAt, paused }: StripPanelProps) {
   const now = useNow();
   const at = now ?? renderedAtMs;
   const live = effectiveClock(clock, at);
   const shown = live.kind === "no_reveal" && clock.kind === "sealed" && fallbackStrip ? fallbackStrip : strip;
-  const stale = isStaleAt(updatedAt, at);
   const roles = countRoles(shown);
   const pausedOver = live.kind === "paused" && shown.mode === "revealed" && shown.roundId !== null ? live.roundId : null;
   const pill: Clock =
@@ -61,7 +61,6 @@ export function StripPanel({ clock, strip, fallbackStrip, renderedAtMs, startedA
           <RoundClock
             clock={pill}
             startedAt={pausedOver !== null ? undefined : startedAt}
-            stale={stale}
             paused={paused}
             linkRound
           />
