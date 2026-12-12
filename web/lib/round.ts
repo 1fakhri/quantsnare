@@ -2,7 +2,7 @@
  * Pure derivations for the round view (/rounds/[id], Task 13 rulings). Server-side, except the
  * timeline's time-dependent state, which takes `nowMs` from the caller.
  */
-import { costPerVerdict, networkVerdicts, REVEAL_GRACE_MS, weightsReported, type Role } from "./board";
+import { costPerVerdict, networkVerdicts, REVEAL_GRACE_MS, truthOutcome, weightsReported, type Role } from "./board";
 import { drandRoundTimeMs } from "./drand";
 import type { RevealedRound, SealedEntry, VerdictStatus } from "./schema";
 import { isLocalNetwork, KIND_LABEL, statusOf } from "./status";
@@ -31,10 +31,10 @@ export const isWithheldFamily = (family: string | null): boolean => family !== n
 export type Truth = "correct" | "wrong" | "hedged" | null;
 
 export function truthOf(role: Role, p: number | null): Truth {
-  if (role === "target" || p === null) return null;
+  if (p === null) return null;
   const s = statusOf(p);
-  if (s === "uncertain") return "hedged";
-  return (role === "plant") === (s === "flagged") ? "correct" : "wrong";
+  // the one truth rule is board.ts truthOutcome; the matrix only tells a hedge from a miss
+  return s === "uncertain" && role !== "target" ? "hedged" : truthOutcome(role, s);
 }
 
 /** Column groups in the order the rulings fix; unknown kinds are external miners. */
@@ -222,6 +222,16 @@ export function networkLabel(network: string): string {
 /** The CLI check a judge runs against the chain (it reads the commitment at the commit block). */
 export const verifyCommand = (roundId: number, validatorSs58: string) =>
   `quantsnare verify --round ${roundId} --validator ${validatorSs58}`;
+
+/**
+ * What the client VerifyHash gets (it crosses into the RSC payload): the exact plan_canonical
+ * bytes when the document has them, else the plan to re-serialize. Never both, so the plan's
+ * bytes aren't sent twice (Task 13 review, minor 4).
+ */
+export function verifySource(round: RevealedRound): { planCanonical: string | null; plan: unknown } {
+  const planCanonical = round.plan_canonical ?? null;
+  return { planCanonical, plan: planCanonical === null ? round.plan : null };
+}
 
 /* ------------------------------------------------------------------ cost */
 

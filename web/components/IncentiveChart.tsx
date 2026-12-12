@@ -165,7 +165,7 @@ export function IncentiveChart({ series }: { series: Series[] }) {
     return (
       <EmptyState
         title="No incentive recorded yet"
-        body="A round's weights show up as on-chain incentive at the start of the next round. The chart starts with the first one recorded."
+        body="Incentive is read at the start of the next round: round N's weights show up in incentive one round later. The chart starts with the first one recorded."
       />
     );
   }
@@ -251,7 +251,7 @@ export function IncentiveChart({ series }: { series: Series[] }) {
 
       <figcaption className="flex flex-col gap-1 border-t border-line px-5 py-3 text-meta text-fg-3">
         <span>
-          Incentive read at the start of the next round: round N&apos;s weights show up on-chain one round later. Sybil is
+          Incentive read at the start of the next round: round N&apos;s weights show up in incentive one round later. Sybil is
           five hotkeys sending one answer, split five ways: summed into one series.
         </span>
         {single && <span>One round recorded so far: dots now, lines from the second round.</span>}

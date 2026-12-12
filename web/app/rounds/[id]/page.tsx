@@ -26,6 +26,7 @@ import {
   revealedTimeline,
   sealedMatrix,
   sealedTimeline,
+  verifySource,
 } from "@/lib/round";
 import type { PublicIndex, RevealedRound, SealedEntry } from "@/lib/schema";
 import { hashCheckCommand } from "@/lib/judgeDocs";
@@ -264,7 +265,7 @@ function RevealedRoundView({ round }: { round: RevealedRound }) {
             commitBlock={round.plan_commit_block}
             network={round.network}
             validatorSs58={round.validator_ss58}
-            source={{ planCanonical: round.plan_canonical ?? null, plan: round.plan }}
+            source={verifySource(round)}
             hashCheck={hashCheckCommand(round.id)}
           />
         </div>

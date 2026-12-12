@@ -227,9 +227,12 @@ function validate<T>(path: string, raw: unknown, schema: ZodType<T>): T | null {
 export type RoundMiss = "not_found" | "failed" | "sealed" | "paused_credit" | "older_than_window" | "unreadable";
 export type RoundLookup = { round: RevealedRound; reason: null } | { round: null; reason: RoundMiss };
 
-/** Known-truth lookback result: the newest round (of at most 5 read) with a declared-fp4 target. */
+/**
+ * Known-truth lookback result: the newest round (of at most 5 read) with a declared-fp4 target.
+ * `reference`: that round's health.reference (the reference it was audited against), when recorded.
+ */
 export type KnownTruth =
-  | { roundId: number; rows: KnownTruthRow[]; scanned: number }
+  | { roundId: number; rows: KnownTruthRow[]; scanned: number; reference?: string }
   | { roundId: null; rows: []; scanned: number };
 export const KNOWN_TRUTH_MAX_ROUNDS = 5;
 
@@ -425,7 +428,10 @@ export function makeFeed(read: DocReader) {
       scanned += 1;
       if (!round) continue;
       const rows = knownTruthRows(round);
-      if (rows.length) return { roundId: round.id, rows, scanned };
+      if (rows.length) {
+        const reference = round.health?.reference;
+        return { roundId: round.id, rows, scanned, ...(reference ? { reference } : {}) };
+      }
     }
     return { roundId: null, rows: [], scanned };
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { shouldFlip } from "./reveal";
+import { latestRevealedAtMs, shouldFlip } from "./reveal";
 
 const AT = Date.parse("2026-12-11T07:18:15Z");
 const MIN = 60_000;
@@ -21,5 +21,16 @@ describe("reveal flip gating (the server always renders revealed faces)", () => 
 
   it("no reveal time: no flip", () => {
     expect(shouldFlip({ revealedAtMs: undefined, nowMs: AT, seen: false, reduce: false })).toBe(false);
+  });
+});
+
+describe("latestRevealedAtMs (the prod e2e reads the reveal time from the page payload)", () => {
+  it("takes the newest reveal time in the payload, wherever it appears", () => {
+    const html = `{"heroRevealedAtMs":${AT - 6 * 60 * MIN}} ... {\\"revealedAtMs\\":${AT}} ... "revealedAtMs":${AT - 60 * MIN}`;
+    expect(latestRevealedAtMs(html)).toBe(AT);
+  });
+
+  it("NaN when the payload has none", () => {
+    expect(latestRevealedAtMs('"revealedAtMs":null')).toBeNaN();
   });
 });

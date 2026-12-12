@@ -50,6 +50,14 @@ describe("RoundSchema: pre-round provider health check", () => {
     expect(parsed.health).toEqual(health);
   });
 
+  it("keeps the optional health.reference: the reference the round actually used (stand-in or original)", () => {
+    const health = { checked: 9, dropped: ["cerebras/fp16"], reference: "parasail/bf16" };
+    const parsed = RoundSchema.parse({ ...round1, health });
+    if (parsed.status !== "revealed") throw new Error("not revealed");
+    expect(parsed.health).toEqual(health);
+    expect(RoundSchema.safeParse({ ...round1, health: { checked: 9, dropped: [], reference: 7 } }).success).toBe(false);
+  });
+
   it("rejects a malformed health object", () => {
     expect(RoundSchema.safeParse({ ...round1, health: { checked: "9", dropped: [] } }).success).toBe(false);
     expect(RoundSchema.safeParse({ ...round1, health: { checked: 9, dropped: [1] } }).success).toBe(false);

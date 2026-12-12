@@ -211,6 +211,39 @@ describe("IncentiveChart", () => {
     for (const c of container.querySelectorAll("circle")) expect(c.getAttribute("fill")).not.toMatch(/--data-/);
   });
 
+  it("hiding a coinciding series drops it from the group and the count (Task 14)", async () => {
+    const user = userEvent.setup();
+    const five = [s("reference", 0), s("always_clean", 0), s("copier", 0), s("sybil", 0), s("lookup", 0)];
+    const { container } = render(<IncentiveChart series={five} />);
+    const legend = screen.getByRole("group", { name: /legend/i });
+    const label = () => container.querySelector("[data-coincident-label]")?.textContent;
+    expect(label()).toBe("5 kinds · 0.0%");
+    await user.click(within(legend).getByRole("button", { name: /Copier/ }));
+    expect(container.querySelector("[data-coincident]")!.getAttribute("data-coincident")).toBe("reference always_clean sybil lookup");
+    expect(label()).toBe("4 kinds · 0.0%");
+    await user.click(within(legend).getByRole("button", { name: /Sybil/ }));
+    await user.click(within(legend).getByRole("button", { name: /Fingerprint lookup/ }));
+    expect(label()).toBe("2 kinds · 0.0%");
+    // one visible kind left: no group, its own coloured dot
+    await user.click(within(legend).getByRole("button", { name: /Always-clean/ }));
+    expect(container.querySelector("[data-coincident]")).toBeNull();
+    const dots = container.querySelectorAll("circle[data-dot]");
+    expect(dots).toHaveLength(1);
+    expect(dots[0].getAttribute("fill")).toBe("var(--data-reference)");
+  });
+
+  it("one phrasing for the incentive lag: 'one round later', never a tempo promise (review M3)", () => {
+    const { container, unmount } = render(<IncentiveChart series={SIX} />);
+    const caption = container.querySelector("figcaption")!.textContent!;
+    expect(caption).toContain("round N's weights show up in incentive one round later");
+    expect(caption).not.toMatch(/tempo|on-chain one round/);
+    unmount();
+    render(<IncentiveChart series={[]} />);
+    const empty = screen.getByText(/one round later/).textContent!;
+    expect(empty).toContain("round N's weights show up in incentive one round later");
+    expect(empty).not.toMatch(/tempo|on-chain incentive at the start/);
+  });
+
   it("only the coinciding markers merge; a distinct one keeps its colour", () => {
     const { container } = render(<IncentiveChart series={[s("reference", 0.5), s("copier", 0), s("lookup", 0)]} />);
     const dots = container.querySelectorAll("circle[data-dot]");

@@ -5,7 +5,9 @@ import { EmptyState } from "./EmptyState";
 
 /**
  * The spec's honesty check: an endpoint that honestly declares fp4 is not the BF16 the model is
- * listed with, so the network should flag it. Rows are real round data, never staged.
+ * listed with, so the network should flag it. Rows are real round data, never staged. The
+ * reference named is the one that round used (a stand-in when the usual one failed its health
+ * check); rounds written before the document recorded it name the standing reference.
  */
 export function KnownTruth({ kt, latestRoundId }: { kt: KnownTruthResult; latestRoundId: number | null }) {
   if (kt.roundId === null) {
@@ -20,6 +22,7 @@ export function KnownTruth({ kt, latestRoundId }: { kt: KnownTruthResult; latest
       />
     );
   }
+  const reference = kt.reference ?? REFERENCE_SLUG;
   return (
     <div className="overflow-hidden rounded-panel border border-line bg-surface-1">
       <ul>
@@ -30,7 +33,7 @@ export function KnownTruth({ kt, latestRoundId }: { kt: KnownTruthResult; latest
           >
             <p className="text-meta text-fg-2">
               <span className="font-mono text-fg-1">{r.slug}</span> declares <span className="font-mono">{r.declared}</span>
-              {" · "}audited against &quot;BF16&quot; <span className="text-fg-3">(reference {REFERENCE_SLUG})</span>
+              {" · "}audited against &quot;BF16&quot; <span className="text-fg-3">(reference {reference})</span>
             </p>
             <p className="flex shrink-0 items-center gap-3">
               <Chip status={r.status} p={r.p} />

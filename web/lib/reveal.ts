@@ -12,3 +12,13 @@ export function shouldFlip(o: { revealedAtMs: number | undefined; nowMs: number;
   if (o.revealedAtMs === undefined || !isRecentReveal(o.revealedAtMs, o.nowMs)) return false;
   return !o.seen && !o.reduce;
 }
+
+/**
+ * The newest reveal time (ms) found in a page's HTML / RSC payload, NaN when there is none. Takes
+ * the maximum of every `revealedAtMs` (any casing, escaped or not), never the first one, so a
+ * payload that lists an older round first can't pass for an old reveal (prod e2e).
+ */
+export function latestRevealedAtMs(html: string): number {
+  const all = [...html.matchAll(/[rR]evealedAtMs\\?":(\d+)/g)].map((m) => Number(m[1]));
+  return all.length ? Math.max(...all) : NaN;
+}

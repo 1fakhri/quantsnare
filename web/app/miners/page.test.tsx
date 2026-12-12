@@ -114,10 +114,10 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     const headline = screen.getByTestId("incentive-headline").textContent!;
     expect(headline).toBe(
       "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then. " +
-        "Round 2's weights were set and reach incentive after the next tempo.",
+        "Round 2's weights were set and show up in incentive one round later.",
     );
     const notice = screen.getByTestId("chart-notice").textContent!;
-    expect(notice).toContain("Round 2's weights were set and reach incentive after the next tempo.");
+    expect(notice).toContain("Round 2's weights were set and show up in incentive one round later.");
     expect(notice).toContain("round N's weights show up in incentive one round later");
     for (const text of [headline, notice]) expect(text).not.toMatch(/aren't applied|not on-chain/);
     // the table names the same round
@@ -139,7 +139,7 @@ describe("/miners: every state (dev fixtures)", () => {
     const { container } = await renderState("incentive");
     expect(screen.getByText(/fixture · synthetic data/i)).toBeTruthy();
     expect(screen.getByTestId("incentive-headline").textContent).toMatch(
-      /^After round 20, the reference detector earns \d+\.\d% of incentive; copier, lookup and always-clean together earn \d+\.\d%; the 5 Sybil hotkeys \(one answer, split 5 ways\) together earn \d+\.\d%; external miners earn \d+\.\d%\.$/,
+      /^After round 20, the reference detector earns \d+\.\d% of incentive; copier, lookup and always-clean together earn \d+\.\d%; the 5 Sybil hotkeys \(one answer, split 5 ways\) together earn \d+\.\d%; external miners earn \d+\.\d%\. Round 20's weights were set and show up in incentive one round later\.$/,
     );
     expect(container.querySelectorAll("path[data-line]")).toHaveLength(6);
     // M6: the Sybil rule as numbers from the newest round, arithmetic exact on the shown values

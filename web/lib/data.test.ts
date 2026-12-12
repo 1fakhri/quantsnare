@@ -401,6 +401,22 @@ describe("findKnownTruth (lookback for a declared-fp4 target)", () => {
     expect(roundReads()).toHaveLength(5);
   });
 
+  it("carries the round's health.reference when the document records it, and nothing when it doesn't", async () => {
+    const docs = rounds(2, [2, 1]);
+    (docs["rounds/2.json"] as Record<string, unknown>).health = { checked: 9, dropped: ["cerebras/fp16"], reference: "parasail/bf16" };
+    serve(docs);
+    const kt = await findKnownTruth((await getScoreboard())!);
+    expect(kt.roundId).toBe(2);
+    expect(kt.roundId !== null && kt.reference).toBe("parasail/bf16");
+  });
+
+  it("a document without health.reference carries no reference (the component falls back)", async () => {
+    serve(rounds(1, [1]));
+    const kt = await findKnownTruth((await getScoreboard())!);
+    expect(kt.roundId).toBe(1);
+    expect(kt.roundId !== null && kt.reference).toBeUndefined();
+  });
+
   it("skips rounds that are not revealed without reading them", async () => {
     const docs = rounds(2, [1]);
     (docs["index.json"] as { rounds: unknown[] }).rounds.unshift({ id: 3, status: "failed", started_at: "x" });

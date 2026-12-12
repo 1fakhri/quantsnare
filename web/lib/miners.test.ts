@@ -103,20 +103,32 @@ describe("incentiveHeadline (from the last recorded round, never inventing a cla
     const h = incentiveHeadline([s("reference", 0), s("copier", 0)], 2)!;
     expect(h.text).toBe(
       "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then. " +
-        "Round 2's weights were set and reach incentive after the next tempo.",
+        "Round 2's weights were set and show up in incentive one round later.",
     );
     expect(h.text).not.toMatch(/aren't applied|not on-chain/);
   });
 
-  it("a weight set no newer than the incentive shown adds nothing", () => {
-    const zero = incentiveHeadline([s("reference", 0, 0)], 2)!;
-    expect(zero.text).not.toMatch(/Round 2's weights/);
+  it("a weight set older than the incentive shown adds nothing", () => {
+    const zero = incentiveHeadline([s("reference", 0, 0)], 1)!;
+    expect(zero.text).not.toMatch(/Round 1's weights/);
     expect(incentiveHeadline([s("reference", 0)], null)!.text).not.toMatch(/weights were set/);
+  });
+
+  it("the newest round skipped weights (weight set == incentive round): explains the 0 (review M2)", () => {
+    // incentive as of round 1 is all 0, and round 1 is the newest weight set: its weights aren't in that read yet
+    const h = incentiveHeadline([s("reference", 0)], 1)!;
+    expect(h.text).toBe(
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then. " +
+        "Round 1's weights were set and show up in incentive one round later.",
+    );
+    expect(chartNotice([s("reference", 0), s("copier", 0)], 1)!.text).toContain(
+      "Round 1's weights were set and show up in incentive one round later.",
+    );
   });
 
   it("non-zero with a newer weight set: the shares, then that round's weights", () => {
     expect(incentiveHeadline([s("reference", 0.75), s("copier", 0.25)], 3)!.text).toBe(
-      "After round 1, the reference detector earns 75.0% of incentive; copier earns 25.0%. Round 3's weights were set and reach incentive after the next tempo.",
+      "After round 1, the reference detector earns 75.0% of incentive; copier earns 25.0%. Round 3's weights were set and show up in incentive one round later.",
     );
   });
 
@@ -328,7 +340,7 @@ describe("chartNotice (M7): a compact notice replaces an empty-looking plot", ()
   it("one round, all zero, a newer weight set (the live state): names that round", () => {
     expect(chartNotice([s("reference", 0), s("copier", 0)], 2)!.text).toBe(
       "Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then. " +
-        "Round 2's weights were set and reach incentive after the next tempo. The chart starts at the first non-zero round.",
+        "Round 2's weights were set and show up in incentive one round later. The chart starts at the first non-zero round.",
     );
   });
 
@@ -336,7 +348,7 @@ describe("chartNotice (M7): a compact notice replaces an empty-looking plot", ()
     expect(chartNotice([s("reference", 0, 0, 0)])!.text).toBe(
       "Incentive from the chain is 0 for every kind in all 3 recorded rounds (1–3): no validator weights had reached it by then. The chart starts at the first non-zero round.",
     );
-    expect(chartNotice([s("reference", 0, 0, 0)], 3)!.text).not.toMatch(/weights were set/);
+    expect(chartNotice([s("reference", 0, 0, 0)], 2)!.text).not.toMatch(/weights were set/); // an older set
   });
 
   it("one round with incentive: a notice plus that round's shares", () => {

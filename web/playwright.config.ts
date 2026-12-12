@@ -19,7 +19,8 @@ export default defineConfig({
   use: { baseURL: `http://localhost:${PORT}` },
   projects: [{ name: "fixtures", use: { ...devices["Desktop Chrome"] } }],
   webServer: {
-    command: `npx next build && npx next start -p ${PORT}`,
+    // a real-store build leaves Blob reads in .next/cache/fetch-cache: never reuse them here
+    command: `node scripts/clear-fetch-cache.mjs && npx next build && npx next start -p ${PORT}`,
     url: `http://localhost:${PORT}/?fixture=empty`,
     env: {
       QS_FIXTURES: "1",

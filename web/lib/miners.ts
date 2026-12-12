@@ -70,13 +70,15 @@ export type IncentiveHeadline = { roundId: number; allZero: boolean; text: strin
 
 /**
  * Incentive is read lagged: the series point for round N is the chain's incentive as round N + 1
- * starts, and round N's commit-reveal weights reach incentive only after a reveal and the next
- * tempo. So the table's "Last weight set" can name a round newer than the incentive shown; this
- * sentence says so (empty when the weight set is no newer, or there is none).
+ * starts, so round N's commit-reveal weights are not in it yet; they show up in incentive one
+ * round later (the one phrasing the page, the chart caption and its footnote share; no tempo
+ * promise). The table's "Last weight set" can name the incentive round itself (the newest round
+ * skipped weights) or a newer one; this sentence says so (empty when the weight set is older, or
+ * there is none).
  */
 function pendingWeights(incentiveRound: number, lastWeightRound: number | null): string {
-  return lastWeightRound !== null && lastWeightRound > incentiveRound
-    ? `Round ${lastWeightRound}'s weights were set and reach incentive after the next tempo.`
+  return lastWeightRound !== null && lastWeightRound >= incentiveRound
+    ? `Round ${lastWeightRound}'s weights were set and show up in incentive one round later.`
     : "";
 }
 const withPending = (text: string, n: number, m: number | null) => [text, pendingWeights(n, m)].filter(Boolean).join(" ");

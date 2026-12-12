@@ -134,10 +134,15 @@ const SpendSchema = z.object({
   sets_refused_calls: z.number().int().nonnegative(),
 });
 
-/** Pre-round provider health check: endpoints checked, and those left out of this round's draw. */
+/**
+ * Pre-round provider health check: endpoints checked, and those left out of this round's draw.
+ * `reference`: the reference endpoint the round actually used, the stand-in when the usual one
+ * failed its check (absent on rounds written before it; the UI then names REFERENCE_SLUG).
+ */
 const HealthSchema = z.object({
   checked: z.number().int().nonnegative(),
   dropped: z.array(z.string()),
+  reference: z.string().optional(),
 });
 
 const MinerSchema = z

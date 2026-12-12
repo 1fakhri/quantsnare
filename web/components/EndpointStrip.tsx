@@ -2,7 +2,7 @@
 
 import { Check, LockSimple, MinusCircle, X } from "@phosphor-icons/react/dist/ssr";
 import { MotionConfig, motion } from "framer-motion";
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import type { StripModel, Tile } from "@/lib/board";
 import { cn } from "@/lib/cn";
 import { formatP } from "@/lib/format";
@@ -20,7 +20,8 @@ const STAGGER_S = 0.035;
  * The flip runs once per reveal, not once per visitor (lib/reveal.ts): the server always renders
  * the revealed faces. For a fresh reveal (under 15 min) that this browser hasn't seen, with motion
  * allowed, a layout effect resets the tiles to sealed before the first post-hydration paint and the
- * next frame plays the flip. Old, seen or reduced-motion: nothing moves.
+ * next frame plays the flip. Old, seen or reduced-motion: nothing moves. The reveal is marked seen
+ * only once the flip has ended (the last tile settles), so a reload mid-flip plays it again.
  * Tiles under 6.5 rem (the 390 px grid) show label, the 2-decimal P and the status icon (UI gate 1,
  * C3). Before the first round the tiles are empty tokens (dashed, "waiting"), never the sealed hatch
  * (C6): nothing is sealed when no round exists.
@@ -41,13 +42,17 @@ export function EndpointStrip({ strip, className }: { strip: StripModel; classNa
     }
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (!shouldFlip({ revealedAtMs: strip.revealedAtMs, nowMs: Date.now(), seen, reduce })) return;
+    setPhase("reset");
+  }, [revealed, strip.roundId, strip.revealedAtMs]);
+
+  // seen only once the flip has ended: written when the last (most delayed) tile settles
+  const markSeen = useCallback(() => {
     try {
-      localStorage.setItem(SEEN_KEY, key);
+      localStorage.setItem(SEEN_KEY, String(strip.roundId));
     } catch {
       /* ignore */
     }
-    setPhase("reset");
-  }, [revealed, strip.roundId, strip.revealedAtMs]);
+  }, [strip.roundId]);
 
   useEffect(() => {
     if (phase !== "reset") return;
@@ -58,6 +63,7 @@ export function EndpointStrip({ strip, className }: { strip: StripModel; classNa
 
   const flipped = phase !== "reset";
   const instant = phase !== "flip";
+  const lastFlipping = strip.tiles.findLastIndex((t) => t.state === "revealed" || t.state === "unavailable");
 
   return (
     <div className={className}>
@@ -74,7 +80,14 @@ export function EndpointStrip({ strip, className }: { strip: StripModel; classNa
             strip.mode === "empty" ? (
               <EmptyTile key={tile.label} label={tile.label} />
             ) : (
-              <TileItem key={tile.label} tile={tile} index={i} flipped={flipped} instant={instant} />
+              <TileItem
+                key={tile.label}
+                tile={tile}
+                index={i}
+                flipped={flipped}
+                instant={instant}
+                onFlipEnd={phase === "flip" && i === lastFlipping ? markSeen : undefined}
+              />
             ),
           )}
         </ol>
@@ -115,7 +128,20 @@ function EmptyTile({ label }: { label: string }) {
   );
 }
 
-function TileItem({ tile, index, flipped, instant }: { tile: Tile; index: number; flipped: boolean; instant: boolean }) {
+function TileItem({
+  tile,
+  index,
+  flipped,
+  instant,
+  onFlipEnd,
+}: {
+  tile: Tile;
+  index: number;
+  flipped: boolean;
+  instant: boolean;
+  /** Called when this tile's flip to the revealed face finishes (only the last tile gets one). */
+  onFlipEnd?: () => void;
+}) {
   return (
     <li data-tile={tile.label} className="@container relative aspect-[1/1.05] perspective-[900px]">
       <span className="sr-only">{tileName(tile)}</span>
@@ -132,6 +158,7 @@ function TileItem({ tile, index, flipped, instant }: { tile: Tile; index: number
           className="relative size-full transform-3d"
           initial={false}
           animate={{ rotateX: flipped ? 180 : 0 }}
+          onAnimationComplete={onFlipEnd}
           transition={
             instant ? { duration: 0 } : { type: "spring", stiffness: 120, damping: 20, delay: index * STAGGER_S }
           }

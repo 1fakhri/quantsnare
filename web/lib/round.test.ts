@@ -13,6 +13,7 @@ import {
   sealedTimeline,
   truthOf,
   verifyCommand,
+  verifySource,
   sybilsCollapsible,
 } from "./round";
 import { drandRoundTimeMs } from "./drand";
@@ -234,5 +235,18 @@ describe("matrix: Sybil columns collapse below md only when their answers are id
     const sybil = r.miners.find((m) => m.kind === "sybil")!;
     sybil.verdicts["ep-03"] = 0.99;
     expect(sybilsCollapsible(revealedMatrix(r))).toBe(false);
+  });
+});
+
+describe("verifySource (what the client VerifyHash receives)", () => {
+  it("with plan_canonical, only those bytes: the plan isn't serialized into the payload twice", () => {
+    const r = { ...clone(round), plan_canonical: '{"x":1}' };
+    expect(verifySource(r)).toEqual({ planCanonical: '{"x":1}', plan: null });
+  });
+
+  it("an older document without plan_canonical: the plan, for the in-browser re-serialization", () => {
+    const r = clone(round);
+    delete (r as { plan_canonical?: string }).plan_canonical;
+    expect(verifySource(r)).toEqual({ planCanonical: null, plan: r.plan });
   });
 });

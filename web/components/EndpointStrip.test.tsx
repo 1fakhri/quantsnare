@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import roundFixture from "@/lib/fixtures/round-1-revealed.json";
@@ -39,7 +39,6 @@ describe("EndpointStrip", () => {
   it("shows a 'sealed' label on every unrevealed tile and no provider", () => {
     const { container } = render(
       <EndpointStrip
-       
         strip={{ mode: "sealed", roundId: 2, tiles: labels.map((label) => ({ label, state: "sealed" })) }}
       />,
     );
@@ -75,7 +74,6 @@ describe("EndpointStrip", () => {
   it("a label the plan doesn't list reads 'no data', not sealed", () => {
     render(
       <EndpointStrip
-       
         strip={{ mode: "revealed", roundId: 1, revealedAtMs: REVEALED_AT, tiles: [{ label: "ep-07", state: "nodata" }] }}
       />,
     );
@@ -126,7 +124,6 @@ describe("EndpointStrip numbers", () => {
   it("never shows a p that reads across a threshold from its label (0.5998 is not '0.60')", () => {
     render(
       <EndpointStrip
-       
         strip={{
           mode: "revealed",
           roundId: 1,
@@ -138,5 +135,24 @@ describe("EndpointStrip numbers", () => {
     const ep4 = tile("ep-04");
     expect(within(ep4).getByText(/^ep-04:/).textContent).toContain("Uncertain 0.5998");
     expect(ep4.textContent).not.toContain("0.60");
+  });
+});
+
+describe("EndpointStrip reveal flip, once per reveal", () => {
+  it("marks the reveal seen only once the flip has ended (a reload mid-flip plays it again)", async () => {
+    localStorage.clear();
+    const fresh = { ...revealedStrip(), revealedAtMs: Date.now() - 2 * 60_000 };
+    render(<EndpointStrip strip={fresh} />);
+    expect(localStorage.getItem("qs:reveal-seen")).toBeNull(); // reset to sealed, flip not started
+    await new Promise((r) => setTimeout(r, 150));
+    expect(localStorage.getItem("qs:reveal-seen")).toBeNull(); // mid-flip
+    await waitFor(() => expect(localStorage.getItem("qs:reveal-seen")).toBe(String(fresh.roundId)), { timeout: 5000 });
+  });
+
+  it("an old reveal never flips and is never written as seen", async () => {
+    localStorage.clear();
+    render(<EndpointStrip strip={revealedStrip()} />);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(localStorage.getItem("qs:reveal-seen")).toBeNull();
   });
 });

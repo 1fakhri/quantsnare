@@ -169,21 +169,21 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
               the hash recorded in this round&apos;s document; this check reads the on-chain commitment itself, so a document
               with a swapped plan and hash fails here.
             </p>
-        {explorer ? (
-          <a
-            href={explorer}
-            target="_blank"
-            rel="noreferrer"
-            className="-mx-2 inline-flex min-h-11 w-fit items-center gap-2 rounded-control px-2 text-meta text-fg-1 underline decoration-line-strong underline-offset-4 hover:decoration-fg-2"
-          >
-            Open block {commitBlock} on taostats
-            <ArrowSquareOut aria-hidden weight="regular" className="size-4" />
-          </a>
-        ) : (
-          <p className="text-meta text-fg-3">
-            The local chain has no public explorer: the CLI below reads the commitment, once it ships with the public repo.
-          </p>
-        )}
+            {explorer ? (
+              <a
+                href={explorer}
+                target="_blank"
+                rel="noreferrer"
+                className="-mx-2 inline-flex min-h-11 w-fit items-center gap-2 rounded-control px-2 text-meta text-fg-1 underline decoration-line-strong underline-offset-4 hover:decoration-fg-2"
+              >
+                Open block {commitBlock} on taostats
+                <ArrowSquareOut aria-hidden weight="regular" className="size-4" />
+              </a>
+            ) : (
+              <p className="text-meta text-fg-3">
+                The local chain has no public explorer: the CLI below reads the commitment, once it ships with the public repo.
+              </p>
+            )}
             {validatorSs58 && <StagedCommand label="Chain check · CLI" value={verifyCommand(roundId, validatorSs58)} />}
             {hashCheck && (
               <>

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { relTime } from "../../lib/format";
+import { latestRevealedAtMs } from "../../lib/reveal";
 
 /*
  * The static production page with real data. Fixtures are off. These checks assume the live
@@ -12,7 +13,7 @@ import { relTime } from "../../lib/format";
 async function requireOldReveal(request: APIRequestContext): Promise<string> {
   const html = await (await request.get("/?fixture=empty")).text();
   test.skip(!html.includes('data-tile="ep-04"'), "the live latest round has no ep-04 tile (no revealed round?)");
-  const at = Number(/revealedAtMs\\?":(\d+)/.exec(html)?.[1]);
+  const at = latestRevealedAtMs(html); // the newest reveal in the payload, not the first listed
   test.skip(!Number.isFinite(at), "no reveal time in the page payload");
   test.skip(Date.now() - at < 15 * 60_000, "the live latest reveal is under 15 min old, so a flip is expected");
   return html;

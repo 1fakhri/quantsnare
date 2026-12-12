@@ -39,13 +39,13 @@ export function IncentivePreview({ shares }: { shares: IncentiveShares | null })
             ))}
           </ul>
           <p className="border-t border-line px-5 py-3 text-meta text-fg-3">
-            Lagged one round: round {shares.roundId}&apos;s weights show up on-chain at the start of round{" "}
-            {shares.roundId + 1}, so this is the newest share there is.
+            Incentive is read at the start of the next round: round N&apos;s weights show up in incentive one round
+            later. Round {shares.roundId} is the newest share there is.
           </p>
         </>
       ) : (
         <p className="px-5 py-6 text-meta text-fg-2">
-          No incentive recorded yet. Weights from a round show up on-chain at the start of the next one.
+          No incentive recorded yet. Incentive is read at the start of the next round: round N&apos;s weights show up in incentive one round later.
         </p>
       )}
     </div>
