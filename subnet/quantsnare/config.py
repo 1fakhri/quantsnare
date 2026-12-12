@@ -54,8 +54,8 @@ class Settings(BaseSettings):
     # verify: where the public documents are read (unset = SITE_DATA_URL, the site proxy)
     verify_base_url: str | None = Field(None, validation_alias=_env("QS_VERIFY_BASE_URL"))
     round_seconds: int = Field(7200, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
-    # validator: no new provider probe is sent once a round's measured OpenRouter spend (USD)
-    # reaches this; unprobed endpoints become unavailable and the round is marked spend_capped
+    # validator: OpenRouter USD per round, split equally over the unique probe sets; a set over
+    # its share loses only its own remaining probes (endpoints stay available); hard ceiling
     round_spend_cap_usd: float = Field(
         0.15, gt=0, validation_alias=_env("QS_ROUND_SPEND_CAP_USD"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))

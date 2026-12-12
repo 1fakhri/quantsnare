@@ -292,7 +292,7 @@ async def run_validator(once: bool) -> None:
             out = await v.run_round()
             print(json.dumps({
                 "round_id": out.round_id, "status": out.status, "cost_usd": round(out.cost_usd, 6),
-                "spend_capped": out.spend_capped,
+                "spend_capped_sets": out.spend_capped_sets,
                 "headline": asdict(out.headline) if out.headline else None,
                 "unavailable": sorted(out.unavailable), "weights_set": out.weights_set,
                 "miners": [{"hotkey": hk, "kind": out.kinds.get(hk, "external"),

@@ -77,7 +77,7 @@ class FakeRouter:
         if slug in self.fail_slugs:
             raise EndpointUnavailable("down")
         return ChatResult(text=f"out-{len(messages)}", tokens=["out"], logprobs=[[("out", -0.1)]],
-                          cost_usd=self.cost)
+                          cost_usd=self.cost(max_tokens) if callable(self.cost) else self.cost)
 
 
 class FakeChain:
@@ -876,54 +876,97 @@ async def test_metagraph_refresh_failure_at_reveal_keeps_the_seal_time_list(tmp_
         n.hotkey for n in env.chain.neurons)
 
 
-async def test_spend_cap_skips_remaining_probes(tmp_path, wallet):
-    """L-1: once the round's measured OpenRouter spend reaches QS_ROUND_SPEND_CAP_USD, no new
-    probe is sent; the endpoints it left unprobed are unavailable (unscored), and the round
-    document says spend_capped."""
-    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))],
-              call_cost=0.01, spend_cap=0.05)
+# ---- spend cap per probe set (security review L-1, ruling: never removes endpoints) ---------
+
+COSTLY = ProbeSuite(probes=[
+    Probe(id=f"c{i}", messages=[{"role": "user", "content": f"costly-{i}"}], max_tokens=9 + i)
+    for i in range(4)])  # max_tokens tells the calls apart (truncate_context may cut content)
+
+
+def costly_pricing(max_tokens):
+    """$0.02 per call for a COSTLY probe (max_tokens 9-12), $0.0001 for SUITE (8)."""
+    return 0.02 if max_tokens >= 9 else 0.0001
+
+
+def calls_with(router, max_tokens):
+    return [c for c in router.calls if c["max_tokens"] in max_tokens]
+
+
+def sent_results(env, miner_no):
+    return json.loads(env.miners[f"10.0.0.{miner_no}:8091"].responses[0])["results"]
+
+
+async def test_expensive_probe_set_exhausts_only_its_own_share(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2), suite=COSTLY)],
+              call_cost=costly_pricing, spend_cap=0.15)  # 2 sets: $0.075 each
     out = await env.validator.run_round()
     assert out.status == "revealed"
-    full = 20 * len(SUITE.probes)
-    assert len(env.router.calls) < full
-    assert 0.05 <= out.cost_usd < 0.05 + vmod.OPENROUTER_CONCURRENCY * 0.01
-    assert out.spend_capped
-    # an endpoint with any probe skipped is unavailable; fully probed ones stay available
-    sent = json.loads(env.miners["10.0.0.1:8091"].responses[0])
-    skipped = {lb for lb, rs in sent["results"].items()
-               if any(r == {"status": "unavailable"} for r in rs)}
-    assert len(skipped) >= 15 and len(skipped) < 20
-    assert out.unavailable == skipped
+    # the honest set's probes (alpha, beta) all ran, on every endpoint
+    assert len(calls_with(env.router, {8})) == 40
+    assert all(r["status"] == "ok" for rs in sent_results(env, 1).values() for r in rs)
+    # the expensive set stopped at its share: 4 calls x $0.02 >= $0.075
+    costly = calls_with(env.router, {9, 10, 11, 12})
+    assert len(costly) == 4
+    assert out.spend_capped_sets == 1
+    # probe-major: its first probe went to the first endpoints; later probes never ran
+    assert all(c["max_tokens"] == 9 for c in costly)
+    got = sent_results(env, 2)
+    assert sum(rs[0]["status"] == "ok" for rs in got.values()) == 4
+    assert all(r == {"status": "unavailable"} for rs in got.values() for r in rs[1:])
+    # spend never removes an endpoint, for anyone
+    assert out.unavailable == set()
     doc = env.blob.doc(f"rounds/{out.round_id}.json")
-    assert doc["spend_capped"] is True
-    assert set(doc["unavailable"]) == skipped
-    plan = env.validator.plan
-    scored = [e for e in plan.endpoints if e.role != "target" and e.label not in skipped]
-    assert doc["headline"]["n_plants"] + doc["headline"]["n_controls"] == len(scored)
-    unscored = {e.label for e in plan.endpoints} - {e.label for e in scored}
-    assert all(lb in unscored for lb in skipped)
-    real = {e.provider_slug for e in plan.endpoints
-            if e.role == "target" and e.label not in skipped}
-    assert set(doc["real_target_verdicts"]) <= real
+    assert doc["unavailable"] == [] and doc["spend_capped_sets"] == 1
+    assert "spend_capped" not in doc
+    assert doc["headline"]["n_plants"] + doc["headline"]["n_controls"] == 15
+    assert out.scores[hk(1)] > 0.5
+    assert out.cost_usd <= 0.15
 
 
-async def test_spend_cap_counts_only_this_round(tmp_path, wallet):
-    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], call_cost=0.002, spend_cap=0.05)
-    first = await env.validator.run_round()  # 40 calls x $0.002 = $0.08 > cap: capped
-    env.chain.head += 500
-    second = await env.validator.run_round()
-    assert first.spend_capped and second.spend_capped
-    assert len(env.router.calls) < 2 * 20 * len(SUITE.probes)
-    # each round starts from $0: the second sent probes again
-    assert second.cost_usd >= 0.05 and len(second.unavailable) < 20
+async def test_sybil_copies_share_one_share(tmp_path, wallet):
+    """Identical suites are one probe set: two copies get one $0.075 share, not two of $0.05."""
+    miners = [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2), suite=COSTLY),
+              FakeMiner(hk(3), suite=COSTLY)]
+    env = Env(tmp_path, wallet, miners, call_cost=costly_pricing, spend_cap=0.15)
+    out = await env.validator.run_round()
+    assert len(calls_with(env.router, {9, 10, 11, 12})) == 4  # 3 if the copies were counted as sets
+    assert out.spend_capped_sets == 1
+    assert sent_results(env, 2) == sent_results(env, 3)
+    assert len(calls_with(env.router, {8})) == 40
+    assert out.unavailable == set()
+
+
+async def test_spend_never_makes_an_endpoint_unavailable(tmp_path, wallet):
+    """Even when every set runs out at once, the dropped calls are not 'unavailable' results:
+    each endpoint keeps whatever it answered and stays scored."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2), suite=COSTLY)],
+              call_cost=0.01, spend_cap=0.02)  # $0.01 share each: one call per set
+    out = await env.validator.run_round()
+    assert len(env.router.calls) == 2
+    assert out.spend_capped_sets == 2
+    assert out.unavailable == set()
+    doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    assert doc["unavailable"] == [] and doc["spend_capped_sets"] == 2
+    assert doc["headline"]["n_plants"] + doc["headline"]["n_controls"] == 15
 
 
 async def test_round_under_spend_cap_is_unchanged(tmp_path, wallet):
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))])
     out = await env.validator.run_round()
     assert len(env.router.calls) == 20 * len(SUITE.probes)
-    assert out.cost_usd == pytest.approx(0.04) and not out.spend_capped
+    assert out.cost_usd == pytest.approx(0.04) and out.spend_capped_sets == 0
     assert out.unavailable == set()
     doc = env.blob.doc(f"rounds/{out.round_id}.json")
-    assert "spend_capped" not in doc
+    assert "spend_capped_sets" not in doc and "spend_capped" not in doc
     assert doc["headline"]["n_plants"] + doc["headline"]["n_controls"] == 15
+
+
+async def test_each_round_gets_a_fresh_budget(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), suite=COSTLY)], call_cost=costly_pricing,
+              spend_cap=0.05)  # one set: 3 calls ($0.06) per round
+    first = await env.validator.run_round()
+    env.chain.head += 500
+    second = await env.validator.run_round()
+    assert first.spend_capped_sets == second.spend_capped_sets == 1
+    assert len(env.router.calls) == 6
+    assert second.unavailable == set()
