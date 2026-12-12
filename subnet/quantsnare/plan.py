@@ -3,8 +3,10 @@
 "Degraded" means serving below the model's reference grade. Controls are scored as known-clean
 (truth 0, weight 3), so they are drawn only from endpoints whose declared quantization is a
 reference grade (CLEAN_QUANTS: fp16, bf16, fp8); the reference endpoint is always one of them.
-fp4, unknown and any other quantization serve only as targets or as plant bases, never as
-controls, so a miner that flags them is never charged with a false accusation.
+Plant bases come from the same clean pool (the reference included), so every provider that can
+be scored can be either a control or a plant: recognising a provider reveals no label. fp4,
+unknown and any other quantization appear only as targets (unscored real-provider verdicts),
+so a miner that flags them is never charged with a false accusation.
 
 Canonical encoding (the TypeScript web verifier must match it byte for byte):
     json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
@@ -64,8 +66,9 @@ def make_plan(
     """Draw a plan. Use random.SystemRandom in production, a seeded Random in tests.
 
     Controls: the reference, then N_CONTROLS - 1 draws (repeats allowed) from the non-reference
-    endpoints whose declared_quant is in CLEAN_QUANTS. Targets and plant bases: any
-    non-reference endpoint. ValueError if no non-reference endpoint is reference-grade."""
+    endpoints whose declared_quant is in CLEAN_QUANTS. Plant bases: draws from those same clean
+    endpoints plus the reference. Targets: any non-reference endpoint. ValueError if no
+    non-reference endpoint is reference-grade."""
     refs = [p for p in registry if p.is_reference]
     others = [p for p in registry if not p.is_reference]
     if len(refs) != 1 or not others:
@@ -79,6 +82,7 @@ def make_plan(
             f"no reference-grade endpoint to draw controls from: controls need a non-reference "
             f"endpoint declaring one of {sorted(CLEAN_QUANTS)}, the registry has {quants}")
     ref = refs[0]
+    plant_bases = [ref, *clean]  # the scored roles share one pool: identity reveals no label
 
     def ep(p: ProviderInfo, role: str, fam: MutationFamily | None = None) -> Endpoint:
         return Endpoint(
@@ -93,7 +97,7 @@ def make_plan(
     withheld = [f for f in families if getattr(f, "withheld", False)]
     used_withheld = False
     for i in range(N_PLANTS):
-        p = rng.choice(others)
+        p = rng.choice(plant_bases)
         fam = rng.choice(families)
         if withheld and i == N_PLANTS - 1 and not used_withheld:
             fam = rng.choice(withheld)  # guarantee: at least one withheld plant per round

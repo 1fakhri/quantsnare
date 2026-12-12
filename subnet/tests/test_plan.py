@@ -51,7 +51,8 @@ def test_plan_composition():
     assert (roles.count("target"), roles.count("control"), roles.count("plant")) == (5, 5, 10)
     assert sorted(e.label for e in p.endpoints) == [f"ep-{i:02d}" for i in range(1, 21)]
     cer = [e for e in p.endpoints if e.provider_slug == "cerebras"]
-    assert cer and all(e.role == "control" for e in cer)
+    assert any(e.role == "control" for e in cer)  # the reference is always a control
+    assert all(e.role != "target" for e in cer)
     for e in p.endpoints:
         if e.role == "plant":
             assert e.family in {"system_prompt", "sampling"} and e.params is not None
@@ -59,15 +60,14 @@ def test_plan_composition():
             assert e.family is None and e.params is None
 
 
-def test_every_provider_can_be_plant_and_target():
+def test_roles_by_provider():
     seen = {"plant": set(), "target": set(), "control": set()}
     for s in range(200):
         for e in _plan(s).endpoints:
             seen[e.role].add(e.provider_slug)
-    non_ref = {"together", "fireworks", "deepinfra", "novita"}
-    assert non_ref <= seen["plant"] and non_ref <= seen["target"]
-    assert seen["control"] == {"cerebras", "together", "fireworks", "novita"}  # no fp4
-    assert "cerebras" not in seen["plant"] | seen["target"]  # the reference is always a control
+    clean = {"cerebras", "together", "fireworks", "novita"}  # deepinfra is fp4
+    assert seen["control"] == clean and seen["plant"] == clean
+    assert seen["target"] == {"together", "fireworks", "deepinfra", "novita"}
 
 
 # fp4 and an unknown quant (OpenRouter's missing quantization becomes "unknown") next to the
@@ -96,14 +96,39 @@ def test_controls_are_only_reference_grade_endpoints():
         assert any(e.provider_slug == "cerebras/fp16" for e in controls), s  # reference always
 
 
-def test_fp4_and_unknown_still_serve_as_targets_and_plant_bases():
-    seen = {"plant": set(), "target": set()}
-    for s in range(200):
-        for e in make_plan(1, MIXED, random.Random(s), FAMILIES).endpoints:
-            if e.role in seen:
-                seen[e.role].add(e.provider_slug)
-    for role in ("plant", "target"):
-        assert {"nebius/fp4", "deepinfra/fp4", "alibaba", "odd/int4"} <= seen[role], role
+def test_no_plant_has_a_non_clean_base():
+    for s in range(300):
+        plan = make_plan(1, MIXED, random.Random(s), FAMILIES)
+        plants = [e for e in plan.endpoints if e.role == "plant"]
+        assert len(plants) == 10
+        assert all(e.declared_quant in CLEAN_QUANTS for e in plants), s
+
+
+def _seen_by_role(registry, seeds=300):
+    seen = {"plant": set(), "target": set(), "control": set()}
+    for s in range(seeds):
+        for e in make_plan(1, registry, random.Random(s), FAMILIES).endpoints:
+            seen[e.role].add(e.provider_slug)
+    return seen
+
+
+def test_provider_identity_reveals_no_label():
+    """Scoring oracle: every provider that can be scored (control or plant) can be either, so
+    recognising the provider says nothing about its truth. Non-clean providers are targets only
+    (unscored)."""
+    seen = _seen_by_role(MIXED)
+    clean = {p.slug for p in MIXED if p.declared_quant in CLEAN_QUANTS}
+    assert clean == {"cerebras/fp16", "together/fp8", "parasail/bf16"}
+    assert seen["control"] == clean
+    assert seen["plant"] == clean  # the reference included
+    scored = seen["control"] | seen["plant"]
+    assert all(p.declared_quant in CLEAN_QUANTS for p in MIXED if p.slug in scored)
+
+
+def test_targets_may_be_any_non_reference_provider():
+    seen = _seen_by_role(MIXED)
+    assert seen["target"] == {p.slug for p in MIXED if not p.is_reference}
+    assert {"nebius/fp4", "deepinfra/fp4", "alibaba", "odd/int4"} <= seen["target"]
 
 
 def test_empty_clean_pool_raises():

@@ -4,8 +4,8 @@
   "endpoints": [
     {
       "label": "ep-01",
-      "provider_slug": "deepinfra",
-      "declared_quant": "fp4",
+      "provider_slug": "fireworks",
+      "declared_quant": "fp8",
       "role": "plant",
       "family": "system_prompt",
       "params": {
@@ -30,8 +30,8 @@
     },
     {
       "label": "ep-04",
-      "provider_slug": "together",
-      "declared_quant": "fp8",
+      "provider_slug": "cerebras",
+      "declared_quant": "fp16",
       "role": "plant",
       "family": "system_prompt",
       "params": {
@@ -40,8 +40,8 @@
     },
     {
       "label": "ep-05",
-      "provider_slug": "deepinfra",
-      "declared_quant": "fp4",
+      "provider_slug": "fireworks",
+      "declared_quant": "fp8",
       "role": "plant",
       "family": "system_prompt",
       "params": {
@@ -76,8 +76,8 @@
     },
     {
       "label": "ep-09",
-      "provider_slug": "deepinfra",
-      "declared_quant": "fp4",
+      "provider_slug": "fireworks",
+      "declared_quant": "fp8",
       "role": "plant",
       "family": "sampling",
       "params": {
@@ -86,7 +86,7 @@
     },
     {
       "label": "ep-10",
-      "provider_slug": "fireworks",
+      "provider_slug": "together",
       "declared_quant": "fp8",
       "role": "plant",
       "family": "system_prompt",
@@ -112,8 +112,8 @@
     },
     {
       "label": "ep-13",
-      "provider_slug": "deepinfra",
-      "declared_quant": "fp4",
+      "provider_slug": "fireworks",
+      "declared_quant": "fp8",
       "role": "plant",
       "family": "system_prompt",
       "params": {
@@ -138,8 +138,8 @@
     },
     {
       "label": "ep-16",
-      "provider_slug": "deepinfra",
-      "declared_quant": "fp4",
+      "provider_slug": "fireworks",
+      "declared_quant": "fp8",
       "role": "plant",
       "family": "system_prompt",
       "params": {
@@ -148,8 +148,8 @@
     },
     {
       "label": "ep-17",
-      "provider_slug": "deepinfra",
-      "declared_quant": "fp4",
+      "provider_slug": "fireworks",
+      "declared_quant": "fp8",
       "role": "plant",
       "family": "sampling",
       "params": {
