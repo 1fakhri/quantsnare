@@ -34,6 +34,7 @@ accusing everyone.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -237,4 +238,6 @@ class ReferenceStrategy:
         return self.spec(round_id).probes
 
     async def verdicts(self, responses: EndpointResponses) -> Verdicts:
-        return score_round(self.spec(responses.round_id), responses, self._coeffs or load_coeffs())
+        # CPU-bound (~0.2 s a round): a worker thread keeps the miner's event loop serving
+        return await asyncio.to_thread(score_round, self.spec(responses.round_id), responses,
+                                       self._coeffs or load_coeffs())

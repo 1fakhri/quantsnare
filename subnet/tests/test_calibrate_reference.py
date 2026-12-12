@@ -169,3 +169,54 @@ async def test_withheld_collection_includes_a_withheld_plant_when_available(cal,
     await cal.collect(_args(cal, tmp_path, rounds=1, withheld=True))
     rec = json.loads(gzip.decompress((tmp_path / "round_00.json.gz").read_bytes()))
     assert any(m["family"] == "hidden_family" for m in rec["meta"].values())
+
+
+# --- fix round 1 -----------------------------------------------------------------------------------
+
+def test_lambda_search_has_a_floor(cal):
+    """I-1: below ~0.01 the L2 does nothing and collinear features flip sign (text_div went
+    negative at 0.001); the LORO search never goes below the floor."""
+    assert cal.LAMBDA_FLOOR == 0.01
+    assert min(cal.LAMBDAS) >= cal.LAMBDA_FLOOR
+
+
+def test_metrics_report_the_low_bit_target_mean_separately(cal):
+    rs = [dict(_row(0, 0, "a", "plant", 1.0, 1.0, "sampling"), role="plant"),
+          dict(_row(0, 0, "b", "control", 0.0, 3.0), role="control"),
+          dict(_row(0, 0, "c", "low_bit", 1.0, 1.0), role="target"),
+          dict(_row(0, 0, "d", "low_bit", 1.0, 1.0), role="target"),
+          dict(_row(0, 0, "e", "low_bit", 1.0, 1.0), role="control")]  # legacy fp4 control
+    m = cal.metrics(rs, [0.9, 0.1, 0.8, 0.5, 0.2])
+    assert m["low_bit_mean_p"] == pytest.approx(0.5)
+    assert m["low_bit_target_mean_p"] == pytest.approx(0.65)
+    assert m["low_bit_target_flagged"] == "1/2"
+
+
+@pytest.mark.parametrize("inside", ["scripts/blind", "tests/fixtures/blind", "../blind"])
+async def test_withheld_collection_refuses_any_path_inside_the_repo(cal, fake_router, inside):
+    """M-3: withheld rounds name the withheld family in meta: never anywhere they could be committed."""
+    with pytest.raises(SystemExit):
+        await cal.collect(_args(cal, cal.ROOT / inside, rounds=1, withheld=True))
+
+
+def test_v1_comparison_script_runs(tmp_path):
+    """M-2: scripts/compare_detector_v1.py reproduces the report's v1 column. Smoke run on two
+    saved rounds, with the current features.py standing in for v1's."""
+    import shutil
+    import subprocess
+    import sys
+    root = SCRIPT.parent.parent
+    data = tmp_path / "data"
+    data.mkdir()
+    for f in ("round_00.json.gz", "round_01.json.gz"):
+        shutil.copy(root / "scripts" / "calibration_data" / f, data / f)
+    out = subprocess.run(
+        [sys.executable, str(root / "scripts" / "compare_detector_v1.py"),
+         "--v1-features", str(root / "quantsnare" / "miner" / "features.py"), "--data", str(data)],
+        capture_output=True, text=True, timeout=300, check=True)
+    rep = json.loads(out.stdout)
+    assert set(rep) == {"v1", "v2"}
+    for side in rep.values():
+        assert {"lambda", "loro"} <= set(side)
+        assert {"low_bit_target_mean_p", "false_accusation_at_0.6", "suite_sd_subnet_score",
+                "brier_skill", "plant_catch_at_0.6"} <= set(side["loro"])

@@ -432,3 +432,71 @@ def test_single_label_gets_neutral_reference_features(rnd):
     assert all(feats[ctl][n] is None for n in F.REFERENCE_FEATURES)
     v = score_round(spec, sub, load_coeffs())
     assert set(v.p) == {ctl} and math.isfinite(v.p[ctl])
+
+
+# --- detector v2, fix round 1 ----------------------------------------------------------------------
+
+def test_fitted_weights_are_all_non_negative():
+    """I-1: every feature is "bigger = more suspicious", so no fitted weight may be negative
+    (a negative weight is a monotonicity hole a degraded provider could drift into)."""
+    c = load_coeffs()
+    assert all(w >= 0 for w in c.weights), dict(zip(c.features, c.weights))
+
+
+@pytest.mark.parametrize("bad", BAD, ids=["positive", "+inf", "-inf", "nan"])
+def test_poisoned_top_reference_moves_other_verdicts_little(rnd, bad):
+    """M-1: a provider in the reference pool returning impossible logprobs drops out of the
+    ranking; the medians over the remaining references keep every other verdict close."""
+    spec, resp, _ = rnd
+    before = _p(spec, resp)
+    top = F.rank_references(spec, F.usable(spec, resp.results))[0]
+    results = dict(resp.results)
+    results[top] = [r.model_copy(update={"logprobs": [[(t, bad) for t, _ in pos] for pos in r.logprobs]})
+                    for r in resp.results[top]]
+    after = score_round(spec, resp.model_copy(update={"results": results}), load_coeffs()).p
+    assert set(after) == set(before)
+    for lb in before:
+        if lb == top:
+            continue
+        assert abs(after[lb] - before[lb]) < 0.2, (lb, before[lb], after[lb])
+        assert (after[lb] >= FLAG_P) == (before[lb] >= FLAG_P), (lb, before[lb], after[lb])
+
+
+def test_no_label_qualifies_as_a_reference(caplog):
+    """M-5: every label carries an impossible logprob, so none can be a reference: every
+    reference-relative feature is neutral, nobody is accused, and the round logs a warning."""
+    spec = build_suite(b"s", 1)
+    res = _round(spec, {f"ep-{i:02d}": CLEAN_LP for i in range(1, 6)})
+    for lb in res:
+        res[lb] = [r.model_copy(update={"logprobs": [[(t, math.nan) for t, _ in pos] for pos in r.logprobs]})
+                   for r in res[lb]]
+    assert F.rank_references(spec, res) == []
+    with caplog.at_level("WARNING", logger="quantsnare.miner.features"):
+        feats = F.round_features(spec, res)
+    assert "no label qualifies as a reference" in caplog.text
+    for f in feats.values():
+        assert all(f[n] is None for n in F.REFERENCE_FEATURES)
+    v = score_round(spec, EndpointResponses(round_id=1, reveal_round=1, results=res), load_coeffs())
+    assert len(v.p) == 5 and all(p <= 0.3 for p in v.p.values())
+
+
+def test_verdicts_are_scored_off_the_event_loop(rnd, monkeypatch):
+    """M-4: scoring is CPU-bound (~0.2 s a round, more for long top-k lists): it runs in a
+    worker thread so the miner's event loop keeps serving."""
+    import threading
+
+    import quantsnare.miner.reference as ref
+    spec, resp, _ = rnd
+    seen = []
+    real = ref.score_round
+
+    def spy(*a, **kw):
+        seen.append(threading.get_ident())
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ref, "score_round", spy)
+    s = ReferenceStrategy(K)
+    s._remember(resp.round_id, spec)
+    v = asyncio.run(s.verdicts(resp))
+    assert seen and seen[0] != threading.get_ident()
+    assert v.p == real(spec, resp, load_coeffs()).p

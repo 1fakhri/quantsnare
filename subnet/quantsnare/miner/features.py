@@ -31,6 +31,7 @@ truncation ~10) and a linear combiner needs them on a log scale.
 
 from __future__ import annotations
 
+import logging
 import math
 import statistics
 from collections import Counter
@@ -60,6 +61,7 @@ LOG_EPS = 1e-3
 LP_IMPOSSIBLE = 1e-3  # a returned logprob above this is malformed (a logprob is <= 0)
 
 Results = dict[str, list[ProbeResult]]
+log = logging.getLogger("quantsnare.miner.features")
 
 
 def kind(probe_id: str) -> str:
@@ -265,4 +267,7 @@ def round_features(spec: SuiteSpec, results: dict[str, list]) -> dict[str, dict[
         return {}
     few = len(ok) < MIN_LABELS
     ranked = [] if few else rank_references(spec, ok)
+    if not few and not ranked:
+        log.warning("no label qualifies as a reference (all %d carry impossible logprobs): "
+                    "reference-relative features are neutral this round", len(ok))
     return {lb: label_features(spec, rs, [ok[x] for x in references_for(lb, ranked)]) for lb, rs in ok.items()}

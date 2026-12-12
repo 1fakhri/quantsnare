@@ -14,8 +14,8 @@ chat. Cumulative cost_usd is checked before every call: at >= --budget (default 
 call starts and the unfinished suite is discarded; CreditExhausted stops the same way. The check
 does not count calls already in flight (at most CONCURRENCY = 8, each well under $0.001 here),
 so the final total can pass the budget by that much. Endpoint errors and persistent 429s are
-recorded as Unavailable. --withheld adds the withheld families and must write outside
-calibration_data (--out): those rounds are only ever evaluated (--blind), never fitted.
+recorded as Unavailable. --withheld adds the withheld families and must write outside the repo
+(--out; their meta names the withheld family): they are only ever evaluated (--blind), never fitted.
 
 Labels (lead ruling, v2; `label`): plants = 1; declared low-bit endpoints (fp4, int4 or lower)
 = 1 whatever their role (degraded by definition: below the model's reference grade; legacy rounds
@@ -23,9 +23,10 @@ drew a few fp4 controls before the control-pool fix); other controls = 0 with sa
 mirroring the scoring rule's false-accusation weight; other targets excluded.
 Fit: standardized features, L2-penalized weighted logistic regression (Newton steps, pure
 Python), each row weighted by its label weight over its round's suite count. The L2 strength is
-picked by leave-one-round-out weighted Brier (every suite of a round is held out together), and
-the reported LORO metrics come from that same LORO run, so they are slightly optimistic (no
-nested CV).
+picked (never below LAMBDA_FLOOR) by leave-one-round-out weighted Brier (every suite of a round
+is held out together), and the reported LORO metrics come from that same LORO run; lambda,
+N_REFS and the feature set were all chosen on that LORO, so its numbers are optimistic (no
+nested CV): a --blind set collected after the code is frozen is the honest estimate.
 Writes quantsnare/miner/reference_coeffs.json and tests/fixtures/responses_round.json.
 """
 
@@ -63,10 +64,14 @@ from quantsnare.plan import MODEL, make_plan
 from quantsnare.protocol import EndpointResponses, ProbeResult, Unavailable
 
 DATA = ROOT / "scripts" / "calibration_data"
+REPO = ROOT.parent  # the git work tree (app/); in the dev container only subnet/ is mounted under it
 FIXTURE = ROOT / "tests" / "fixtures" / "responses_round.json"
 FIXTURE_FAMILIES = ("system_prompt", "truncate_context", "sibling_swap")
 CONCURRENCY = 8
-LAMBDAS = (0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0)
+# I-1: below ~0.01 the L2 does nothing and the collinear lp_div / text_div pair flips sign
+# (text_div went negative at 0.001); the LORO search never goes below the floor.
+LAMBDA_FLOOR = 0.01
+LAMBDAS = (0.01, 0.03, 0.1, 0.3, 1.0)
 CONTROL_WEIGHT = 3.0
 KEYLIKE = re.compile(r"sk-or-|sk-[A-Za-z0-9]{20,}|Bearer\s")
 
@@ -144,8 +149,8 @@ async def run_round(i: int, seed: int, plan, families, key: str, spend: Spend, s
 
 async def collect(args) -> None:
     out = Path(args.out)
-    if args.withheld and out.resolve() == DATA.resolve():
-        sys.exit("--withheld rounds are a blind test: write them outside calibration_data (--out)")
+    if args.withheld and out.resolve().is_relative_to(REPO):
+        sys.exit("--withheld rounds name the withheld family: write them outside the repo (--out)")
     key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not key:
         sys.exit("OPENROUTER_API_KEY is not set")
@@ -304,6 +309,7 @@ def metrics(rs: list[dict], ps: list[float]) -> dict:
         det[fam] = f"{sum(ps[i] >= FLAG_P for i in idx)}/{len(idx)}"
     ctl = [ps[i] for i, r in enumerate(rs) if r["kind"] == "control"]
     low = [ps[i] for i, r in enumerate(rs) if r["kind"] == "low_bit"]
+    low_t = [ps[i] for i, r in enumerate(rs) if r["kind"] == "low_bit" and r.get("role") == "target"]
     plants = [ps[i] for i, r in enumerate(rs) if r["kind"] == "plant"]
     wb = statistics.fmean(r["w"] * (p - r["y"]) ** 2 for r, p in zip(rs, ps))
     wb0 = statistics.fmean(r["w"] * (0.5 - r["y"]) ** 2 for r in rs)
@@ -325,6 +331,8 @@ def metrics(rs: list[dict], ps: list[float]) -> dict:
         "controls_clean_at_0.3": f"{sum(p <= 0.3 for p in ctl)}/{len(ctl)}",
         "low_bit_mean_p": round(statistics.fmean(low), 4) if low else None,
         "low_bit_flagged": f"{sum(p >= FLAG_P for p in low)}/{len(low)}",
+        "low_bit_target_mean_p": round(statistics.fmean(low_t), 4) if low_t else None,
+        "low_bit_target_flagged": f"{sum(p >= FLAG_P for p in low_t)}/{len(low_t)}",
         "weighted_brier": round(wb, 4),
         "brier_skill": round(1 - wb / wb0, 4),
         "subnet_score_mean": round(statistics.fmean(scores.values()), 4) if scores else None,
