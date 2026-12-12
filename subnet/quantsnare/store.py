@@ -26,7 +26,9 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
   rounds/<id>.json      written only at reveal: PRE_REVEAL_KEYS + the full reveal
                         (plan, plan_canonical = the exact canonical_json(plan) string whose
                         sha256 is plan_hash, unavailable, miners, real_target_verdicts,
-                        headline, cost_usd)
+                        headline, cost_usd). miners[] = {hotkey, uid, kind, verdicts, score,
+                        ema (EMA after this round), weight (normalized weight set this round,
+                        0 when weights were skipped)}
   index.json            status, headline (latest round with valid verdicts), last 50 rounds
                         (newest first), incentive per kind
                         rounds[].status is one of:
@@ -395,13 +397,19 @@ class Store:
         *,
         unavailable: Collection[str],
         miners: Mapping[str, tuple[int, str]],
+        ema: Mapping[str, float] | None = None,
+        weights: Mapping[int, float] | None = None,
     ) -> None:
         """Overwrite rounds/<id>.json with the full reveal, then index.json and the buyer list.
 
         `headline` None means no sealed verdict opened: the round publishes headline null and
         no_valid_verdicts true, and the index headline keeps the last valid one. The entry
         becomes "revealed" only once the round document is written; if that write fails it
-        becomes "failed" and the error propagates (no index or buyer-list write)."""
+        becomes "failed" and the error propagates (no index or buyer-list write).
+
+        `ema` (hotkey -> EMA after this round) and `weights` (uid -> normalized weight set this
+        round; empty when weights were skipped) add `ema` and `weight` to each miners[] entry
+        (0 for a miner with none). Only the revealed document carries them."""
         assert self._doc is not None and self._doc["id"] == plan.round_id, "no staged round"
         head = asdict(headline) if headline is not None else None
         cost = round(cost, 6)
@@ -420,6 +428,8 @@ class Store:
                     "kind": kind,
                     "verdicts": dict(verdicts[hk].p) if verdicts.get(hk) else {},
                     "score": round(scores.get(hk, 0.0), 6),
+                    **({"ema": round(ema.get(hk, 0.0), 6)} if ema is not None else {}),
+                    **({"weight": round(weights.get(uid, 0.0), 6)} if weights is not None else {}),
                 }
                 for hk, (uid, kind) in sorted(miners.items(), key=lambda kv: kv[1][0])
             ],

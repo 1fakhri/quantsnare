@@ -192,6 +192,7 @@ async def reveal(store, plan, wallet):
     await store.reveal_round(
         plan, scores, verdicts, real, Headline(80.0, 10.0, 10, 5), 0.0123, signed,
         unavailable={labels[2]}, miners={"5MinerA": (3, "reference"), "5MinerB": (4, "sybil")},
+        ema={"5MinerA": 0.15, "5MinerB": 0.0, "5Gone": 0.2}, weights={3: 1.0},
     )
     return signed
 
@@ -210,11 +211,12 @@ async def test_revealed_doc_schema_and_plan_hash(blob, wallet):
     assert hashlib.sha256(canon).hexdigest() == doc["plan_hash"]
     assert doc["unavailable"] == [plan.endpoints[2].label]
     a, b = doc["miners"]
-    assert set(a) == {"hotkey", "uid", "kind", "verdicts", "score"}
+    assert set(a) == {"hotkey", "uid", "kind", "verdicts", "score", "ema", "weight"}
     assert a == {"hotkey": "5MinerA", "uid": 3, "kind": "reference",
                  "verdicts": {plan.endpoints[0].label: 0.9, plan.endpoints[1].label: 0.1},
-                 "score": 0.5}
+                 "score": 0.5, "ema": 0.15, "weight": 1.0}
     assert b["verdicts"] == {} and b["score"] == 0.0 and b["kind"] == "sybil"
+    assert b["ema"] == 0.0 and b["weight"] == 0.0  # no weight for this uid this round
     assert doc["real_target_verdicts"] == {"together/fp8": 0.72, "novita/fp8": 0.2}
     assert doc["headline"] == {"caught_pct": 80.0, "false_accusation_pct": 10.0,
                                "n_plants": 10, "n_controls": 5}

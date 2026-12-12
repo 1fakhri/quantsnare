@@ -445,6 +445,35 @@ async def test_ema_persists_and_weights_rate_limit(tmp_path, wallet):
     assert out3.weights_set and len(env.chain.weights) == 2
 
 
+async def test_revealed_doc_carries_each_miners_ema_and_weight(tmp_path, wallet):
+    """Task 14: the reveal publishes each hotkey's EMA after the round and its normalized weight
+    this round (0 when weights were skipped), in the same PUT; pre-reveal writes never do."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))])
+    out1 = await env.validator.run_round()
+    assert out1.weights_set
+    doc = env.blob.doc(f"rounds/{out1.round_id}.json")
+    by_hk = {m["hotkey"]: m for m in doc["miners"]}
+    for h in (hk(1), hk(2)):
+        m = by_hk[h]
+        assert m["ema"] == pytest.approx(out1.ema[h], abs=1e-6)
+        assert m["weight"] == pytest.approx(out1.weights.get(m["uid"], 0.0), abs=1e-6)
+    assert by_hk[hk(1)]["weight"] > 0
+    assert sum(m["weight"] for m in doc["miners"]) == pytest.approx(1.0, abs=1e-5)
+    # weights skipped (rate limit): every weight is 0, the EMA still moves
+    env.chain.head += 50
+    out2 = await env.validator.run_round()
+    assert not out2.weights_set
+    doc2 = env.blob.doc(f"rounds/{out2.round_id}.json")
+    assert [m["weight"] for m in doc2["miners"]] == [0.0] * len(doc2["miners"])
+    assert {m["hotkey"]: m["ema"] for m in doc2["miners"]} == pytest.approx(
+        {h: out2.ema[h] for h in (hk(1), hk(2))}, abs=1e-6)
+    # only the round documents carry them: no index write (pre-reveal or not) ever does
+    index_puts = [body for req, body in env.blob.puts if req.url.params["pathname"] == "index.json"]
+    assert len(index_puts) == 4
+    for body in index_puts:
+        assert not re.search(r'"(ema|weight)"', json.dumps(body))
+
+
 async def test_weights_skipped_when_all_zero_and_errors_never_crash(tmp_path, wallet):
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "garbage")])
     out = await env.validator.run_round()

@@ -495,7 +495,7 @@ class Validator:
                                      real_verdicts=real)
         await self._publish("reveal", self.store.reveal_round(
             plan, scores, verdicts, real, head, cost, signed, unavailable=unavailable,
-            miners=meta))
+            miners=meta, ema=self.state.ema, weights=weights if weights_set else {}))
         if head is None:
             log.warning("round %d revealed with no valid verdicts (none opened), $%.4f",
                         round_id, cost)
