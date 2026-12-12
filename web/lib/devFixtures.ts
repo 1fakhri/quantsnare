@@ -1,5 +1,5 @@
 /**
- * Dev-only UI-gate fixtures: `?fixture=<name>` on `/` and `/rounds/[id]` renders the page from
+ * Dev-only UI-gate fixtures: `?fixture=<name>` on `/`, `/rounds/[id]` and `/miners` renders the page from
  * `web/fixtures/<name>.json`
  * instead of the Blob store, so every state (empty, sealed, stale, paused, error, …) can be shown
  * and screenshotted on demand.
@@ -32,6 +32,11 @@ export const FIXTURE_NAMES = [
   "tampered",
   "unreadable",
   "window",
+  // incentive page (/miners?fixture=): a 20-round synthetic series with 10 round documents (EMA and
+  // weight included), one round with incentive, and several rounds that all read 0
+  "incentive",
+  "incentive-one",
+  "incentive-zero",
 ] as const;
 export type FixtureName = (typeof FIXTURE_NAMES)[number];
 
@@ -93,7 +98,15 @@ export async function fixtureFeed(name: string): Promise<Feed | null> {
  * else the Blob store. With fixtures off, searchParams is never awaited, so the route stays static.
  */
 export async function feedFor(searchParams: Promise<Record<string, string | string[] | undefined>>): Promise<Feed> {
-  if (!fixturesEnabled()) return blobFeed;
+  return (await feedSourceFor(searchParams)).feed;
+}
+
+/** As feedFor, plus the fixture's name when one is in use (the page labels it), else null. */
+export async function feedSourceFor(
+  searchParams: Promise<Record<string, string | string[] | undefined>>,
+): Promise<{ feed: Feed; fixture: string | null }> {
+  if (!fixturesEnabled()) return { feed: blobFeed, fixture: null };
   const { fixture } = await searchParams;
-  return (typeof fixture === "string" && (await fixtureFeed(fixture))) || blobFeed;
+  const feed = typeof fixture === "string" ? await fixtureFeed(fixture) : null;
+  return feed ? { feed, fixture: fixture as string } : { feed: blobFeed, fixture: null };
 }

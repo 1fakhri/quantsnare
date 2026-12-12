@@ -1,0 +1,181 @@
+import { describe, expect, it } from "vitest";
+import roundFixture from "./fixtures/round-1-revealed.json";
+import indexFixture from "./fixtures/index.json";
+import {
+  incentiveHeadline,
+  incentiveSeries,
+  minerStats,
+  niceTicks,
+  SERIES_KINDS,
+  seriesColor,
+  seriesLabel,
+} from "./miners";
+import type { PublicIndex, RevealedRound, Series } from "./schema";
+
+const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x));
+
+describe("series identity: colour and label follow the kind, in the direction's slot order", () => {
+  it("slots 1-6 are reference, always-clean, copier, Sybil, lookup, external", () => {
+    expect(SERIES_KINDS).toEqual(["reference", "always_clean", "copier", "sybil", "lookup", "external"]);
+    expect(SERIES_KINDS.map(seriesColor)).toEqual([
+      "var(--data-reference)",
+      "var(--data-always-clean)",
+      "var(--data-copier)",
+      "var(--data-sybil)",
+      "var(--data-lookup)",
+      "var(--data-external)",
+    ]);
+  });
+
+  it("an unknown kind is external; Sybil is one summed series", () => {
+    expect(seriesColor("someone-else")).toBe("var(--data-external)");
+    expect(seriesLabel("someone-else")).toBe("External miners");
+    expect(seriesLabel("sybil")).toBe("Sybil ×5 (summed)");
+    expect(seriesLabel("reference")).toBe("Reference detector");
+  });
+});
+
+describe("incentiveSeries (index.json incentive)", () => {
+  it("sorts by slot and folds unknown kinds into one external series (summed per round)", () => {
+    const index = clone(indexFixture) as PublicIndex;
+    index.incentive = {
+      mystery: [{ round_id: 2, value: 0.1 }, { round_id: 1, value: 0.05 }],
+      external: [{ round_id: 2, value: 0.2 }],
+      copier: [{ round_id: 1, value: 0.3 }],
+      reference: [{ round_id: 2, value: 0.4 }, { round_id: 1, value: 0.5 }],
+    };
+    expect(incentiveSeries(index)).toEqual([
+      { kind: "reference", points: [{ round_id: 1, value: 0.5 }, { round_id: 2, value: 0.4 }] },
+      { kind: "copier", points: [{ round_id: 1, value: 0.3 }] },
+      { kind: "external", points: [{ round_id: 1, value: 0.05 }, { round_id: 2, value: expect.closeTo(0.3, 9) }] },
+    ]);
+  });
+});
+
+describe("incentiveHeadline (from the last recorded round, never inventing a claim)", () => {
+  const s = (kind: string, ...values: number[]): Series => ({
+    kind,
+    points: values.map((value, i) => ({ round_id: i + 1, value })),
+  });
+
+  it("reference share vs copier + lookup + always-clean, then the Sybils, at the last round", () => {
+    const h = incentiveHeadline([
+      s("reference", 0.5, 0.6),
+      s("always_clean", 0, 0),
+      s("copier", 0.1, 0.05),
+      s("sybil", 0.3, 0.3),
+      s("lookup", 0.1, 0.05),
+    ]);
+    expect(h).toEqual({
+      roundId: 2,
+      allZero: false,
+      text: "After round 2, the reference detector earns 60% of incentive; copier, lookup and always-clean together earn 10%; the Sybil hotkeys together earn 30%.",
+    });
+  });
+
+  it("only names the kinds the data has", () => {
+    expect(incentiveHeadline([s("reference", 0.75), s("copier", 0.25)])!.text).toBe(
+      "After round 1, the reference detector earns 75% of incentive; copier earns 25%.",
+    );
+    // no reference series: no claim about it
+    const h = incentiveHeadline([s("copier", 0.2), s("external", 0.8)])!;
+    expect(h.text).not.toMatch(/reference/);
+    expect(h.text).toBe("After round 1, external miners earn the largest share, 80% of incentive; copier earns 20%.");
+  });
+
+  it("all zero: says so, and claims no earner", () => {
+    const h = incentiveHeadline([s("reference", 0), s("copier", 0)])!;
+    expect(h.allZero).toBe(true);
+    expect(h.text).toBe("After round 1, every miner kind reads 0 incentive: validator weights aren't applied on-chain yet.");
+    expect(h.text).not.toMatch(/earns/);
+  });
+
+  it("no series: null (the page shows the empty state)", () => {
+    expect(incentiveHeadline([])).toBeNull();
+  });
+});
+
+describe("minerStats (the per-miner table over the lookback)", () => {
+  /** Two rounds over a 4-endpoint plan: ep-01, ep-02 plants; ep-03, ep-04 controls. */
+  function twoRounds(): RevealedRound[] {
+    const base = clone(roundFixture) as unknown as RevealedRound;
+    const plan = {
+      ...base.plan,
+      endpoints: [
+        { ...base.plan.endpoints[0], label: "ep-01", role: "plant" as const },
+        { ...base.plan.endpoints[0], label: "ep-02", role: "plant" as const },
+        { ...base.plan.endpoints[0], label: "ep-03", role: "control" as const },
+        { ...base.plan.endpoints[0], label: "ep-04", role: "control" as const },
+        { ...base.plan.endpoints[0], label: "ep-05", role: "target" as const },
+      ],
+    };
+    const r1: RevealedRound = {
+      ...base,
+      id: 1,
+      plan: { ...plan, round_id: 1 },
+      unavailable: [],
+      miners: [
+        { hotkey: "5A", uid: 2, kind: "reference", verdicts: { "ep-01": 0.9, "ep-02": 0.5, "ep-03": 0.1, "ep-04": 0.7, "ep-05": 0.99 }, score: 0.4 },
+      ],
+    };
+    const r2: RevealedRound = {
+      ...base,
+      id: 2,
+      plan: { ...plan, round_id: 2 },
+      unavailable: ["ep-02"],
+      miners: [
+        // ep-02 unavailable (excluded); ep-03 missing p = not flagged; 0.6 counts as flagged
+        { hotkey: "5A", uid: 2, kind: "reference", verdicts: { "ep-01": 0.6, "ep-02": 0.9, "ep-04": 0.2 }, score: 0.8, ema: 0.5, weight: 0.7 },
+        { hotkey: "5B", uid: 9, kind: "mystery", verdicts: { "ep-01": 0.1, "ep-02": 0.1, "ep-03": 0.95, "ep-04": 0.1 }, score: 0 },
+      ],
+    };
+    return [r2, r1]; // any order
+  }
+
+  it("plant accuracy, false accusations, mean and last score, EMA and weight", () => {
+    const [a, b] = minerStats(twoRounds());
+    expect(a).toEqual({
+      hotkey: "5A",
+      uid: 2,
+      kind: "reference",
+      rounds: 2,
+      meanScore: expect.closeTo(0.6, 9),
+      lastScore: 0.8,
+      ema: 0.5,
+      weight: 0.7,
+      plantAccuracy: expect.closeTo(2 / 3, 9), // 0.9 ✓, 0.5 ✗ | 0.6 ✓ (ep-02 unavailable)
+      falseAccusationRate: expect.closeTo(1 / 4, 9), // 0.1, 0.7 ✗ | missing, 0.2
+    });
+    // an unknown kind is external; a document without ema/weight shows "—" (null)
+    expect(b).toMatchObject({ hotkey: "5B", uid: 9, kind: "external", rounds: 1, meanScore: 0, lastScore: 0, ema: null, weight: null });
+    expect(b.plantAccuracy).toBe(0);
+    expect(b.falseAccusationRate).toBe(0.5);
+  });
+
+  it("rows follow the slot order, then uid; no rounds -> no rows", () => {
+    const rounds = twoRounds();
+    rounds[0].miners.push({ hotkey: "5C", uid: 1, kind: "copier", verdicts: {}, score: 0 });
+    expect(minerStats(rounds).map((m) => m.hotkey)).toEqual(["5A", "5C", "5B"]);
+    expect(minerStats([])).toEqual([]);
+  });
+
+  it("no plant or control available: the rate is null, never 0", () => {
+    const [r] = twoRounds();
+    r.unavailable = ["ep-01", "ep-02", "ep-03", "ep-04"];
+    const [a] = minerStats([r]);
+    expect(a.plantAccuracy).toBeNull();
+    expect(a.falseAccusationRate).toBeNull();
+  });
+});
+
+describe("niceTicks (y axis from 0 to a clean max)", () => {
+  it("clean steps covering the max", () => {
+    expect(niceTicks(0.61)).toEqual([0, 0.2, 0.4, 0.6, 0.8]);
+    expect(niceTicks(1)).toEqual([0, 0.25, 0.5, 0.75, 1]);
+    expect(niceTicks(0.083)).toEqual([0, 0.025, 0.05, 0.075, 0.1]);
+  });
+
+  it("an all-zero series still gets an axis (0 to 1)", () => {
+    expect(niceTicks(0)).toEqual([0, 0.25, 0.5, 0.75, 1]);
+  });
+});

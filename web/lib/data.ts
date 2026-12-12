@@ -42,6 +42,12 @@
  * sealed, failed, paused or out-of-window ids cost 0 round reads; non-integer ids 404 before any
  * read. So the page adds nothing beyond the lines above.
  *
+ * Incentive page (Task 14, /miners, revalidate 300): the cached index.json (the incentive series
+ * costs nothing more) plus the newest MINERS_LOOKBACK_ROUNDS = 10 revealed round documents for the
+ * per-miner table, each cached 24 h. They are a subset of the "old rounds" line above (at most the
+ * 50 indexed revealed rounds a day), so the page adds at most ~10 reads a day and nothing beyond
+ * the total. Failed, sealed and paused entries are never read.
+ *
  * Errors: a 404 is null; a malformed document is null plus a console warning; an unreachable store
  * (network error, 5xx) throws FeedUnavailableError, so ISR keeps serving the last good page and a
  * first render falls back to the error boundary instead of caching an error page.
@@ -64,7 +70,8 @@ import {
 } from "./schema";
 import { knownTruthRows, type KnownTruthRow } from "./board";
 import { canonicalJson } from "./canonical";
-import { isLocalNetwork, kindRank } from "./status";
+import { incentiveSeries } from "./miners";
+import { isLocalNetwork } from "./status";
 
 export const LATEST_TAG = "latest";
 export const roundTag = (id: number) => `round-${id}`;
@@ -133,6 +140,10 @@ export type KnownTruth =
   | { roundId: number; rows: KnownTruthRow[]; scanned: number }
   | { roundId: null; rows: []; scanned: number };
 export const KNOWN_TRUTH_MAX_ROUNDS = 5;
+
+/** The /miners page: the incentive series and the newest revealed rounds for the per-miner table. */
+export type MinersView = { index: PublicIndex | null; series: Series[]; rounds: RevealedRound[] };
+export const MINERS_LOOKBACK_ROUNDS = 10;
 
 /** A route or API id as a round number: a non-negative safe integer, else null. */
 export function toRoundId(id: number | string): number | null {
@@ -273,10 +284,23 @@ export function makeFeed(read: DocReader) {
    */
   async function getIncentiveSeries(): Promise<Series[]> {
     const index = await getIndex();
-    if (!index) return [];
-    return Object.entries(index.incentive)
-      .map(([kind, points]) => ({ kind, points: [...points].sort((a, b) => a.round_id - b.round_id) }))
-      .sort((a, b) => kindRank(a.kind) - kindRank(b.kind) || a.kind.localeCompare(b.kind));
+    return index ? incentiveSeries(index) : [];
+  }
+
+  /**
+   * The /miners page's data: one index read (the series comes with it) and the newest
+   * MINERS_LOOKBACK_ROUNDS revealed round documents, newest first. An unreadable one is skipped.
+   */
+  async function getMinersView(): Promise<MinersView> {
+    const index = await getIndex();
+    if (!index) return { index: null, series: [], rounds: [] };
+    const ids = byIdDesc(index)
+      .filter((r) => r.status === "revealed")
+      .slice(0, MINERS_LOOKBACK_ROUNDS)
+      .map((r) => r.id);
+    const looked = await Promise.all(ids.map((id) => readRound(id, index)));
+    const rounds = looked.flatMap((l) => (l.round ? [l.round] : []));
+    return { index, series: incentiveSeries(index), rounds };
   }
 
   /** A revealed round listed in `index`, or null (no read unless the index lists it as revealed). */
@@ -305,13 +329,33 @@ export function makeFeed(read: DocReader) {
     return { roundId: null, rows: [], scanned };
   }
 
-  return { getIndex, getScoreboard, getRound, lookupRound, getRoundView, getLatestRound, getIncentiveSeries, getRevealedRound, findKnownTruth };
+  return {
+    getIndex,
+    getScoreboard,
+    getRound,
+    lookupRound,
+    getRoundView,
+    getLatestRound,
+    getIncentiveSeries,
+    getMinersView,
+    getRevealedRound,
+    findKnownTruth,
+  };
 }
 
 export type Feed = ReturnType<typeof makeFeed>;
 
 /** The production feed: the public Blob documents. */
 export const blobFeed: Feed = makeFeed(blobRead);
-export const { getScoreboard, getRound, lookupRound, getRoundView, getLatestRound, getIncentiveSeries, getRevealedRound, findKnownTruth } =
-  blobFeed;
+export const {
+  getScoreboard,
+  getRound,
+  lookupRound,
+  getRoundView,
+  getLatestRound,
+  getIncentiveSeries,
+  getMinersView,
+  getRevealedRound,
+  findKnownTruth,
+} = blobFeed;
 

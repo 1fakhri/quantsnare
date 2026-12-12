@@ -84,3 +84,14 @@ test("live /rounds/1: Verify plan hash → ✓ MATCH; ?fixture= is ignored", asy
   await expect(page.getByRole("status")).toContainText("recorded in this document");
   await expect(page.getByText("Step 2 · the chain")).toBeVisible();
 });
+
+test("/miners is ISR (5 min) and renders the live incentive and miner table; ?fixture= is ignored", async ({ page, request }) => {
+  const manifest = JSON.parse(readFileSync(join(process.cwd(), ".next", "prerender-manifest.json"), "utf8"));
+  expect(manifest.routes["/miners"]?.initialRevalidateSeconds).toBe(300);
+  const html = await (await request.get("/miners?fixture=incentive")).text();
+  expect(html).not.toContain("synthetic data");
+  await page.goto("/miners");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Incentive by miner kind");
+  await expect(page.getByTestId("incentive-headline")).toContainText(/^After round \d+, /);
+  await expect(page.getByRole("table", { name: /per-miner/i })).toContainText(/over \d+ rounds?/);
+});

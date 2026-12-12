@@ -6,6 +6,8 @@ import { canonicalJson } from "./canonical";
 import {
   FeedUnavailableError,
   getIncentiveSeries,
+  getMinersView,
+  MINERS_LOOKBACK_ROUNDS,
   getLatestRound,
   getRound,
   findKnownTruth,
@@ -403,6 +405,53 @@ describe("findKnownTruth (lookback for a declared-fp4 target)", () => {
     const kt = await findKnownTruth((await getScoreboard())!);
     expect(kt.roundId).toBe(1);
     expect(roundReads()).toEqual(["rounds/2.json", "rounds/1.json"]);
+  });
+});
+
+describe("getMinersView (the /miners page: series + a 10-round lookback)", () => {
+  /** n revealed rounds (ids 1..n), each with its document; optional extra index entries on top. */
+  function history(n: number, extra: unknown[] = []): Docs {
+    const docs: Docs = {};
+    const idx = clone(indexFixture) as { rounds: unknown[] };
+    idx.rounds = [...extra];
+    for (let id = n; id >= 1; id--) {
+      const r = clone(roundFixture) as typeof roundFixture;
+      r.id = id;
+      r.plan.round_id = id;
+      docs[`rounds/${id}.json`] = r;
+      idx.rounds.push({ id, status: "revealed", started_at: r.started_at, headline: r.headline, cost_usd: r.cost_usd });
+    }
+    docs["index.json"] = idx;
+    return docs;
+  }
+  const roundReads = () => urls().filter((u) => u.startsWith("rounds/"));
+
+  it("reads index.json once and at most the newest 10 revealed round documents", async () => {
+    expect(MINERS_LOOKBACK_ROUNDS).toBe(10);
+    serve(history(15, [{ id: 17, status: "sealed", started_at: "2026-12-11T09:13:31Z" }, { id: 16, status: "failed", started_at: "x" }]));
+    const view = await getMinersView();
+    expect(urls().filter((u) => u === "index.json")).toHaveLength(1);
+    expect(roundReads()).toEqual([15, 14, 13, 12, 11, 10, 9, 8, 7, 6].map((id) => `rounds/${id}.json`));
+    expect(view.rounds.map((r) => r.id)).toEqual([15, 14, 13, 12, 11, 10, 9, 8, 7, 6]);
+    expect(view.series.map((s) => s.kind)).toEqual(["reference", "always_clean", "copier", "sybil", "lookup"]);
+    expect(view.index?.rounds).toHaveLength(17);
+    // each read is cached a day: a revealed round never changes
+    expect(optsFor("rounds/15.json").next).toEqual({ tags: ["round-15"], revalidate: 86400 });
+  });
+
+  it("an unreadable round is skipped, not retried past the window", async () => {
+    const docs = history(3);
+    docs["rounds/2.json"] = { not: "a round" };
+    serve(docs);
+    const view = await getMinersView();
+    expect(roundReads()).toEqual(["rounds/3.json", "rounds/2.json", "rounds/1.json"]);
+    expect(view.rounds.map((r) => r.id)).toEqual([3, 1]);
+  });
+
+  it("no index: nothing else is read", async () => {
+    serve({});
+    expect(await getMinersView()).toEqual({ index: null, series: [], rounds: [] });
+    expect(urls()).toEqual(["index.json"]);
   });
 });
 

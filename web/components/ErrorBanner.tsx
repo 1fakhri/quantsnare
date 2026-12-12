@@ -1,4 +1,4 @@
-import { PauseCircle, WarningOctagon } from "@phosphor-icons/react/dist/ssr";
+import { PauseCircle, Warning, WarningOctagon } from "@phosphor-icons/react/dist/ssr";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/cn";
 
@@ -7,14 +7,15 @@ type ErrorBannerProps = {
   detail?: ReactNode;
   /** e.g. a Retry button. */
   action?: ReactNode;
-  /** `error`: the feed failed (role alert). `notice`: an honest state such as paused rounds (role status). */
-  tone?: "error" | "notice";
+  /** `error`: the feed failed (role alert). `notice`: an honest state such as paused rounds (role status).
+   * `stale`: a notice for data older than the staleness window (warning icon). */
+  tone?: "error" | "notice" | "stale";
   className?: string;
 };
 
 /** Inline banner placed above the affected panel. It never replaces the page. */
 export function ErrorBanner({ title, detail, action, tone = "error", className }: ErrorBannerProps) {
-  const Icon = tone === "error" ? WarningOctagon : PauseCircle;
+  const Icon = tone === "error" ? WarningOctagon : tone === "stale" ? Warning : PauseCircle;
   return (
     <div
       role={tone === "error" ? "alert" : "status"}

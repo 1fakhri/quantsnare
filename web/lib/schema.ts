@@ -126,6 +126,10 @@ const MinerSchema = z.object({
   kind: z.string(),
   verdicts: z.record(z.string(), Probability),
   score: z.number(),
+  /** The hotkey's EMA after this round (Task 14; absent on older documents: shown as "—"). */
+  ema: z.number().nonnegative().optional(),
+  /** The normalized weight set this round, 0 when weights were skipped (Task 14; optional likewise). */
+  weight: z.number().nonnegative().optional(),
 });
 
 const RevealedRoundSchema = z.object({
