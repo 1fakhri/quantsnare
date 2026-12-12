@@ -92,6 +92,6 @@ test("/miners is ISR (5 min) and renders the live incentive and miner table; ?fi
   expect(html).not.toContain("synthetic data");
   await page.goto("/miners");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Incentive by miner kind");
-  await expect(page.getByTestId("incentive-headline")).toContainText(/^After round \d+, /);
+  await expect(page.getByTestId("incentive-headline")).toContainText(/^(After round \d+, |Incentive shown is from the chain as of round \d+: )/);
   await expect(page.getByRole("table", { name: /per-miner/i })).toContainText(/over \d+ rounds?/);
 });

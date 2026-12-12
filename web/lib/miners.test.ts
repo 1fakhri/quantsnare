@@ -6,6 +6,7 @@ import {
   incentiveHeadline,
   incentivePct,
   incentiveSeries,
+  lastWeightSetRound,
   minerRows,
   minerStats,
   niceTicks,
@@ -91,8 +92,32 @@ describe("incentiveHeadline (from the last recorded round, never inventing a cla
   it("all zero: says so, and claims no earner", () => {
     const h = incentiveHeadline([s("reference", 0), s("copier", 0)])!;
     expect(h.allZero).toBe(true);
-    expect(h.text).toBe("After round 1, every miner kind reads 0 incentive: validator weights aren't applied on-chain yet.");
+    expect(h.text).toBe(
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then.",
+    );
     expect(h.text).not.toMatch(/earns/);
+  });
+
+  it("all zero with a newer weight set (the live state): names that round, agreeing with the table", () => {
+    // incentive recorded for round 1 (read as round 2 starts); round 2 set weights (the table's "Last weight set · round 2")
+    const h = incentiveHeadline([s("reference", 0), s("copier", 0)], 2)!;
+    expect(h.text).toBe(
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then. " +
+        "Round 2's weights were set and reach incentive after the next tempo.",
+    );
+    expect(h.text).not.toMatch(/aren't applied|not on-chain/);
+  });
+
+  it("a weight set no newer than the incentive shown adds nothing", () => {
+    const zero = incentiveHeadline([s("reference", 0, 0)], 2)!;
+    expect(zero.text).not.toMatch(/Round 2's weights/);
+    expect(incentiveHeadline([s("reference", 0)], null)!.text).not.toMatch(/weights were set/);
+  });
+
+  it("non-zero with a newer weight set: the shares, then that round's weights", () => {
+    expect(incentiveHeadline([s("reference", 0.75), s("copier", 0.25)], 3)!.text).toBe(
+      "After round 1, the reference detector earns 75.0% of incentive; copier earns 25.0%. Round 3's weights were set and reach incentive after the next tempo.",
+    );
   });
 
   it("no series: null (the page shows the empty state)", () => {
@@ -293,17 +318,25 @@ describe("incentive figures: one unit, a percentage with 1 decimal", () => {
 describe("chartNotice (M7): a compact notice replaces an empty-looking plot", () => {
   const s = (kind: string, ...values: number[]): Series => ({ kind, points: values.map((value, i) => ({ round_id: i + 1, value })) });
 
-  it("one round, all zero (the live state)", () => {
+  it("one round, all zero", () => {
     expect(chartNotice([s("reference", 0), s("copier", 0)])).toEqual({
       kind: "zero",
-      text: "Incentive is 0 for every kind after round 1: weights are not on-chain yet. The chart starts at the first non-zero round.",
+      text: "Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then. The chart starts at the first non-zero round.",
     });
+  });
+
+  it("one round, all zero, a newer weight set (the live state): names that round", () => {
+    expect(chartNotice([s("reference", 0), s("copier", 0)], 2)!.text).toBe(
+      "Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then. " +
+        "Round 2's weights were set and reach incentive after the next tempo. The chart starts at the first non-zero round.",
+    );
   });
 
   it("several rounds, all zero", () => {
     expect(chartNotice([s("reference", 0, 0, 0)])!.text).toBe(
-      "Incentive is 0 for every kind in all 3 recorded rounds (1–3): weights are not on-chain yet. The chart starts at the first non-zero round.",
+      "Incentive from the chain is 0 for every kind in all 3 recorded rounds (1–3): no validator weights had reached it by then. The chart starts at the first non-zero round.",
     );
+    expect(chartNotice([s("reference", 0, 0, 0)], 3)!.text).not.toMatch(/weights were set/);
   });
 
   it("one round with incentive: a notice plus that round's shares", () => {
@@ -328,5 +361,14 @@ describe("niceTicks (y axis from 0 to a clean max)", () => {
 
   it("an all-zero series still gets an axis (0 to 1)", () => {
     expect(niceTicks(0)).toEqual([0, 0.25, 0.5, 0.75, 1]);
+  });
+});
+
+describe("lastWeightSetRound: the round the table's \"Last weight set\" names", () => {
+  const stat = (weightRound: number | null) => ({ weightRound }) as MinerStat;
+  it("the newest round any miner's weight comes from; null with none", () => {
+    expect(lastWeightSetRound([stat(1), stat(2), stat(null)])).toBe(2);
+    expect(lastWeightSetRound([stat(null)])).toBeNull();
+    expect(lastWeightSetRound([])).toBeNull();
   });
 });

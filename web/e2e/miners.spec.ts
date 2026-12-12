@@ -166,7 +166,7 @@ test.describe("/miners", () => {
       await open(page, "/miners?fixture=local");
       await expect(chart(page)).toHaveCount(0);
       const notice = page.getByTestId("chart-notice");
-      await expect(notice).toContainText("Incentive is 0 for every kind after round 1: weights are not on-chain yet.");
+      await expect(notice).toContainText("Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then.");
       expect((await notice.boundingBox())!.height).toBeLessThan(160);
       const minersTop = (await page.locator("#miners").boundingBox())!.y;
       expect(minersTop).toBeLessThan((await notice.boundingBox())!.y);
@@ -176,9 +176,9 @@ test.describe("/miners", () => {
   });
 
   for (const [fixture, text, name] of [
-    ["local", /Incentive is 0 for every kind after round 1/, "live-like-one-round-zero"],
+    ["local", /Incentive from the chain is 0 for every kind as of round 1/, "live-like-one-round-zero"],
     ["incentive-one", /One round recorded so far/, "one-round"],
-    ["incentive-zero", /Incentive is 0 for every kind in all \d+ recorded rounds/, "all-zero"],
+    ["incentive-zero", /Incentive from the chain is 0 for every kind in all \d+ recorded rounds/, "all-zero"],
     ["no-fp4", /No incentive recorded yet/, "no-series"],
     ["empty", /No incentive recorded yet/, "empty"],
     ["stale", /Data may be stale: the validator hasn't published in over 4 h/, "stale"],

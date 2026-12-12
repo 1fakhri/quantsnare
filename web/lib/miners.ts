@@ -68,6 +68,24 @@ export function incentiveSeries(index: PublicIndex): Series[] {
 
 export type IncentiveHeadline = { roundId: number; allZero: boolean; text: string };
 
+/**
+ * Incentive is read lagged: the series point for round N is the chain's incentive as round N + 1
+ * starts, and round N's commit-reveal weights reach incentive only after a reveal and the next
+ * tempo. So the table's "Last weight set" can name a round newer than the incentive shown; this
+ * sentence says so (empty when the weight set is no newer, or there is none).
+ */
+function pendingWeights(incentiveRound: number, lastWeightRound: number | null): string {
+  return lastWeightRound !== null && lastWeightRound > incentiveRound
+    ? `Round ${lastWeightRound}'s weights were set and reach incentive after the next tempo.`
+    : "";
+}
+const withPending = (text: string, n: number, m: number | null) => [text, pendingWeights(n, m)].filter(Boolean).join(" ");
+
+/** The newest round any miner's weight comes from: the round the table's "Last weight set" names. */
+export function lastWeightSetRound(stats: Pick<MinerStat, "weightRound">[]): number | null {
+  return stats.reduce<number | null>((r, m) => (m.weightRound !== null && (r === null || m.weightRound > r) ? m.weightRound : r), null);
+}
+
 /** "a", "a and b", "a, b and c" */
 const joinAnd = (xs: string[]) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
 
@@ -83,9 +101,10 @@ const GAMERS: { kind: SeriesKind; name: string }[] = [
 
 /**
  * One sentence from the last recorded round's shares. It names only kinds that have a value at
- * that round, and claims no earner when everything reads 0.
+ * that round, and claims no earner when everything reads 0. `lastWeightRound` (lastWeightSetRound)
+ * adds that a newer round's weights were set, so the headline agrees with the table.
  */
-export function incentiveHeadline(series: Series[]): IncentiveHeadline | null {
+export function incentiveHeadline(series: Series[], lastWeightRound: number | null = null): IncentiveHeadline | null {
   const ids = series.flatMap((s) => s.points.map((p) => p.round_id));
   if (!ids.length) return null;
   const roundId = Math.max(...ids);
@@ -97,7 +116,8 @@ export function incentiveHeadline(series: Series[]): IncentiveHeadline | null {
   const total = [...at.values()].reduce((a, b) => a + b, 0);
   const lead = `After round ${roundId}, `;
   if (total <= 0) {
-    return { roundId, allZero: true, text: `${lead}every miner kind reads 0 incentive: validator weights aren't applied on-chain yet.` };
+    const text = `Incentive shown is from the chain as of round ${roundId}: 0 for every miner kind, because no validator weights had reached it by then.`;
+    return { roundId, allZero: true, text: withPending(text, roundId, lastWeightRound) };
   }
   const share = (k: SeriesKind) => incentivePct((at.get(k) ?? 0) / total);
   const clauses: string[] = [];
@@ -120,7 +140,7 @@ export function incentiveHeadline(series: Series[]): IncentiveHeadline | null {
   }
   if (at.has("sybil") && !named.includes("sybil")) clauses.push(`${SYBIL_PHRASE} together earn ${share("sybil")}`);
   if (at.has("external") && !named.includes("external")) clauses.push(`external miners earn ${share("external")}`);
-  return { roundId, allZero: false, text: `${lead}${clauses.join("; ")}.` };
+  return { roundId, allZero: false, text: withPending(`${lead}${clauses.join("; ")}.`, roundId, lastWeightRound) };
 }
 
 /* ------------------------------------------------------------------ per-miner table */
@@ -268,21 +288,16 @@ export function sybilRule(rounds: RevealedRound[]): { roundId: number; n: number
  * notice replaces it (and the page moves the per-miner table first). null: draw the plot (or, with
  * no series at all, the chart's own empty state).
  */
-export function chartNotice(series: Series[]): { kind: "zero" | "one"; text: string } | null {
+export function chartNotice(series: Series[], lastWeightRound: number | null = null): { kind: "zero" | "one"; text: string } | null {
   const ids = [...new Set(series.flatMap((s) => s.points.map((p) => p.round_id)))].sort((a, b) => a - b);
   if (!ids.length) return null;
   const allZero = series.every((s) => s.points.every((p) => p.value === 0));
   const first = ids[0];
   const last = ids[ids.length - 1];
-  const tail = "weights are not on-chain yet. The chart starts at the first non-zero round.";
   if (allZero) {
-    return {
-      kind: "zero",
-      text:
-        ids.length === 1
-          ? `Incentive is 0 for every kind after round ${last}: ${tail}`
-          : `Incentive is 0 for every kind in all ${ids.length} recorded rounds (${first}–${last}): ${tail}`,
-    };
+    const span = ids.length === 1 ? `as of round ${last}` : `in all ${ids.length} recorded rounds (${first}–${last})`;
+    const text = `Incentive from the chain is 0 for every kind ${span}: no validator weights had reached it by then.`;
+    return { kind: "zero", text: `${withPending(text, last, lastWeightRound)} The chart starts at the first non-zero round.` };
   }
   if (ids.length === 1) {
     return { kind: "one", text: `One round recorded so far (round ${last}). The chart draws from the second round; this round's incentive:` };

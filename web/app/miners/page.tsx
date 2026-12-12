@@ -8,7 +8,7 @@ import { SiteFooter } from "@/components/SiteFooter";
 import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
 import { controlClass } from "@/components/styles";
 import { feedSourceFor } from "@/lib/devFixtures";
-import { chartNotice, incentiveHeadline, minerStats, sybilRule } from "@/lib/miners";
+import { chartNotice, incentiveHeadline, lastWeightSetRound, minerStats, sybilRule } from "@/lib/miners";
 import { REPO_PUBLIC, RUN_A_MINER_URL } from "@/lib/repo";
 import { networkLabel } from "@/lib/round";
 import { isLocalNetwork } from "@/lib/status";
@@ -31,10 +31,12 @@ export default async function MinersPage({ searchParams }: PageProps<"/miners">)
   const { index, series, rounds } = await feed.getMinersView();
   const nowMs = Date.now();
   const local = !!index && (index.status === "local_chain" || isLocalNetwork(index.network));
-  const headline = incentiveHeadline(series);
   const stats = minerStats(rounds);
+  // incentive is read one round late: name the table's "Last weight set" round when it is newer
+  const weightRound = lastWeightSetRound(stats);
+  const headline = incentiveHeadline(series, weightRound);
   // M7: with < 2 rounds or every value 0 a notice replaces the plot and the table leads
-  const notice = chartNotice(series);
+  const notice = chartNotice(series, weightRound);
   const model = rounds[0]?.plan.model ?? DEFAULT_MODEL;
   const latestId = rounds[0]?.id ?? null;
   const validator = rounds[0]?.validator_ss58 ?? null;

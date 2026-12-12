@@ -4,7 +4,7 @@ import { CaretDown } from "@phosphor-icons/react/dist/ssr";
 import { Fragment, useState, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 import { shortKey } from "@/lib/format";
-import { incentivePct, minerRows, type MinerStat, type SybilSum } from "@/lib/miners";
+import { incentivePct, lastWeightSetRound, minerRows, type MinerStat, type SybilSum } from "@/lib/miners";
 import { KIND_LABEL } from "@/lib/status";
 import { CopyInline } from "./CopyInline";
 import { EmptyState } from "./EmptyState";
@@ -62,7 +62,7 @@ export function MinerTable({ stats, rounds }: { stats: MinerStat[]; rounds: numb
   }
   const rows = minerRows(stats);
   // the round most rows' weight comes from: named once, in the header
-  const setRound = stats.reduce<number | null>((r, m) => (m.weightRound !== null && (r === null || m.weightRound > r) ? m.weightRound : r), null);
+  const setRound = lastWeightSetRound(stats);
   const caption = `Per-miner results · over ${rounds} round${rounds === 1 ? "" : "s"}`;
 
   return (

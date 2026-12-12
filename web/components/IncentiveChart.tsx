@@ -685,7 +685,7 @@ export function IncentiveNotice({ text, series }: { text: string; series: Series
         </ul>
       )}
       <p className="mt-3 text-label text-fg-3">
-        Incentive is read at the start of the next round: round N&apos;s weights show up on-chain one round later.
+        Incentive is read at the start of the next round: round N&apos;s weights show up in incentive one round later.
       </p>
     </div>
   );

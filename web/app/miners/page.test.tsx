@@ -55,14 +55,14 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Incentive by miner kind");
     expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
     expect(screen.getByTestId("incentive-headline").textContent).toBe(
-      "After round 1, every miner kind reads 0 incentive: validator weights aren't applied on-chain yet.",
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then.",
     );
     // the repo is private until submission: the primary never leads to a 404
     const cta = screen.getByRole("link", { name: "Run a miner" });
     expect(cta.getAttribute("href")).toBe("/judge#run-a-miner");
     // M7: no 300 px frame around one grey dot; a compact notice, and the table is the first block
     expect(screen.getByTestId("chart-notice").textContent).toContain(
-      "Incentive is 0 for every kind after round 1: weights are not on-chain yet. The chart starts at the first non-zero round.",
+      "Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then. The chart starts at the first non-zero round.",
     );
     expect(screen.queryByRole("group", { name: /incentive by round chart/i })).toBeNull();
     expect(container.querySelector("path[data-line], circle[data-dot], [data-coincident]")).toBeNull();
@@ -98,7 +98,31 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     await renderMiners("incentive");
     expect(fetchMock).toHaveBeenCalled();
     expect(screen.queryByText(/fixture/i)).toBeNull();
-    expect(screen.getByTestId("incentive-headline").textContent).toMatch(/After round 1,/);
+    expect(screen.getByTestId("incentive-headline").textContent).toMatch(/as of round 1:/);
+  });
+
+  it("incentive as of round 1, weights set in round 2 (the live state): headline, notice and table agree", async () => {
+    const round2 = {
+      ...roundFixture,
+      id: 2,
+      plan: { ...roundFixture.plan, round_id: 2 },
+      miners: roundFixture.miners.map((m, i) => ({ ...m, ema: 0.1, weight: i === 0 ? 0.4 : 0.6 / (roundFixture.miners.length - 1) })),
+    };
+    const index = { ...indexFixture, rounds: [{ ...indexFixture.rounds[0], id: 2 }, ...indexFixture.rounds] };
+    serve({ "index.json": index, "rounds/1.json": roundFixture, "rounds/2.json": round2 });
+    await renderMiners();
+    const headline = screen.getByTestId("incentive-headline").textContent!;
+    expect(headline).toBe(
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then. " +
+        "Round 2's weights were set and reach incentive after the next tempo.",
+    );
+    const notice = screen.getByTestId("chart-notice").textContent!;
+    expect(notice).toContain("Round 2's weights were set and reach incentive after the next tempo.");
+    expect(notice).toContain("round N's weights show up in incentive one round later");
+    for (const text of [headline, notice]) expect(text).not.toMatch(/aren't applied|not on-chain/);
+    // the table names the same round
+    const table = screen.getByRole("table", { name: /per-miner/i });
+    expect(table.textContent).toMatch(/Last weight set\s*round 2/);
   });
 
   it("fixtures stay unreachable on Vercel even with QS_FIXTURES=1", async () => {
@@ -106,7 +130,7 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     vi.stubEnv("VERCEL", "1");
     serve(LIVE);
     await renderMiners("incentive");
-    expect(screen.getByTestId("incentive-headline").textContent).toMatch(/After round 1,/);
+    expect(screen.getByTestId("incentive-headline").textContent).toMatch(/as of round 1:/);
   });
 });
 
@@ -148,7 +172,7 @@ describe("/miners: every state (dev fixtures)", () => {
   it("all-zero over several rounds: the notice, not a plot of flat lines", async () => {
     const { container } = await renderState("incentive-zero");
     expect(container.querySelectorAll("path[data-line]")).toHaveLength(0);
-    expect(screen.getByTestId("chart-notice").textContent).toMatch(/Incentive is 0 for every kind in all \d+ recorded rounds/);
+    expect(screen.getByTestId("chart-notice").textContent).toMatch(/Incentive from the chain is 0 for every kind in all \d+ recorded rounds \(\d+–\d+\): no validator weights had reached it by then\. The chart/);
     // every published weight is 0 (never set): the table claims no last weight
     const table = screen.getByRole("table", { name: /per-miner/i });
     for (const c of table.querySelectorAll("[data-weight]")) expect(c.textContent).toMatch(/—$/);
