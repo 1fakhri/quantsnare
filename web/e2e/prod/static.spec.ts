@@ -81,4 +81,6 @@ test("live /rounds/1: Verify plan hash → ✓ MATCH; ?fixture= is ignored", asy
   await page.goto("/rounds/1");
   await page.getByRole("button", { name: "Verify plan hash" }).click();
   await expect(page.getByTestId("verify-result")).toHaveAttribute("data-outcome", "match");
+  await expect(page.getByRole("status")).toContainText("recorded in this document");
+  await expect(page.getByText("Step 2 · the chain")).toBeVisible();
 });

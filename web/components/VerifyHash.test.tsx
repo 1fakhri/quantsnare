@@ -62,6 +62,38 @@ describe("VerifyHash", () => {
     expect(screen.getByTestId("hash-committed").textContent?.replace(/\s/g, "")).toBe("ab".repeat(32));
   });
 
+  it("honest copy: the browser checks against the hash recorded in the document, the chain check confirms it", async () => {
+    render(<VerifyHash {...base} committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} />);
+    const section = screen.getByRole("region", { name: /was this the plan committed/i });
+    // never claims the browser compared against the chain, or that a MATCH alone proves "fixed before any probe"
+    expect(section.textContent).toMatch(/plan hash recorded in this round.s document/i);
+    expect(section.textContent).not.toMatch(/compares it with the hash the validator committed on chain/i);
+    const result = await verify();
+    expect(result.textContent).toMatch(/recorded in this document/i);
+    expect(result.textContent).toMatch(/chain check below/i);
+    expect(result.textContent).not.toMatch(/fixed before any probe/i);
+  });
+
+  it("one persistent live region: present before the click, the result swaps in inside it", async () => {
+    render(<VerifyHash {...base} committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} />);
+    const live = screen.getByRole("status");
+    expect(live.getAttribute("aria-live")).toBe("polite");
+    const result = await verify();
+    expect(screen.getByRole("status")).toBe(live);
+    expect(live.contains(result)).toBe(true);
+    // step 2 (the chain check) sits directly under the result
+    expect(live.nextElementSibling?.textContent).toMatch(/Committed on chain at block 16505/);
+  });
+
+  it("a revealed round with no recorded hash: disabled, and says why", () => {
+    render(<VerifyHash {...base} committedHash={null} source={{ planCanonical: null, plan }} />);
+    const button = screen.getByRole("button", { name: "Verify plan hash" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    const why = document.getElementById(button.getAttribute("aria-describedby")!);
+    expect(why?.textContent).toMatch(/no plan hash recorded/i);
+    expect(why?.textContent).toMatch(/quantsnare verify --round 1/);
+  });
+
   it("labels honestly: the commit block, a testnet explorer link and the verify command", () => {
     render(<VerifyHash {...base} committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} />);
     expect(screen.getByText(/Committed on chain at block/).textContent).toContain("16505");

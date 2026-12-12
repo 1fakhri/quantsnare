@@ -9,6 +9,9 @@ import FeedError from "./error";
 import Loading from "./loading";
 import Home from "./page";
 
+// whole-page / 20 x 11 matrix renders in jsdom take seconds under a fully parallel run (this file only)
+vi.setConfig({ testTimeout: 20_000 });
+
 const BASE = "https://store.public.blob.vercel-storage.com";
 let fetchMock: ReturnType<typeof vi.fn>;
 

@@ -63,6 +63,7 @@ import {
   type SignedVerdictList,
 } from "./schema";
 import { knownTruthRows, type KnownTruthRow } from "./board";
+import { canonicalJson } from "./canonical";
 import { isLocalNetwork, kindRank } from "./status";
 
 export const LATEST_TAG = "latest";
@@ -184,7 +185,15 @@ export function makeFeed(read: DocReader) {
       raw = MALFORMED;
     }
     const plan = validate(`${path} plan_canonical`, raw, PlanSchema);
-    return plan ? { round: { ...round, plan }, reason: null } : { round: null, reason: "unreadable" };
+    if (!plan) return { round: null, reason: "unreadable" };
+    // the plan must be this round's, and the bytes its canonical encoding (no spacing, reordering or
+    // duplicate keys that parse to something other than what was hashed); null = not determinable here
+    const reencoded = canonicalJson(raw);
+    if (plan.round_id !== id || (reencoded !== null && reencoded !== round.plan_canonical)) {
+      console.warn(`[data] ignoring ${path}: plan_canonical isn't round ${id}'s canonical plan`);
+      return { round: null, reason: "unreadable" };
+    }
+    return { round: { ...round, plan }, reason: null };
   }
 
   /**

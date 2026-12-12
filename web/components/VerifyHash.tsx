@@ -58,6 +58,7 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
 
   const computed = outcome.kind === "match" || outcome.kind === "mismatch" ? outcome.computed : null;
   const explorer = explorerBlockUrl(network, commitBlock);
+  const noHash = !sealed && !committedHash;
 
   return (
     <section aria-labelledby="verify-title" className="rounded-panel border border-line-strong bg-surface-1">
@@ -68,8 +69,9 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
             Was this the plan committed before probing?
           </h2>
           <p className="mt-2 max-w-[60ch] text-pretty text-meta text-fg-2">
-            Recomputes sha256 of the revealed plan in your browser and compares it with the hash the validator committed
-            on chain before any endpoint was probed.
+            Step 1 recomputes sha256 of the revealed plan in your browser and compares it with the plan hash recorded in
+            this round&apos;s document. Step 2, the chain check under the result, confirms that hash is the one the validator
+            committed on chain{commitBlock != null ? ` at block ${commitBlock}` : ""}, before any endpoint was probed.
           </p>
         </div>
 
@@ -78,7 +80,7 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
             type="button"
             onClick={verify}
             disabled={sealed || !committedHash || outcome.kind === "working"}
-            aria-describedby={sealed ? "verify-sealed-note" : undefined}
+            aria-describedby={sealed ? "verify-sealed-note" : noHash ? "verify-nohash-note" : undefined}
             className={controlClass("primary", "w-full sm:w-auto disabled:cursor-not-allowed disabled:bg-surface-2 disabled:text-fg-3 disabled:active:scale-100")}
           >
             <ShieldCheck aria-hidden weight="regular" className="size-4" />
@@ -87,6 +89,11 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
           {sealed ? (
             <p id="verify-sealed-note" className="text-meta text-fg-2">
               Verification is available after reveal: the plan is published only once the verdicts open.
+            </p>
+          ) : noHash ? (
+            <p id="verify-nohash-note" className="text-meta text-fg-2">
+              This round&apos;s document has no plan hash recorded, so there is nothing to compare in the browser. Check the
+              on-chain commitment with <code className="font-mono text-fg-1">quantsnare verify --round {roundId}</code>.
             </p>
           ) : (
             <p className="text-meta text-fg-3">
@@ -105,22 +112,33 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
         <div className="grid grid-cols-2 gap-3 sm:gap-6">
           <HashColumn
             testId="hash-committed"
-            title="Committed"
-            sub={commitBlock != null ? `block ${commitBlock}` : "recorded in the round document"}
+            title="Recorded"
+            sub={commitBlock != null ? `in the document · committed at block ${commitBlock}` : "in the round document"}
             hex={committedHash}
             other={computed}
           />
           <HashColumn testId="hash-computed" title="Computed" sub="in your browser" hex={computed} other={committedHash} />
         </div>
 
-        <Result outcome={outcome} roundId={roundId} />
-      </div>
-
-      <div className="flex flex-col gap-3 border-t border-line p-5 sm:p-6">
-        <p className="text-meta text-fg-2">
-          <span className="text-fg-1">Committed on chain at block {commitBlock ?? "—"}.</span> The browser compares against
-          the hash the validator recorded in this round&apos;s document; the chain check reads the commitment itself.
-        </p>
+        <div className="flex flex-col">
+          {/* one persistent live region: only its contents change, so the result is announced */}
+          <div role="status" aria-live="polite" aria-atomic="true">
+            <Result outcome={outcome} roundId={roundId} />
+          </div>
+          <div
+            className={cn(
+              "flex flex-col gap-3 border border-line bg-surface-2/40 px-4 py-4",
+              outcome.kind === "match" || outcome.kind === "mismatch" || outcome.kind === "unverifiable" || outcome.kind === "error"
+                ? "rounded-b-panel border-t-0"
+                : "rounded-panel",
+            )}
+          >
+            <p className="eyebrow">Step 2 · the chain</p>
+            <p className="text-meta text-fg-2">
+              <span className="text-fg-1">Committed on chain at block {commitBlock ?? "—"}.</span> Step 1 compares against
+              the hash recorded in this round&apos;s document; this check reads the on-chain commitment itself, so a document
+              with a swapped plan and hash fails here.
+            </p>
         {explorer ? (
           <a
             href={explorer}
@@ -134,9 +152,11 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
         ) : (
           <p className="text-meta text-fg-3">The local chain has no public explorer: check the commitment with the CLI.</p>
         )}
-        {validatorSs58 && (
-          <CopyField label="Chain check · CLI" buttonLabel="Copy verify command" value={verifyCommand(roundId, validatorSs58)} />
-        )}
+            {validatorSs58 && (
+              <CopyField label="Chain check · CLI" buttonLabel="Copy verify command" value={verifyCommand(roundId, validatorSs58)} />
+            )}
+          </div>
+        </div>
       </div>
     </section>
   );
@@ -192,27 +212,22 @@ function HashColumn({
 }
 
 function Result({ outcome, roundId }: { outcome: Outcome; roundId: number }) {
-  if (outcome.kind === "idle" || outcome.kind === "working") {
-    return (
-      <p aria-live="polite" className="min-h-6 text-meta text-fg-3">
-        {outcome.kind === "working" ? "Hashing…" : null}
-      </p>
-    );
-  }
+  if (outcome.kind === "idle") return null;
+  if (outcome.kind === "working") return <p className="pb-3 text-meta text-fg-3">Hashing…</p>;
   const look = {
     match: {
       Icon: CheckCircle,
       box: "border-clean/40 bg-clean-tint",
       mark: "text-clean",
       title: "✓ MATCH",
-      body: "The revealed plan hashes to exactly the committed hash: targets, controls and plants were fixed before any probe.",
+      body: "The revealed plan hashes to exactly the plan hash recorded in this document. The chain check below confirms that hash is the on-chain commitment made before any probe.",
     },
     mismatch: {
       Icon: WarningOctagon,
       box: "border-flagged/40 bg-flagged-tint",
       mark: "text-flagged",
       title: "✗ MISMATCH",
-      body: "The revealed plan is not the one that was committed. Don't trust this round's scores.",
+      body: "The revealed plan doesn't hash to the plan hash recorded in this document. Don't trust this round's scores.",
     },
     unverifiable: {
       Icon: Question,
@@ -233,8 +248,7 @@ function Result({ outcome, roundId }: { outcome: Outcome; roundId: number }) {
     <div
       data-testid="verify-result"
       data-outcome={outcome.kind}
-      role="status"
-      className={cn("flex items-start gap-3 rounded-panel border px-4 py-3 motion-safe:animate-fade-in", look.box)}
+      className={cn("flex items-start gap-3 rounded-t-panel border px-4 py-3 motion-safe:animate-fade-in", look.box)}
     >
       <look.Icon aria-hidden weight="regular" className={cn("mt-0.5 size-5 shrink-0", look.mark)} />
       <div>

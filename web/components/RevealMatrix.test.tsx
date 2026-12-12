@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import roundFixture from "@/lib/fixtures/round-1-revealed.json";
 import { revealedMatrix, sealedMatrix } from "@/lib/round";
 import type { RevealedRound } from "@/lib/schema";
 import { RevealMatrix } from "./RevealMatrix";
+
+// whole-page / 20 x 11 matrix renders in jsdom take seconds under a fully parallel run (this file only)
+vi.setConfig({ testTimeout: 20_000 });
 
 const round = roundFixture as unknown as RevealedRound;
 const bodyRows = () => within(screen.getByRole("table")).getAllByRole("row").filter((r) => r.closest("tbody"));
@@ -70,6 +73,26 @@ describe("RevealMatrix: revealed", () => {
     // the copier gave no P: its cells read — with the scorer's 0.5 spelled out
     const dashes = within(screen.getByRole("table")).getAllByText("—").map((d) => d.closest("td")!.textContent);
     expect(dashes.filter((t) => /no answer from Copier .* scored as 0\.5/.test(t ?? ""))).toHaveLength(18);
+  });
+
+  it("a — says the right thing per context: unavailable rows and the network column are never 'scored as 0.5'", () => {
+    const r = JSON.parse(JSON.stringify(round)) as RevealedRound;
+    // ep-03: no scoring miner answered, so the network has no verdict
+    for (const m of r.miners) delete m.verdicts["ep-03"];
+    render(<RevealMatrix revealed={revealedMatrix(r)} />);
+    const table = screen.getByRole("table");
+    const dashCells = within(table).getAllByText("—").map((d) => d.closest("td")!);
+    const text = (row: string) => dashCells.filter((td) => td.closest("tr")!.querySelector("th")!.textContent!.startsWith(row));
+    for (const td of text(round.unavailable[0])) {
+      expect(td.textContent).toMatch(/unavailable this round, not scored/);
+      expect(td.querySelector("[title]")!.getAttribute("title")).not.toMatch(/0\.5/);
+    }
+    const ep03 = text("ep-03");
+    const network = ep03[ep03.length - 1];
+    expect(network.textContent).toMatch(/no network verdict: no scoring miner answered/);
+    expect(network.textContent).not.toMatch(/0\.5/);
+    expect(network.querySelector("[title]")!.getAttribute("title")).not.toMatch(/0\.5/);
+    expect(ep03[0].querySelector("[title]")!.getAttribute("title")).toMatch(/P = 0\.5/);
   });
 
   it("filter chips are real buttons with aria-pressed and filter the rows", () => {

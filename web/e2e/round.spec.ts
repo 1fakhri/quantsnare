@@ -36,6 +36,11 @@ test.describe("round view", () => {
     const result = page.getByTestId("verify-result");
     await expect(result).toHaveAttribute("data-outcome", "match");
     await expect(result).toContainText("✓ MATCH");
+    // honest two-step story: step 1 is the document's recorded hash, step 2 (directly under it) is the chain
+    await expect(page.getByRole("status")).toContainText("recorded in this document");
+    const step2 = page.getByText("Step 2 · the chain");
+    const gap = (await step2.boundingBox())!.y - ((await result.boundingBox())!.y + (await result.boundingBox())!.height);
+    expect(gap).toBeLessThan(40);
     // computed equals committed, side by side
     const committed = (await page.getByTestId("hash-committed").textContent())!.replace(/\s/g, "");
     expect((await page.getByTestId("hash-computed").textContent())!.replace(/\s/g, "")).toBe(committed);
@@ -133,6 +138,9 @@ test.describe("round view", () => {
       await page.setViewportSize({ width: 1440, height: 900 });
       await open(page, path);
       await expect(page.getByRole("heading", { level: 1 })).toHaveText(title);
+      const robots = page.locator('meta[name="robots"]');
+      if (["not-found", "older", "unreadable"].includes(name)) await expect(robots.first()).toHaveAttribute("content", /noindex/);
+      else await expect(robots).toHaveCount(0);
       await shot(page, `desktop-${name}`);
       await page.setViewportSize({ width: 390, height: 844 });
       await noHorizontalScroll(page);

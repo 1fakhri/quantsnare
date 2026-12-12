@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import indexFixture from "@/lib/fixtures/index.json";
 import roundFixture from "@/lib/fixtures/round-1-revealed.json";
 import verdictsFixture from "@/lib/fixtures/verdicts-latest.json";
-import RoundPage, { generateStaticParams } from "./page";
+import RoundPage, { generateMetadata, generateStaticParams } from "./page";
+
+// whole-page / 20 x 11 matrix renders in jsdom take seconds under a fully parallel run (this file only)
+vi.setConfig({ testTimeout: 20_000 });
 
 vi.mock("next/navigation", () => ({
   notFound: () => {
@@ -147,6 +150,27 @@ describe("/rounds/[id]: every state (dev fixtures)", () => {
   it("tampered fixture: what is shown is the published plan_canonical", async () => {
     await renderState("3", "tampered");
     expect(screen.getByRole("button", { name: "Verify plan hash" })).toBeTruthy();
+  });
+});
+
+describe("generateMetadata", () => {
+  const meta = (id: string, fixture?: string) =>
+    generateMetadata({ params: Promise.resolve({ id }), searchParams: Promise.resolve(fixture ? { fixture } : {}) } as never);
+
+  it("noindex for not found, older than the window and unreadable; a revealed round stays indexable", async () => {
+    serve(LIVE);
+    expect(await meta("1")).toEqual({ title: "Round 1 · Quantsnare" });
+    expect((await meta("99")).robots).toEqual({ index: false });
+    vi.stubEnv("NODE_ENV", "development");
+    expect((await meta("12", "window")).robots).toEqual({ index: false });
+    expect((await meta("2", "unreadable")).robots).toEqual({ index: false });
+    expect((await meta("4", "sealed")).robots).toBeUndefined();
+  });
+
+  it("an invalid id reads nothing (the page 404s)", async () => {
+    serve(LIVE);
+    expect((await meta("abc")).robots).toEqual({ index: false });
+    expect(urls()).toEqual([]);
   });
 });
 

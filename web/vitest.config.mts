@@ -14,8 +14,5 @@ export default defineConfig({
     environment: "node",
     include: ["lib/**/*.test.ts", "app/**/*.test.{ts,tsx}", "components/**/*.test.tsx"],
     setupFiles: ["./vitest.setup.ts"],
-    // whole-page renders in jsdom (the 20 x 11 reveal matrix, the scoreboard) take seconds under a
-    // fully parallel run; 5 s timed out on a busy machine
-    testTimeout: 20_000,
   },
 });

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import indexFixture from "./fixtures/index.json";
 import roundFixture from "./fixtures/round-1-revealed.json";
 import verdictsFixture from "./fixtures/verdicts-latest.json";
+import { canonicalJson } from "./canonical";
 import {
   FeedUnavailableError,
   getIncentiveSeries,
@@ -282,7 +283,7 @@ describe("getRoundView (the round page's one index read)", () => {
     const doc = clone(roundFixture) as Record<string, unknown> & { plan: { endpoints: { provider_slug: string }[] } };
     const canonicalPlan = clone(doc.plan);
     canonicalPlan.endpoints[0].provider_slug = "from-canonical";
-    doc.plan_canonical = JSON.stringify(canonicalPlan);
+    doc.plan_canonical = canonicalJson(canonicalPlan);
     serve({ "index.json": indexFixture, "rounds/1.json": doc });
     const { round } = (await getRoundView(1)).lookup;
     expect(round?.plan.endpoints[0].provider_slug).toBe("from-canonical");
@@ -295,6 +296,24 @@ describe("getRoundView (the round page's one index read)", () => {
       expect((await getRoundView(1)).lookup).toEqual({ round: null, reason: "unreadable" });
     }
     expect(warn).toHaveBeenCalled();
+  });
+
+  it("a plan_canonical for another round is unreadable (a round can't borrow another round's plan)", async () => {
+    const other = { ...clone(roundFixture).plan, round_id: 2 };
+    serve({ "index.json": indexFixture, "rounds/1.json": { ...clone(roundFixture), plan_canonical: canonicalJson(other) } });
+    expect((await getRoundView(1)).lookup).toEqual({ round: null, reason: "unreadable" });
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it("plan_canonical must be the canonical encoding of what it parses to (no spaced, reordered or duplicate-key bytes)", async () => {
+    const plan = clone(roundFixture).plan;
+    const canonical = canonicalJson(plan)!;
+    for (const bad of [JSON.stringify(plan, null, 1), canonical.replace('"endpoints":', '"round_id":9,"endpoints":')]) {
+      serve({ "index.json": indexFixture, "rounds/1.json": { ...clone(roundFixture), plan_canonical: bad } });
+      expect((await getRoundView(1)).lookup).toEqual({ round: null, reason: "unreadable" });
+    }
+    serve({ "index.json": indexFixture, "rounds/1.json": { ...clone(roundFixture), plan_canonical: canonical } });
+    expect((await getRoundView(1)).lookup.reason).toBeNull();
   });
 
   it("a sealed document carrying plan_canonical is rejected (strict pre-reveal keys)", async () => {

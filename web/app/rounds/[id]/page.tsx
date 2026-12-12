@@ -62,9 +62,16 @@ async function staticParams(): Promise<{ id: string }[]> {
  */
 export const generateStaticParams = fixturesEnabled() ? undefined : staticParams;
 
-export async function generateMetadata({ params }: PageProps<"/rounds/[id]">): Promise<Metadata> {
+/** States that aren't a round page worth indexing (the index read is the page's own, deduped by the data cache). */
+const NOINDEX = new Set(["not_found", "older_than_window", "unreadable"]);
+
+export async function generateMetadata({ params, searchParams }: PageProps<"/rounds/[id]">): Promise<Metadata> {
   const { id } = await params;
-  return { title: `Round ${toRoundId(id) ?? id} · Quantsnare` };
+  const n = toRoundId(id);
+  if (n === null || String(n) !== id) return { title: "Not found · Quantsnare", robots: { index: false } };
+  const title = `Round ${n} · Quantsnare`;
+  const { lookup } = await (await feedFor(searchParams)).getRoundView(n);
+  return lookup.reason && NOINDEX.has(lookup.reason) ? { title, robots: { index: false } } : { title };
 }
 
 const CONTAINER = "mx-auto max-w-[1240px] px-6 md:px-10";

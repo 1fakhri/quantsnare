@@ -345,13 +345,12 @@ function Cell({
     row.unavailable && "opacity-60",
   );
   if (cell.p === null) {
+    const why = missing(row, network);
     return (
       <td {...nav} className={td}>
-        <span className="flex h-9 items-center justify-center rounded-[6px] text-fg-3" title="No answer: the scorer counts it as P = 0.5">
+        <span className="flex h-9 items-center justify-center rounded-[6px] text-fg-3" title={why.title}>
           <span aria-hidden>—</span>
-          <span className="sr-only">
-            {row.unavailable ? "unavailable, not scored" : `no answer from ${who}, scored as 0.5`}
-          </span>
+          <span className="sr-only">{why.sr(who)}</span>
         </span>
       </td>
     );
@@ -371,6 +370,23 @@ function Cell({
       </span>
     </td>
   );
+}
+
+/** What a "—" means depends on where it is: only a miner's missing answer on a scored row is 0.5. */
+function missing(row: MatrixRow, network: boolean): { title: string; sr: (who: string) => string; readout: string } {
+  if (row.unavailable) {
+    const t = "unavailable this round, not scored";
+    return { title: "Unavailable this round: not scored", sr: () => t, readout: t };
+  }
+  if (network) {
+    const t = "no network verdict: no scoring miner answered";
+    return { title: "No network verdict: no scoring miner answered", sr: () => t, readout: t };
+  }
+  return {
+    title: "No answer: the scorer counts it as P = 0.5",
+    sr: (who) => `no answer from ${who}, scored as 0.5`,
+    readout: "no answer (the scorer counts it as P = 0.5)",
+  };
 }
 
 function TruthMark({ truth }: { truth: Truth }) {
@@ -396,7 +412,7 @@ function readout(row: MatrixRow, c: number, columns: MatrixColumn[]): string {
   const who = isNetwork ? `Network (score-weighted, ${row.network.agreement} scoring miners)` : `${minerName(columns[c - 1])}, round score ${columns[c - 1].score.toFixed(3)}`;
   const reading =
     cell.p === null
-      ? "no answer (the scorer counts it as P = 0.5)"
+      ? missing(row, isNetwork).readout
       : `P ${formatP(cell.p, cell.status!)} · ${STATUS_LABEL[cell.status!]}${cell.truth ? ` → ${TRUTH[cell.truth].text}` : row.role === "target" ? " (no planted truth)" : ""}`;
   return `${ep} — ${who}: ${reading}`;
 }
