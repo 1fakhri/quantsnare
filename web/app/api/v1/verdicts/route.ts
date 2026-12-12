@@ -52,6 +52,19 @@ function hasBody(request: Request): boolean {
   return length !== null && Number(length) !== 0;
 }
 
+/**
+ * The target a caller signed ("path?query as sent"). Vercel hands the function a re-encoded query
+ * (`?model=qwen/qwen3.8-27b` arrives as `?model=qwen%2Fqwen3.8-27b`), so the sent spelling is lost:
+ * accept the received form and the same query with the RFC 3986 query-safe `/` `:` `@` unescaped.
+ * Both spell the same request (the model is then matched on its parsed value), so this widens
+ * nothing; at most two signature checks.
+ */
+function receivedTargets(url: URL): string[] {
+  const received = url.pathname + url.search;
+  const unescaped = url.pathname + url.search.replace(/%2F/gi, "/").replace(/%3A/gi, ":").replace(/%40/gi, "@");
+  return [received, unescaped];
+}
+
 export async function GET(request: Request): Promise<Response> {
   if (hasBody(request)) return error(413, "body_not_allowed");
 
@@ -72,7 +85,7 @@ export async function GET(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const auth = await verifyBtauth(request.headers, new Uint8Array(), {
     method: request.method,
-    target: url.pathname + url.search,
+    target: receivedTargets(url),
     selfSs58: list.validatorSs58,
     nonceStore: nonces,
   });

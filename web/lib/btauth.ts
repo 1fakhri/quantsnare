@@ -103,7 +103,17 @@ let ready: Promise<boolean> | null = null;
 export async function verifyBtauth(
   headers: Headers,
   body: Uint8Array,
-  opts: { method: string; target: string; selfSs58: string; nonceStore: NonceStore; nowNs?: bigint },
+  opts: {
+    method: string;
+    /**
+     * The request target as received. Several only when the platform may have re-encoded the query
+     * (the route passes the spellings of one and the same target): the signature must match one.
+     */
+    target: string | readonly string[];
+    selfSs58: string;
+    nonceStore: NonceStore;
+    nowNs?: bigint;
+  },
 ): Promise<AuthResult> {
   const fail = (reason: AuthFailure): AuthResult => ({ ok: false, reason });
 
@@ -136,15 +146,18 @@ export async function verifyBtauth(
   }
   if (publicKey.length !== 32 || sigHex.length !== 128) return fail("malformed");
 
-  const payload = buildPayload({ scheme: SCHEME, method: opts.method, target: opts.target, body, nonce, sender, receiver });
   ready ??= cryptoWaitReady();
   await ready;
-  let valid = false;
-  try {
-    valid = sr25519Verify(payload, Buffer.from(sigHex, "hex"), publicKey);
-  } catch {
-    valid = false; // 64 bytes that aren't a schnorrkel signature: a bad signature, as in the SDK
-  }
+  const signature = Buffer.from(sigHex, "hex");
+  const targets = typeof opts.target === "string" ? [opts.target] : [...new Set(opts.target)];
+  const valid = targets.some((target) => {
+    const payload = buildPayload({ scheme: SCHEME, method: opts.method, target, body, nonce, sender, receiver });
+    try {
+      return sr25519Verify(payload, signature, publicKey);
+    } catch {
+      return false; // 64 bytes that aren't a schnorrkel signature: a bad signature, as in the SDK
+    }
+  });
   if (!valid) return fail("bad_signature");
 
   const stored = opts.nonceStore.checkAndStore(sender, nonce);

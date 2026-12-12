@@ -103,6 +103,19 @@ describe("GET /api/v1/verdicts: 200", () => {
     expect((await GET(await signed({ ip: freshIp() }))).status).toBe(200);
   });
 
+  it("verifies the target as sent even when the platform re-encodes the query (Vercel: / -> %2F)", async () => {
+    // a client (call_api.py, httpx) signs and sends ?model=qwen/qwen3.8-27b; Vercel hands the function
+    // ?model=qwen%2Fqwen3.8-27b. A client that signs the %2F form still verifies too.
+    const encoded = "/api/v1/verdicts?model=qwen%2Fqwen3.8-27b";
+    let h = await signRequest({ method: "GET", target: TARGET, receiver: VALIDATOR });
+    expect((await GET(req(encoded, { ...h, "x-real-ip": freshIp() }))).status).toBe(200);
+    h = await signRequest({ method: "GET", target: encoded, receiver: VALIDATOR });
+    expect((await GET(req(encoded, { ...h, "x-real-ip": freshIp() }))).status).toBe(200);
+    // still bound to the query: another model, even re-encoded, fails
+    h = await signRequest({ method: "GET", target: "/api/v1/verdicts?model=qwen/qwen3.8-flash", receiver: VALIDATOR });
+    expect((await GET(req(encoded, { ...h, "x-real-ip": freshIp() }))).status).toBe(401);
+  });
+
   it("reads only the two cached documents: zero uncached Blob reads per call", async () => {
     for (let i = 0; i < 3; i++) {
       fetchMock.mockClear();
