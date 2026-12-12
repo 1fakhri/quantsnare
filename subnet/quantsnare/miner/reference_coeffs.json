@@ -1,91 +1,106 @@
 {
+  "version": 2,
   "features": [
     "lp_div",
     "lp_div_max",
+    "lp_tail",
     "text_div",
     "off_argmax",
-    "repeat_div",
     "needle_miss",
     "canary_miss"
   ],
   "mean": [
-    -1.2682744999192017,
-    -0.8368665050345777,
-    0.432910240534343,
-    0.026175462449260736,
-    0.3349830308965879,
-    0.15447154471544716,
-    0.012195121951219513
+    -1.1331396550559698,
+    -0.6833759172817878,
+    -0.2706267932854024,
+    0.4427379219301874,
+    0.0148559245494217,
+    0.14339622641509434,
+    0.007547169811320755
   ],
   "scale": [
-    1.135196549023548,
-    1.2791062902371113,
-    0.23144867398892546,
-    0.05457155662899012,
-    0.4231551597139851,
-    0.36140017513646944,
-    0.07712872341874095
+    1.0050911360228234,
+    1.087259286198417,
+    0.3313420604039528,
+    0.20742934802622537,
+    0.04490884192093749,
+    0.35047645950192624,
+    0.0748559789618014
   ],
   "weights": [
-    1.2906671942323278,
-    1.1745195147903704,
-    0.296649661809004,
-    1.3072111470702508,
-    0.8143587696737261,
-    0.2750327911599199,
-    0.38360548592422095
+    2.0851374291590634,
+    1.751383357470513,
+    0.8515094370412265,
+    -0.43702343476161853,
+    2.9144535704399894,
+    0.09017347617030345,
+    1.0297228360231343
   ],
-  "bias": 1.1115724684139392,
+  "bias": 2.295084015940049,
   "neutral": {
-    "lp_div": -2.2774608919145094,
-    "lp_div_max": -2.031932958060726,
-    "text_div": 0.18644714085661368,
+    "lp_div": -2.179645698087082,
+    "lp_div_max": -1.8891761435386745,
+    "lp_tail": -0.5965861901013519,
+    "text_div": 0.23536036036036037,
     "off_argmax": 0.0,
-    "repeat_div": 0.0,
     "needle_miss": 0.0,
     "canary_miss": 0.0
   },
   "fit": {
-    "rounds": 10,
-    "lambda": 0.01,
+    "rounds": 20,
+    "suite_runs": 40,
+    "lambda": 0.001,
     "cv_weighted_brier_by_lambda": {
-      "0.003": 0.0988,
-      "0.01": 0.0983,
-      "0.03": 0.1022,
-      "0.1": 0.1181,
-      "0.3": 0.1548,
-      "1.0": 0.2312
+      "0.001": 0.0675,
+      "0.003": 0.0692,
+      "0.01": 0.0741,
+      "0.03": 0.0829,
+      "0.1": 0.1036,
+      "0.3": 0.1436,
+      "1.0": 0.2183
     },
     "in_sample": {
-      "n": 123,
+      "n": 530,
       "detection_at_0.6": {
-        "sampling": "17/18",
-        "sibling_dilution": "9/16",
-        "sibling_swap": "17/17",
-        "system_prompt": "10/14",
-        "truncate_context": "19/19"
+        "sampling": "48/49",
+        "sibling_dilution": "66/78",
+        "sibling_swap": "76/76",
+        "system_prompt": "57/61",
+        "truncate_context": "76/76"
       },
-      "false_accusation_at_0.6": "0/39",
-      "controls_clean_at_0.3": "36/39",
-      "brier": 0.0666,
-      "weighted_brier": 0.0843,
-      "round_score": 0.9157
+      "plant_catch_at_0.6": "323/340",
+      "false_accusation_at_0.6": "6/173",
+      "controls_clean_at_0.3": "162/173",
+      "low_bit_mean_p": 0.6451,
+      "low_bit_flagged": "9/17",
+      "weighted_brier": 0.0609,
+      "brier_skill": 0.8525,
+      "subnet_score_mean": 0.8632,
+      "subnet_score_min": 0.4716,
+      "suite_sd_p": 0.0979,
+      "suite_sd_subnet_score": 0.0801
     },
     "leave_one_round_out": {
-      "n": 123,
+      "n": 530,
       "detection_at_0.6": {
-        "sampling": "17/18",
-        "sibling_dilution": "9/16",
-        "sibling_swap": "17/17",
-        "system_prompt": "10/14",
-        "truncate_context": "19/19"
+        "sampling": "48/49",
+        "sibling_dilution": "65/78",
+        "sibling_swap": "76/76",
+        "system_prompt": "56/61",
+        "truncate_context": "76/76"
       },
-      "false_accusation_at_0.6": "0/39",
-      "controls_clean_at_0.3": "33/39",
-      "brier": 0.0756,
-      "weighted_brier": 0.0983,
-      "round_score": 0.9017
+      "plant_catch_at_0.6": "321/340",
+      "false_accusation_at_0.6": "8/173",
+      "controls_clean_at_0.3": "162/173",
+      "low_bit_mean_p": 0.6428,
+      "low_bit_flagged": "9/17",
+      "weighted_brier": 0.0675,
+      "brier_skill": 0.8367,
+      "subnet_score_mean": 0.8463,
+      "subnet_score_min": 0.4067,
+      "suite_sd_p": 0.0981,
+      "suite_sd_subnet_score": 0.08
     },
-    "cost_usd": 0.1062
+    "cost_usd": 0.4509
   }
 }

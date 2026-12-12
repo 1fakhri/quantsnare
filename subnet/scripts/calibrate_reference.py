@@ -1,21 +1,31 @@
 """Fit the reference detector's logistic coefficients on live calibration rounds.
 
-    uv run python scripts/calibrate_reference.py --rounds 3      # live: spends real credit
-    uv run python scripts/calibrate_reference.py --refit         # no network: refit saved rounds
+    uv run python scripts/calibrate_reference.py --rounds 3 --suites 3   # live: spends credit
+    uv run python scripts/calibrate_reference.py --refit                 # no network: refit
+    uv run python scripts/calibrate_reference.py --refit --blind DIR     # + blind evaluation
+    uv run python scripts/calibrate_reference.py --rounds 5 --withheld --out DIR --collect-only
 
 Live mode: registry = fetch_registry filtered to logprob-capable endpoints; per round a seeded
-make_plan with the 5 documented families only (the withheld family stays a blind test), then the
-reference suite against all 20 endpoints. Plants go through family.call, targets and controls
-through plain chat. Cumulative cost_usd is checked before every call: at >= --budget (default
-$1.00) no new call starts and the unfinished round is discarded; CreditExhausted stops the same
-way. The check does not count calls already in flight (at most CONCURRENCY = 8, each well under
-$0.001 here), so the final total can pass the budget by that much. Endpoint errors and persistent 429s are recorded as Unavailable.
+make_plan with the 5 documented families only (the withheld family stays a blind test), then
+--suites reference suites, each from its own secret (suite_secret), against the same 20
+endpoints: the spread of verdicts across suites is the Sybil-vs-reference gap. Suite 0 is the
+legacy single-suite secret. Plants go through family.call, targets and controls through plain
+chat. Cumulative cost_usd is checked before every call: at >= --budget (default $1.00) no new
+call starts and the unfinished suite is discarded; CreditExhausted stops the same way. The check
+does not count calls already in flight (at most CONCURRENCY = 8, each well under $0.001 here),
+so the final total can pass the budget by that much. Endpoint errors and persistent 429s are
+recorded as Unavailable. --withheld adds the withheld families and must write outside
+calibration_data (--out): those rounds are only ever evaluated (--blind), never fitted.
 
-Fit: plants = 1, controls = 0 (targets excluded), sample weight 3 on controls to mirror the
-scoring rule's false-accusation weight, standardized features, L2-penalized logistic regression
-(Newton steps, pure Python). The L2 strength is picked by leave-one-round-out weighted Brier,
-and the reported LORO metrics come from that same LORO run, so they are slightly optimistic
-(no nested CV).
+Labels (lead ruling, v2; `label`): plants = 1; declared low-bit endpoints (fp4, int4 or lower)
+= 1 whatever their role (degraded by definition: below the model's reference grade; legacy rounds
+drew a few fp4 controls before the control-pool fix); other controls = 0 with sample weight 3,
+mirroring the scoring rule's false-accusation weight; other targets excluded.
+Fit: standardized features, L2-penalized weighted logistic regression (Newton steps, pure
+Python), each row weighted by its label weight over its round's suite count. The L2 strength is
+picked by leave-one-round-out weighted Brier (every suite of a round is held out together), and
+the reported LORO metrics come from that same LORO run, so they are slightly optimistic (no
+nested CV).
 Writes quantsnare/miner/reference_coeffs.json and tests/fixtures/responses_round.json.
 """
 
@@ -41,6 +51,7 @@ from quantsnare import openrouter
 from quantsnare.miner import features as F
 from quantsnare.miner.reference import (
     COEFFS_PATH,
+    COEFFS_VERSION,
     FLAG_P,
     Coeffs,
     SuiteSpec,
@@ -55,7 +66,7 @@ DATA = ROOT / "scripts" / "calibration_data"
 FIXTURE = ROOT / "tests" / "fixtures" / "responses_round.json"
 FIXTURE_FAMILIES = ("system_prompt", "truncate_context", "sibling_swap")
 CONCURRENCY = 8
-LAMBDAS = (0.003, 0.01, 0.03, 0.1, 0.3, 1.0)
+LAMBDAS = (0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0)
 CONTROL_WEIGHT = 3.0
 KEYLIKE = re.compile(r"sk-or-|sk-[A-Za-z0-9]{20,}|Bearer\s")
 
@@ -76,12 +87,20 @@ class Spend:
             raise Stop(self.stopped)
 
 
-async def run_round(i: int, seed: int, registry, families, key: str, spend: Spend, sem) -> dict:
-    rng = random.Random(seed + i)
-    plan = make_plan(seed + i, registry, rng, families)
-    spec = build_suite(b"calibration", seed + i)
+def suite_secret(k: int) -> bytes:
+    """Suite k's secret. Suite 0 is the legacy single-suite secret, so old rounds stay comparable."""
+    return b"calibration" if k == 0 else b"calibration|suite-%d" % k
+
+
+def round_seed(args, i: int) -> int:
+    return args.seed + i
+
+
+async def run_round(i: int, seed: int, plan, families, key: str, spend: Spend, sem, k: int = 0) -> dict:
+    spec = build_suite(suite_secret(k), seed + i)
     fams = {f.name: f for f in families}
     chat_fn = functools.partial(openrouter.chat, api_key=key)
+    tag = f"{seed + i}" if k == 0 else f"{seed + i}|s{k}"  # suite 0 keeps the legacy call rng
 
     async def one(ep, j, probe):
         msgs = [m.model_dump() for m in probe.messages]
@@ -89,7 +108,7 @@ async def run_round(i: int, seed: int, registry, families, key: str, spend: Spen
             spend.check()
             try:
                 if ep.role == "plant":
-                    call_rng = random.Random(f"{seed + i}:{ep.label}:{j}")
+                    call_rng = random.Random(f"{tag}:{ep.label}:{j}")
                     r = await fams[ep.family].call(chat_fn, ep.provider_slug, MODEL, msgs, probe.max_tokens,
                                                    ep.params, call_rng)
                 else:
@@ -117,43 +136,81 @@ async def run_round(i: int, seed: int, registry, families, key: str, spend: Spen
     it = iter(done)
     results = {lb: [next(it) for _ in cs] for lb, cs in results.items()}
     meta = {e.label: {"role": e.role, "family": e.family, "provider_slug": e.provider_slug,
-                      "params": e.params} for e in plan.endpoints}
+                      "declared_quant": e.declared_quant, "params": e.params} for e in plan.endpoints}
     resp = EndpointResponses(round_id=seed + i, reveal_round=0, results=results)
-    return {"round_index": i, "cost_usd": round(spend.total - cost0, 6), "spec": spec.model_dump(),
+    return {"round_index": i, "suite": k, "cost_usd": round(spend.total - cost0, 6), "spec": spec.model_dump(),
             "meta": meta, "responses": resp.model_dump()}
 
 
 async def collect(args) -> None:
+    out = Path(args.out)
+    if args.withheld and out.resolve() == DATA.resolve():
+        sys.exit("--withheld rounds are a blind test: write them outside calibration_data (--out)")
     key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not key:
         sys.exit("OPENROUTER_API_KEY is not set")
     registry = [p for p in await openrouter.fetch_registry(MODEL) if p.supports_logprobs]
-    families = load_families(include_withheld=False)
+    families = load_families(include_withheld=args.withheld)
     print(f"registry: {len(registry)} logprob endpoints; families: {[f.name for f in families]}")
-    DATA.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     spend, sem = Spend(args.budget), asyncio.Semaphore(CONCURRENCY)
     for i in range(args.start, args.start + args.rounds):
-        try:
-            rec = await run_round(i, args.seed, registry, families, key, spend, sem)
-        except Stop as e:
-            print(f"round {i}: stopped, discarded ({e})")
-            break
-        blob = json.dumps(rec, separators=(",", ":"), ensure_ascii=False)
-        if KEYLIKE.search(blob):
-            sys.exit(f"round {i}: key-like string found in responses; not written")
-        (DATA / f"round_{i:02d}.json.gz").write_bytes(gzip.compress(blob.encode("utf-8"), mtime=0))
-        n_un = sum(isinstance(r, dict) and r.get("status") == "unavailable"
-                   for rs in rec["responses"]["results"].values() for r in rs)
-        print(f"round {i}: ${rec['cost_usd']:.4f}, unavailable results {n_un}; total ${spend.total:.4f}")
+        plan = make_plan(round_seed(args, i), registry, random.Random(round_seed(args, i)), families)
+        for k in range(args.suites):
+            try:
+                rec = await run_round(i, args.seed, plan, families, key, spend, sem, k)
+            except Stop as e:
+                print(f"round {i} suite {k}: stopped, discarded ({e})")
+                print(f"calls {spend.calls}, total cost ${spend.total:.4f}")
+                return
+            blob = json.dumps(rec, separators=(",", ":"), ensure_ascii=False)
+            if KEYLIKE.search(blob):
+                sys.exit(f"round {i}: key-like string found in responses; not written")
+            name = f"round_{i:02d}.json.gz" if k == 0 else f"round_{i:02d}_s{k}.json.gz"
+            (out / name).write_bytes(gzip.compress(blob.encode("utf-8"), mtime=0))
+            n_un = sum(isinstance(r, dict) and r.get("status") == "unavailable"
+                       for rs in rec["responses"]["results"].values() for r in rs)
+            print(f"round {i} suite {k}: ${rec['cost_usd']:.4f}, unavailable results {n_un}; "
+                  f"total ${spend.total:.4f}")
     print(f"calls {spend.calls}, total cost ${spend.total:.4f}")
+
+
+# --- labels (lead ruling, detector v2) -------------------------------------------------------
+
+LOW_BIT = re.compile(r"^(?:fp|int|nf|mxfp|nvfp)(\d+)$")
+
+
+def is_low_bit(quant: str) -> bool:
+    """A declared quantization of 4 bits or fewer (fp4, int4, int3, ...)."""
+    m = LOW_BIT.match(quant or "")
+    return bool(m) and int(m.group(1)) <= 4
+
+
+def label(meta: dict) -> tuple[float, float] | None:
+    """(y, sample weight) under the v2 ruling, or None (excluded). "Degraded" means serving below
+    the model's reference grade, so a declared low-bit endpoint is degraded by definition whatever
+    its role (legacy rounds drew a few fp4 controls before the control-pool fix)."""
+    if meta["role"] == "plant" or is_low_bit(meta["declared_quant"]):
+        return 1.0, 1.0
+    if meta["role"] == "control":
+        return 0.0, CONTROL_WEIGHT
+    return None
+
+
+def _kind(meta: dict, y: float) -> str:
+    if meta["role"] == "plant":
+        return "plant"
+    return "low_bit" if y == 1.0 else "control"
 
 
 # --- fitting --------------------------------------------------------------------------------
 
-def load_rounds() -> list[dict]:
+
+def load_rounds(data: Path = DATA) -> list[dict]:
     rounds = []
-    for f in sorted(DATA.glob("round_*.json.gz")):
+    for f in sorted(Path(data).glob("round_*.json.gz")):
         d = json.loads(gzip.decompress(f.read_bytes()))
+        d.setdefault("suite", 0)
         d["spec_obj"] = SuiteSpec.model_validate(d["spec"])
         d["resp_obj"] = EndpointResponses.model_validate(d["responses"])
         d["feats"] = F.round_features(d["spec_obj"], d["resp_obj"].results)
@@ -161,14 +218,17 @@ def load_rounds() -> list[dict]:
     return rounds
 
 
-def rows(rounds, roles=("plant", "control")):
+def rows(rounds, labeler=label) -> list[dict]:
     out = []
     for d in rounds:
-        for lb, f in d["feats"].items():
+        for lb, f in sorted(d["feats"].items()):
             m = d["meta"][lb]
-            if m["role"] in roles:
-                out.append({"round": d["round_index"], "label": lb, "y": 1.0 if m["role"] == "plant" else 0.0,
-                            "role": m["role"], "family": m["family"], "slug": m["provider_slug"], "f": f})
+            lab = labeler(m)
+            if lab is None:
+                continue
+            out.append({"round": d["round_index"], "suite": d["suite"], "label": lb, "y": lab[0], "w": lab[1],
+                        "kind": _kind(m, lab[0]), "role": m["role"], "family": m["family"],
+                        "slug": m["provider_slug"], "quant": m["declared_quant"], "f": f})
     return out
 
 
@@ -185,21 +245,27 @@ def _solve(a: list[list[float]], b: list[float]) -> list[float]:
     return [m[i][n] / m[i][i] for i in range(n)]
 
 
-def fit(train: list[dict], lam: float) -> Coeffs:
-    names = list(F.FEATURES)
+def fit(train: list[dict], lam: float, names=None) -> Coeffs:
+    """L2-penalized weighted logistic regression on standardized features (Newton steps). Each
+    row's weight is its label weight divided by its round's suite count, so a round probed with
+    several suites counts as much as a single-suite round."""
+    names = list(names or F.FEATURES)
     neutral = {}
     for n in names:
-        vals = [r["f"][n] for r in train if r["role"] == "control" and r["f"][n] is not None]
+        vals = [r["f"][n] for r in train if r["kind"] == "control" and r["f"][n] is not None]
         neutral[n] = statistics.median(vals) if vals else 0.0
     X = [[r["f"][n] if r["f"][n] is not None else neutral[n] for n in names] for r in train]
     mean = [statistics.fmean(col) for col in zip(*X)]
     scale = [statistics.pstdev(col) or 1.0 for col in zip(*X)]
     Z = [[1.0] + [(x - mu) / sd for x, mu, sd in zip(row, mean, scale)] for row in X]
     y = [r["y"] for r in train]
-    w = [CONTROL_WEIGHT if r["role"] == "control" else 1.0 for r in train]
+    suites = {}
+    for r in train:
+        suites.setdefault(r["round"], set()).add(r["suite"])
+    w = [r["w"] / len(suites[r["round"]]) for r in train]
     sw = sum(w)
     beta = [0.0] * (len(names) + 1)
-    for _ in range(50):
+    for _ in range(60):
         p = [1 / (1 + math.exp(-max(-30, min(30, sum(b * z for b, z in zip(beta, zr)))))) for zr in Z]
         k = len(beta)
         grad = [sum(wi * (pi - yi) * zr[a] for wi, pi, yi, zr in zip(w, p, y, Z)) / sw + (lam * beta[a] if a else 0)
@@ -210,69 +276,115 @@ def fit(train: list[dict], lam: float) -> Coeffs:
         beta = [b - s for b, s in zip(beta, step)]
         if max(abs(s) for s in step) < 1e-9:
             break
-    return Coeffs(features=names, mean=mean, scale=scale, weights=beta[1:], bias=beta[0], neutral=neutral)
+    return Coeffs(version=COEFFS_VERSION, features=names, mean=mean, scale=scale, weights=beta[1:],
+                  bias=beta[0], neutral=neutral)
+
+
+def subnet_score(items: list[tuple[float, float, float]]) -> float:
+    """The subnet's per-round Brier skill (scoring.py) over (p, y, w) items, p rounded to 3 places."""
+    if not items:
+        return 0.0
+    s = 1 - sum(w * (round(p, 3) - y) ** 2 for p, y, w in items) / len(items)
+    s0 = 1 - sum(w * (0.5 - y) ** 2 for _, y, w in items) / len(items)
+    return max(0.0, (s - s0) / (1 - s0)) if 1 - s0 > 0 else 0.0
+
+
+def _rms(xs: list[float]) -> float | None:
+    return round(math.sqrt(statistics.fmean(x * x for x in xs)), 4) if xs else None
 
 
 def metrics(rs: list[dict], ps: list[float]) -> dict:
-    fams = sorted({r["family"] for r in rs if r["role"] == "plant"})
+    """Detection, false accusation, low-bit P, pooled Brier skill (vs p = 0.5), the subnet score
+    per (round, suite) over plants and controls (targets are never scored), and the spread across
+    suites of the same round: per-label SD of P and SD of the subnet score (RMS over groups)."""
+    fams = sorted({r["family"] for r in rs if r["kind"] == "plant"})
     det = {}
     for fam in fams:
-        idx = [i for i, r in enumerate(rs) if r["family"] == fam]
+        idx = [i for i, r in enumerate(rs) if r["kind"] == "plant" and r["family"] == fam]
         det[fam] = f"{sum(ps[i] >= FLAG_P for i in idx)}/{len(idx)}"
-    ctl = [i for i, r in enumerate(rs) if r["role"] == "control"]
-    wb = [(CONTROL_WEIGHT if r["role"] == "control" else 1.0) * (p - r["y"]) ** 2 for r, p in zip(rs, ps)]
+    ctl = [ps[i] for i, r in enumerate(rs) if r["kind"] == "control"]
+    low = [ps[i] for i, r in enumerate(rs) if r["kind"] == "low_bit"]
+    plants = [ps[i] for i, r in enumerate(rs) if r["kind"] == "plant"]
+    wb = statistics.fmean(r["w"] * (p - r["y"]) ** 2 for r, p in zip(rs, ps))
+    wb0 = statistics.fmean(r["w"] * (0.5 - r["y"]) ** 2 for r in rs)
+    per: dict[tuple, list] = {}
+    by_label: dict[tuple, list] = {}
+    for r, p in zip(rs, ps):
+        if r["kind"] != "low_bit":
+            per.setdefault((r["round"], r["suite"]), []).append((p, r["y"], r["w"]))
+        by_label.setdefault((r["round"], r["label"]), []).append(p)
+    scores = {k: subnet_score(v) for k, v in per.items()}
+    by_round: dict[int, list] = {}
+    for (rd, _), s in scores.items():
+        by_round.setdefault(rd, []).append(s)
     return {
         "n": len(rs),
         "detection_at_0.6": det,
-        "false_accusation_at_0.6": f"{sum(ps[i] >= FLAG_P for i in ctl)}/{len(ctl)}",
-        "controls_clean_at_0.3": f"{sum(ps[i] <= 0.3 for i in ctl)}/{len(ctl)}",
-        "brier": round(statistics.fmean((p - r["y"]) ** 2 for r, p in zip(rs, ps)), 4),
-        "weighted_brier": round(statistics.fmean(wb), 4),
-        "round_score": round(1 - statistics.fmean(wb), 4),
+        "plant_catch_at_0.6": f"{sum(p >= FLAG_P for p in plants)}/{len(plants)}",
+        "false_accusation_at_0.6": f"{sum(p >= FLAG_P for p in ctl)}/{len(ctl)}",
+        "controls_clean_at_0.3": f"{sum(p <= 0.3 for p in ctl)}/{len(ctl)}",
+        "low_bit_mean_p": round(statistics.fmean(low), 4) if low else None,
+        "low_bit_flagged": f"{sum(p >= FLAG_P for p in low)}/{len(low)}",
+        "weighted_brier": round(wb, 4),
+        "brier_skill": round(1 - wb / wb0, 4),
+        "subnet_score_mean": round(statistics.fmean(scores.values()), 4) if scores else None,
+        "subnet_score_min": round(min(scores.values()), 4) if scores else None,
+        "suite_sd_p": _rms([statistics.pstdev(v) for v in by_label.values() if len(v) > 1]),
+        "suite_sd_subnet_score": _rms([statistics.pstdev(v) for v in by_round.values() if len(v) > 1]),
     }
 
 
-def loro(data: list[dict], lam: float) -> list[float]:
+def loro(data: list[dict], lam: float, names=None, train: list[dict] | None = None) -> list[float]:
+    """Leave-one-round-out P for every row of `data` (every suite of the held-out round is held out
+    together). `train` (default: data) supplies the fitting rows, e.g. under another labelling."""
+    train = data if train is None else train
     ps = [0.0] * len(data)
     for rd in sorted({r["round"] for r in data}):
-        model = fit([r for r in data if r["round"] != rd], lam)
+        model = fit([r for r in train if r["round"] != rd], lam, names)
         for i, r in enumerate(data):
             if r["round"] == rd:
                 ps[i] = p_mutated(r["f"], model)
     return ps
 
 
-def refit() -> None:
-    rounds = load_rounds()
+def _choose_lambda(data: list[dict], names) -> tuple[float, dict]:
+    cv = {lam: metrics(data, loro(data, lam, names))["weighted_brier"] for lam in LAMBDAS}
+    return min(LAMBDAS, key=lambda x: (cv[x], -x)), cv
+
+
+def refit(args) -> None:
+    rounds = load_rounds(DATA)
     if not rounds:
         sys.exit(f"no calibration rounds in {DATA}")
     data = rows(rounds)
     multi = len({r["round"] for r in data}) > 1
     cv = {}
     if multi:
-        for lam in LAMBDAS:
-            cv[lam] = metrics(data, loro(data, lam))["weighted_brier"]
-        lam = min(LAMBDAS, key=lambda x: (cv[x], -x))
+        lam, cv = _choose_lambda(data, F.FEATURES)
     else:
         lam = 0.1
     model = fit(data, lam)
     ins = metrics(data, [p_mutated(r["f"], model) for r in data])
-    out = metrics(data, loro(data, lam)) if multi else None
-    report = {"rounds": len(rounds), "lambda": lam, "cv_weighted_brier_by_lambda": cv,
-              "in_sample": ins, "leave_one_round_out": out,
+    lp = loro(data, lam) if multi else [None] * len(data)
+    out = metrics(data, lp) if multi else None
+    report = {"rounds": len({d["round_index"] for d in rounds}), "suite_runs": len(rounds),
+              "lambda": lam, "cv_weighted_brier_by_lambda": cv, "in_sample": ins, "leave_one_round_out": out,
               "cost_usd": round(sum(d["cost_usd"] for d in rounds), 4)}
     COEFFS_PATH.write_text(json.dumps({**model.model_dump(), "fit": report}, indent=2) + "\n", "utf-8")
     print(json.dumps(report, indent=2))
+    if args.blind:  # printed only: the committed coeffs file must not name the withheld family
+        blind = load_rounds(Path(args.blind))
+        brows = rows(blind)
+        bm = metrics(brows, [p_mutated(r["f"], model) for r in brows])
+        print("withheld blind test:", json.dumps({"suite_runs": len(blind), **bm}, indent=2))
     print("weights:", {n: round(w, 3) for n, w in zip(model.features, model.weights)}, "bias", round(model.bias, 3))
-    print("\nper-endpoint (in-sample P | LORO P):")
-    lp = loro(data, lam) if multi else [None] * len(data)
-    for r, q in zip(data, lp):
-        p = p_mutated(r["f"], model)
-        fs = " ".join(f"{k}={'-' if v is None else round(v, 3)}" for k, v in r["f"].items())
-        print(f"  r{r['round']} {r['label']} {r['role']:7s} {r['family']!s:16s} {r['slug']:22s} "
-              f"P={p:.2f} cv={'-' if q is None else round(q, 2)} {fs}")
-    tg = rows(rounds, roles=("target",))
-    print("targets (not fitted):", ", ".join(f"{r['slug']}={p_mutated(r['f'], model):.2f}" for r in tg))
+    if args.verbose:
+        print("\nper-endpoint (in-sample P | LORO P):")
+        for r, q in zip(data, lp):
+            p = p_mutated(r["f"], model)
+            fs = " ".join(f"{k}={'-' if v is None else round(v, 3)}" for k, v in r["f"].items())
+            print(f"  r{r['round']}s{r['suite']} {r['label']} {r['kind']:7s} {r['family']!s:16s} {r['slug']:20s} "
+                  f"P={p:.2f} cv={'-' if q is None else round(q, 2)} {fs}")
     write_fixture(rounds)
 
 
@@ -285,23 +397,35 @@ def write_fixture(rounds: list[dict]) -> None:
             meta = {lb: {"role": m["role"], "family": m["family"]} for lb, m in d["meta"].items()}
             FIXTURE.write_text(json.dumps({"spec": d["spec"], "meta": meta, "responses": d["responses"]},
                                           separators=(",", ":"), ensure_ascii=False), "utf-8")
-            print(f"fixture: round {d['round_index']} -> {FIXTURE.name}")
+            print(f"fixture: round {d['round_index']} suite {d['suite']} -> {FIXTURE.name}")
             return
     print("fixture: no round has all of", FIXTURE_FAMILIES)
 
 
-def main() -> None:
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--start", type=int, default=0, help="first round index (append to saved rounds)")
     ap.add_argument("--seed", type=int, default=20261211)
     ap.add_argument("--budget", type=float, default=1.00)
+    ap.add_argument("--suites", type=int, default=1, help="suites (secrets) per round, all on one plan")
+    ap.add_argument("--out", default=str(DATA), help="where collected rounds are written")
+    ap.add_argument("--withheld", action="store_true",
+                    help="include the withheld families: a blind test set, refused inside calibration_data")
+    ap.add_argument("--collect-only", action="store_true", help="collect, do not refit")
     ap.add_argument("--refit", action="store_true", help="no network: refit the saved rounds")
-    args = ap.parse_args()
+    ap.add_argument("--blind", help="directory of withheld rounds to evaluate (never fitted)")
+    ap.add_argument("--verbose", action="store_true")
+    return ap
+
+
+def main() -> None:
+    args = parser().parse_args()
     if not args.refit:
         asyncio.run(collect(args))
-    refit()
-
+        if args.collect_only:
+            return
+    refit(args)
 
 if __name__ == "__main__":
     main()

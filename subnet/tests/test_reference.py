@@ -1,7 +1,7 @@
 """Reference detector. Detection tests replay a real recorded round (tests/fixtures/
 responses_round.json, captured by scripts/calibrate_reference.py): no network anywhere.
 
-That round is one of the 10 calibration rounds the coefficients were fitted on, so the fixture
+That round is one of the calibration rounds the coefficients were fitted on, so the fixture
 detection tests are in-sample regression tests (they pin behaviour), not evidence of
 generalisation; the leave-one-round-out numbers live in reference_coeffs.json."""
 
@@ -139,15 +139,92 @@ def test_choose_reference_is_majority_agreer():
     for lb, toks in (("ep-01", minor), ("ep-02", major), ("ep-03", major), ("ep-04", minor[:1])):
         res[lb] = [_res(toks, lp(toks)) for _ in ids]
     assert F.choose_reference(spec, res) == "ep-02"
+    assert F.rank_references(spec, res) == ["ep-02", "ep-03", "ep-01", "ep-04"]
+
+
+# --- v2: several references, tail logprobs ---------------------------------------------------------
+
+CLEAN_LP = [[("a", -0.05), ("b", -3.0), ("c", -4.0)], [("b", -0.05), ("a", -3.2), ("c", -4.1)],
+            [("c", -0.05), ("a", -3.1), ("b", -4.2)]]
+
+
+def _shift(lps, d):
+    """Same top-1 tokens, tail logprobs moved by d (what a lower-precision copy looks like)."""
+    return [[(t, lp if k == 0 else lp + d) for k, (t, lp) in enumerate(pos)] for pos in lps]
+
+
+def _round(spec, per_label):
+    return {lb: [_res(["a", "b", "c"], lps, text=spec.expect.get(p.id, "abc")) for p in spec.probes.probes]
+            for lb, lps in per_label.items()}
+
+
+def test_tail_diff_sees_tail_shifts_the_jeffreys_term_barely_weighs():
+    a = CLEAN_LP[0]
+    assert F.tail_diff(a, a) == 0.0
+    shifted = _shift([a], -1.5)[0]
+    assert F.tail_diff(a, shifted) == pytest.approx((0 + 1.5 + 1.5) / 3)
+    assert F.jeffreys(a, shifted) < 0.15  # tail mass is tiny: the divergence hardly moves
+    assert F.tail_diff([("a", -0.1)], [("b", -0.1)]) is None  # no shared token: no evidence
+    assert F.tail_diff([("a", math.nan)], [("a", -0.1)]) is None
+
+
+def test_reference_features_take_the_median_of_several_references():
+    """One off reference (it agrees on every token, so it ranks first) no longer drags every
+    clean label's divergence up: the reference-relative features are medians over N_REFS."""
+    spec = build_suite(b"s", 1)
+    labels = {f"ep-{i:02d}": CLEAN_LP for i in range(2, 8)}
+    labels["ep-01"] = _shift(CLEAN_LP, -2.0)  # first in the ranking on ties (smallest label)
+    feats = F.round_features(spec, _round(spec, labels))
+    assert F.rank_references(spec, F.usable(spec, _round(spec, labels)))[0] == "ep-01"
+    for lb in labels:
+        if lb != "ep-01":
+            assert feats[lb]["lp_tail"] == pytest.approx(math.log10(F.LOG_EPS)), lb
+            assert feats[lb]["lp_div"] == pytest.approx(math.log10(F.LOG_EPS)), lb
+    assert feats["ep-01"]["lp_tail"] > math.log10(F.LOG_EPS + 1.0)
+
+
+def test_a_label_is_never_its_own_reference():
+    spec = build_suite(b"s", 1)
+    labels = {"ep-01": _shift(CLEAN_LP, -2.0), "ep-02": CLEAN_LP, "ep-03": CLEAN_LP}
+    feats = F.round_features(spec, _round(spec, labels))
+    assert feats["ep-01"]["lp_tail"] > math.log10(F.LOG_EPS + 1.0)  # compared with ep-02, ep-03
+    assert F.references_for("ep-02", ["ep-01", "ep-02", "ep-03"]) == ["ep-01", "ep-03"]
+    assert len(F.references_for("ep-01", [f"ep-{i:02d}" for i in range(1, 20)])) == F.N_REFS
+
+
+@pytest.mark.parametrize("bad", [1000.0, math.inf, -math.inf, math.nan], ids=["positive", "+inf", "-inf", "nan"])
+def test_a_label_with_impossible_logprobs_is_never_a_reference(bad):
+    spec = build_suite(b"s", 1)
+    labels = {f"ep-{i:02d}": CLEAN_LP for i in range(1, 6)}
+    res = _round(spec, labels)
+    res["ep-01"] = [r.model_copy(update={"logprobs": [[(t, bad) for t, _ in pos] for pos in r.logprobs]})
+                    for r in res["ep-01"]]
+    assert "ep-01" not in F.rank_references(spec, res)
+
+
+def test_coeffs_are_versioned(tmp_path):
+    from quantsnare.miner.reference import COEFFS_VERSION
+    c = load_coeffs()
+    assert c.version == COEFFS_VERSION == 2
+    old = json.loads(Path(load_coeffs.__wrapped__.__defaults__[0]).read_text("utf-8"))
+    old.pop("version")  # a v1 file (no version key) is refused, even with matching features
+    p = tmp_path / "v1.json"
+    p.write_text(json.dumps(old), "utf-8")
+    with pytest.raises(ValueError, match="version"):
+        load_coeffs.__wrapped__(p)
+
+
+def test_repeat_div_is_retired():
+    """Temperature-0 repeats differ on several clean providers (batch nondeterminism): v2 drops
+    the feature; sampling is caught by off_argmax."""
+    assert "repeat_div" not in F.FEATURES
+    assert {"lp_div", "lp_div_max", "lp_tail", "text_div", "off_argmax", "needle_miss",
+            "canary_miss"} == set(F.FEATURES)
+    assert set(F.REFERENCE_FEATURES) == {"lp_div", "lp_div_max", "lp_tail", "text_div"}
 
 
 # --- detection on the recorded round ---------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known detection gap, not fudged: the fixture round has two system_prompt plants; river "
-    "scores 0.89 but primeintellect/flex ('Respond as a patient tutor would.') scores 0.46. "
-    "Calibration over 10 rounds: system_prompt detected 10/14 at P>=0.6 (LORO 10/14). See "
-    "task-7-report.md; strict, so it fails loudly once a recalibration fixes it."))
 def test_flags_system_prompt_fixture(rnd):
     spec, resp, meta = rnd
     p = _p(spec, resp)
@@ -244,11 +321,13 @@ def test_bad_logprob_values_are_clamped_or_dropped(bad):
 
 @pytest.mark.parametrize("bad", BAD, ids=["positive", "+inf", "-inf", "nan"])
 def test_one_malformed_endpoint_leaves_other_verdicts_intact(rnd, bad):
-    spec, resp, meta = rnd
+    spec, resp, _ = rnd
     before = _p(spec, resp)
     ok = F.usable(spec, resp.results)
-    ref = F.choose_reference(spec, ok)
-    lb = next(x for x in _labels(meta, role="control") if x in ok and x != ref)
+    # v2: every label's references come from the top N_REFS + 1 of the ranking; poison a label
+    # outside them (poisoning drops a label from the ranking, so a reference would be replaced)
+    pool = F.rank_references(spec, ok)[:F.N_REFS + 1]
+    lb = next(x for x in sorted(ok) if x not in pool)
     poisoned = [r.model_copy(update={"logprobs": [[(t, bad) for t, _ in pos] for pos in r.logprobs]})
                 for r in resp.results[lb]]
     results = dict(resp.results)

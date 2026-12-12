@@ -4,7 +4,17 @@ Every feature is "bigger = more suspicious". Logprob features return None when t
 need is missing (no logprobs, or no position where the logprobs are trustworthy); the combiner
 then substitutes a neutral value (see reference.py). With fewer than MIN_LABELS usable labels
 the reference choice is meaningless (2 disagreeing labels: who is the reference?), so the
-reference-relative features (lp_div, lp_div_max, text_div) are None, i.e. neutral, for all.
+reference-relative features (REFERENCE_FEATURES) are None, i.e. neutral, for all.
+
+References (v2). The miner cannot see which label is which provider, so "the reference" is a
+consensus: labels are ranked by how often their ref_lp tokens match the cross-endpoint
+per-position majority (rank_references), and each label is compared with the first N_REFS
+ranked labels other than itself. Every reference-relative feature is a median over those
+references, so one odd reference (a mutated or nondeterministic endpoint that happens to agree on
+tokens) moves no clean label's verdict. v1 used the single top label, and a different suite
+could crown a different, odd reference: the main source of verdict variance across suites.
+A label whose logprobs contain an impossible value (non-finite, or above 0) is never a
+reference.
 
 Returned logprobs are untrusted input. Finite values are clamped to [LP_FLOOR, 0] (a logprob
 above 0 is impossible; clamping keeps exp() bounded); non-finite entries (nan, +-inf) are
@@ -15,13 +25,14 @@ and that list is not an exact copy of the previous position's list. Some provide
 lists (one fp8 provider repeats the previous list for speculatively accepted tokens); those
 positions say nothing about the distribution and are skipped everywhere.
 
-The two divergence features are log10(1e-3 + x): raw divergences are heavy-tailed (clean ~0.01,
+The divergence features are log10(LOG_EPS + x): raw divergences are heavy-tailed (clean ~0.01,
 truncation ~10) and a linear combiner needs them on a log scale.
 """
 
 from __future__ import annotations
 
 import math
+import statistics
 from collections import Counter
 from typing import TYPE_CHECKING
 
@@ -31,20 +42,22 @@ if TYPE_CHECKING:
     from .reference import SuiteSpec
 
 FEATURES = (
-    "lp_div",  # log10(1e-3 + mean over probes of the mean divergence on aligned positions)
-    "lp_div_max",  # log10(1e-3 + max of the same per-probe values): catches per-call sibling dilution
-    "text_div",  # mean over probes of 1 - common-prefix(text, reference text) / shorter length
+    "lp_div",  # log10(eps + median over references of the mean per-probe divergence)
+    "lp_div_max",  # log10(eps + max over probes of the median-over-references divergence): per-call swaps
+    "lp_tail",  # log10(eps + median over references of the mean |logprob gap| of shared top-k tokens)
+    "text_div",  # median over references of the mean over probes of 1 - common-prefix / shorter length
     "off_argmax",  # share of valid positions whose token is not the endpoint's own top-1
-    "repeat_div",  # 1 - common-prefix / longer length between the two identical det_repeat calls
     "needle_miss",  # share of needle probes whose answer lacks the needle
     "canary_miss",  # share of canary probes whose answer lacks the canary code
 )
-LP_FEATURES = frozenset({"lp_div", "lp_div_max", "off_argmax"})
-REFERENCE_FEATURES = ("lp_div", "lp_div_max", "text_div")  # relative to the chosen reference
+LP_FEATURES = frozenset({"lp_div", "lp_div_max", "lp_tail", "off_argmax"})
+REFERENCE_FEATURES = ("lp_div", "lp_div_max", "lp_tail", "text_div")  # relative to the references
 MIN_LABELS = 3
+N_REFS = 5
 KINDS = ("canary_echo", "needle_first", "det_repeat", "ref_lp")
 LP_FLOOR = -30.0
 LOG_EPS = 1e-3
+LP_IMPOSSIBLE = 1e-3  # a returned logprob above this is malformed (a logprob is <= 0)
 
 Results = dict[str, list[ProbeResult]]
 
@@ -91,6 +104,18 @@ def jeffreys(a: list[tuple[str, float]], b: list[tuple[str, float]]) -> float:
     return total
 
 
+def tail_diff(a: list[tuple[str, float]], b: list[tuple[str, float]]) -> float | None:
+    """Mean |logprob gap| over the tokens both top-k lists hold. Unlike the divergence it weighs
+    the low-probability tail as much as the top token, and that is where lower precision shows:
+    rounding noise in the logits shifts every log-probability, not just the likely ones.
+    None when the lists share no token."""
+    da, db = _lp(a), _lp(b)
+    shared = sorted(da.keys() & db.keys())
+    if not shared:
+        return None
+    return sum(abs(da[t] - db[t]) for t in shared) / len(shared)
+
+
 def _common_prefix(a, b) -> int:
     n = 0
     for x, y in zip(a, b):
@@ -100,11 +125,22 @@ def _common_prefix(a, b) -> int:
     return n
 
 
-def probe_lp_div(e: ProbeResult, r: ProbeResult) -> float | None:
-    """Mean divergence over positions whose context is identical (token prefixes agree), valid
-    in both results. Position 0 always shares the context (the prompt)."""
+def _aligned(e: ProbeResult, r: ProbeResult) -> list[int]:
+    """Positions whose context is identical (token prefixes agree) and valid in both results.
+    Position 0 always shares the context (the prompt)."""
     lcp = _common_prefix(e.tokens, r.tokens)
-    vals = [jeffreys(e.logprobs[j], r.logprobs[j]) for j in range(lcp + 1) if _valid(e, j) and _valid(r, j)]
+    return [j for j in range(lcp + 1) if _valid(e, j) and _valid(r, j)]
+
+
+def probe_lp_div(e: ProbeResult, r: ProbeResult) -> float | None:
+    """Mean divergence over aligned positions (see _aligned)."""
+    vals = [jeffreys(e.logprobs[j], r.logprobs[j]) for j in _aligned(e, r)]
+    return sum(vals) / len(vals) if vals else None
+
+
+def probe_lp_tail(e: ProbeResult, r: ProbeResult) -> float | None:
+    """Mean tail_diff over aligned positions."""
+    vals = [d for d in (tail_diff(e.logprobs[j], r.logprobs[j]) for j in _aligned(e, r)) if d is not None]
     return sum(vals) / len(vals) if vals else None
 
 
@@ -128,15 +164,27 @@ def off_argmax(results: list[ProbeResult]) -> float | None:
     return off / valid if valid else None
 
 
-def choose_reference(spec: SuiteSpec, results: Results) -> str:
-    """The label whose ref_lp tokens best agree with the cross-endpoint per-position majority.
-    At temperature 0 the generated token is the endpoint's top-1 choice; it is used instead of
-    the argmax of the returned list because some providers return stale lists. Candidates must
-    have logprobs on every ref_lp probe when any label does. Ties go to the smallest label."""
+def _impossible(results: list[ProbeResult]) -> bool:
+    for r in results:
+        for pos in r.logprobs:
+            for _, lp in pos:
+                lp = float(lp)
+                if not math.isfinite(lp) or lp > LP_IMPOSSIBLE:
+                    return True
+    return False
+
+
+def rank_references(spec: SuiteSpec, results: Results) -> list[str]:
+    """Reference candidates, best first: by how many ref_lp tokens agree with the cross-endpoint
+    per-position majority. At temperature 0 the generated token is the endpoint's top-1 choice;
+    it is used instead of the argmax of the returned list because some providers return stale
+    lists. Candidates must have logprobs on every ref_lp probe when any label does, and never
+    carry an impossible logprob. Ties go to the smallest label."""
     labels = sorted(results)
     idx = [i for i, p in enumerate(spec.probes.probes) if kind(p.id) == "ref_lp"]
-    with_lp = [lb for lb in labels if all(results[lb][i].logprobs for i in idx)]
-    cands = with_lp or labels
+    sane = [lb for lb in labels if not _impossible(results[lb])]
+    with_lp = [lb for lb in sane if all(results[lb][i].logprobs for i in idx)]
+    cands = with_lp or sane
     score = dict.fromkeys(labels, 0)
     for i in idx:
         width = max((len(results[lb][i].tokens) for lb in labels), default=0)
@@ -147,31 +195,55 @@ def choose_reference(spec: SuiteSpec, results: Results) -> str:
             for lb in labels:
                 if j < len(results[lb][i].tokens) and results[lb][i].tokens[j] == winner:
                     score[lb] += 1
-    return max(cands, key=lambda lb: score[lb])  # max keeps the first (smallest) on ties
+    return sorted(cands, key=lambda lb: (-score[lb], lb))
+
+
+def choose_reference(spec: SuiteSpec, results: Results) -> str:
+    """The single best-ranked reference (v1's reference; kept for callers and tests)."""
+    ranked = rank_references(spec, results)
+    return ranked[0] if ranked else min(results)
+
+
+def references_for(label: str, ranked: list[str]) -> list[str]:
+    """The first N_REFS ranked labels other than `label`: a label is never its own reference."""
+    return [lb for lb in ranked if lb != label][:N_REFS]
 
 
 def _mean(xs: list[float]) -> float | None:
     return sum(xs) / len(xs) if xs else None
 
 
-def label_features(spec: SuiteSpec, res: list[ProbeResult], ref: list[ProbeResult]) -> dict[str, float | None]:
+def _median(xs: list[float]) -> float | None:
+    return statistics.median(xs) if xs else None
+
+
+def _log(x: float | None) -> float | None:
+    return None if x is None else math.log10(LOG_EPS + x)
+
+
+def reference_features(res: list[ProbeResult], refs: list[list[ProbeResult]]) -> dict[str, float | None]:
+    """The REFERENCE_FEATURES of one label against its references (medians over references)."""
+    if not refs:
+        return dict.fromkeys(REFERENCE_FEATURES)
+    n = len(res)
+    div = [[probe_lp_div(res[i], ref[i]) for i in range(n)] for ref in refs]  # [ref][probe]
+    tail = [[probe_lp_tail(res[i], ref[i]) for i in range(n)] for ref in refs]
+    per_probe = [_median([d[i] for d in div if d[i] is not None]) for i in range(n)]
+    return {
+        "lp_div": _log(_median([m for m in (_mean([x for x in d if x is not None]) for d in div) if m is not None])),
+        "lp_div_max": _log(max((x for x in per_probe if x is not None), default=None)),
+        "lp_tail": _log(_median([m for m in (_mean([x for x in t if x is not None]) for t in tail) if m is not None])),
+        "text_div": _median([_mean([text_div(e.text, r.text) for e, r in zip(res, ref)]) or 0.0 for ref in refs]),
+    }
+
+
+def label_features(spec: SuiteSpec, res: list[ProbeResult], refs: list[list[ProbeResult]]) -> dict[str, float | None]:
     probes = spec.probes.probes
-    divs = [d for d in (probe_lp_div(e, r) for e, r in zip(res, ref)) if d is not None]
-    det = [res[i].text for i, p in enumerate(probes) if kind(p.id) == "det_repeat"]
     needles = [spec.expect[p.id] not in res[i].text for i, p in enumerate(probes) if kind(p.id) == "needle_first"]
     canaries = [spec.expect[p.id] not in res[i].text for i, p in enumerate(probes) if kind(p.id) == "canary_echo"]
-    if len(det) >= 2:
-        a, b = det[0], det[1]
-        longest = max(len(a), len(b))
-        repeat = 1.0 - _common_prefix(a, b) / longest if longest else 0.0
-    else:
-        repeat = 0.0
     return {
-        "lp_div": math.log10(LOG_EPS + sum(divs) / len(divs)) if divs else None,
-        "lp_div_max": math.log10(LOG_EPS + max(divs)) if divs else None,
-        "text_div": _mean([text_div(e.text, r.text) for e, r in zip(res, ref)]) or 0.0,
+        **reference_features(res, refs),
         "off_argmax": off_argmax(res),
-        "repeat_div": repeat,
         "needle_miss": _mean([float(x) for x in needles]) or 0.0,
         "canary_miss": _mean([float(x) for x in canaries]) or 0.0,
     }
@@ -191,9 +263,6 @@ def round_features(spec: SuiteSpec, results: dict[str, list]) -> dict[str, dict[
     ok = usable(spec, results)
     if not ok:
         return {}
-    ref = ok[choose_reference(spec, ok)]
-    feats = {lb: label_features(spec, rs, ref) for lb, rs in ok.items()}
-    if len(ok) < MIN_LABELS:
-        for f in feats.values():
-            f.update(dict.fromkeys(REFERENCE_FEATURES))
-    return feats
+    few = len(ok) < MIN_LABELS
+    ranked = [] if few else rank_references(spec, ok)
+    return {lb: label_features(spec, rs, [ok[x] for x in references_for(lb, ranked)]) for lb, rs in ok.items()}

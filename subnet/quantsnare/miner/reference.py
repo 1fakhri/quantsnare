@@ -6,17 +6,23 @@ instance secret and the round id; ids are stable so results map back by position
                   (a hidden system prompt shifts or replaces the echo; truncation cuts the order)
   needle_first    ~3.4k chars of filler with a random access code in the first 15%; asks for it
                   (context truncation drops it)
-  det_repeat_a/b  the same open-ended prompt twice at temperature 0 (sampling makes them differ)
-  ref_lp_1..3     short open completions, compared token by token with the reference endpoint
+  det_repeat_a/b  the same open-ended prompt twice at temperature 0 (two more open completions
+                  for the logprob and text features; v2 no longer compares the two with each
+                  other: several clean providers are nondeterministic at temperature 0)
+  ref_lp_1..3     short open completions, compared token by token with the reference endpoints
                   (sibling swap/dilution, hidden prompts and precision loss shift the logprobs)
   +1 extra        canary_echo_2 or needle_first_2, chosen per round
+Every probe's logprobs feed the reference-relative features (see features.py): each label is
+compared with the N_REFS best-agreeing other labels and every such feature is a median over them.
 
 P(mutated) = logistic(bias + sum_k w_k * (x_k - mean_k) / scale_k) over features.FEATURES, with
-coefficients fitted by scripts/calibrate_reference.py into reference_coeffs.json. A logprob
-feature that cannot be computed (no logprobs; or, for the reference-relative features, fewer than
-3 usable labels) takes its `neutral` value: the median of that feature over clean calibration
-controls, i.e. the check reads as "a typical clean endpoint" and never accuses on its own.
-verdicts() is a pure function of the stored suite and the responses.
+coefficients fitted by scripts/calibrate_reference.py into reference_coeffs.json (format version
+COEFFS_VERSION; v2 added the top-level "version" key). "Mutated" follows the B2 ruling: serving
+below the model's reference grade, so a declared fp4 endpoint counts as degraded in calibration.
+A logprob feature that cannot be computed (no logprobs; or, for the reference-relative features,
+fewer than 3 usable labels) takes its `neutral` value: the median of that feature over clean
+calibration controls, i.e. the check reads as "a typical clean endpoint" and never accuses on
+its own. verdicts() is a pure function of the stored suite and the responses.
 
 The suite secret must survive restarts and be shared by every worker answering /responses: a
 different secret rebuilds a different suite and every canary/needle code would mismatch. Load
@@ -45,6 +51,7 @@ from . import features as F
 
 FLAG_P = 0.6
 COEFFS_PATH = Path(__file__).with_name("reference_coeffs.json")
+COEFFS_VERSION = 2  # v1 files have no "version" key (single reference, repeat_div)
 MAX_REMEMBERED = 64
 SECRET_BYTES = 32
 MISMATCH_SHARE = 0.8
@@ -140,6 +147,7 @@ def build_suite(seed: bytes, round_id: int) -> SuiteSpec:
 
 
 class Coeffs(BaseModel):
+    version: int = 1  # absent in v1 files
     features: list[str]
     mean: list[float]
     scale: list[float]
@@ -151,6 +159,9 @@ class Coeffs(BaseModel):
 @lru_cache(maxsize=1)
 def load_coeffs(path: Path = COEFFS_PATH) -> Coeffs:
     c = Coeffs.model_validate(json.loads(path.read_text("utf-8")))
+    if c.version != COEFFS_VERSION:
+        raise ValueError(f"reference_coeffs.json is format version {c.version}, this code reads "
+                         f"{COEFFS_VERSION}; re-run calibration")
     if list(c.features) != list(F.FEATURES):
         raise ValueError("reference_coeffs.json does not match features.FEATURES; re-run calibration")
     return c
