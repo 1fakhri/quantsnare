@@ -23,13 +23,18 @@ occurrence index within the asking miner's suite. Identical probes from differen
 (the cheap adversaries, the Sybils) run once per endpoint and share the result; a probe a
 suite repeats on purpose (the reference's det_repeat pair) still runs twice.
 
-Spend cap (security review L-1), per probe set: QS_ROUND_SPEND_CAP_USD (default $0.15) is split
-equally over the round's unique probe sets (identical suites, e.g. Sybil copies, are one set).
-A set that spends its share loses only its own remaining probes: its miners get Unavailable for
-them and their verdicts are scored as given. Spend never makes an endpoint unavailable, so no
-miner can knock endpoints out of scoring for the others. The round total stays a hard ceiling.
-The round document carries spend_capped_sets: <count> when any set lost calls. Each round
-starts again from $0.
+Spend cap (security review L-1): each unique probe set (identical suites, e.g. Sybil copies, are
+one set) has a fixed budget, QS_SET_SPEND_CAP_USD (default $0.02). Every call reserves its worst
+case (worst_case_usd) against an asking set's budget before it is sent and settles to the
+measured cost after, so a set never overshoots; a call that fits no asking set's budget is
+refused, and its miners get Unavailable for it (verdicts scored as given: missing p = 0.5). No
+call is refused because of another set's spend, and refused calls never make an endpoint
+unavailable. At most floor(QS_ROUND_SPEND_CAP_USD / QS_SET_SPEND_CAP_USD) sets are probed per
+round, picked uniformly at random (self.rng) when there are more; miners whose set was not
+picked are not scored that round (no score, EMA untouched, `unprobed: true` in the document).
+So the round total never passes QS_ROUND_SPEND_CAP_USD (logged as an error if it ever did).
+The round document records spend = {per_set_cap, round_cap, sets_total, sets_probed,
+sets_refused_calls}. Each round starts again from $0.
 
 A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
 run_forever from starting new rounds (the process stays alive). Any other per-miner or
@@ -110,7 +115,29 @@ class RoundOutcome:
     unavailable: set[str] = field(default_factory=set)
     verdicts: dict[str, Verdicts | None] = field(default_factory=dict)
     kinds: dict[str, str] = field(default_factory=dict)  # miner hotkey -> kind
-    spend_capped_sets: int = 0  # probe sets that lost calls to their spend share
+    # {per_set_cap, round_cap, sets_total, sets_probed, sets_refused_calls}
+    spend: dict[str, float | int] = field(default_factory=dict)
+    unprobed: set[str] = field(default_factory=set)  # miners whose probe set was not picked
+
+
+class SpendRefused(Exception):
+    """A call's reservation fits no asking probe set's remaining budget; it is never sent."""
+
+
+def prompt_token_bound(messages: list[dict]) -> int:
+    """An upper bound on prompt tokens: byte-level BPE (Qwen) never makes more tokens than
+    UTF-8 bytes, plus 8 tokens of chat template per message and 8 for the reply header."""
+    return sum(len(str(m.get("content", "")).encode("utf-8")) + 8 for m in messages) + 8
+
+
+def worst_case_usd(messages: list[dict], max_tokens: int,
+                   listed: tuple[float, float] | None, fallback_per_token: float) -> float:
+    """max_tokens x completion price + prompt token bound x prompt price, at the endpoint's
+    OpenRouter price (USD per token) when the registry lists it, else at the fallback."""
+    p_in, p_out = listed or (0.0, 0.0)
+    p_in = p_in if p_in > 0 else fallback_per_token
+    p_out = p_out if p_out > 0 else fallback_per_token
+    return max_tokens * p_out + prompt_token_bound(messages) * p_in
 
 
 async def _default_opener(sealed_hex: str, deadline_s: float) -> bytes:
@@ -321,53 +348,67 @@ class Validator:
         probe_sets: list[list[ProbeKey]] | None = None,
     ) -> tuple[dict[tuple[str, ProbeKey], ProbeResult | Unavailable], float,
                set[tuple[str, ProbeKey]], int]:
-        """(results, measured spend in USD, calls dropped for spend, probe sets that lost calls).
+        """(results, measured spend in USD, calls refused for spend, sets with a refused call).
 
-        Spend cap per probe set: each unique probe set (miners with identical suites, e.g.
-        Sybil copies, are one set) gets round_spend_cap_usd / len(probe_sets). A call's measured
-        cost is split equally over the sets that asked for that probe. A call is dropped (its
-        result is Unavailable, it is never sent) when every set asking for it has spent its
-        share, or when the round as a whole reached the cap (a hard ceiling the shares keep
-        out of reach, short of in-flight overshoot). Dropped calls never make an endpoint
-        unavailable: the caller leaves them out of the unavailable share.
+        Spend cap (security review L-1): each probe set has a fixed budget, set_spend_cap_usd.
+        Before every provider call its worst case (worst_case_usd) is reserved against the
+        budget of one set that asked for the probe (the one with the most budget left); if no
+        asking set can cover it the call is refused and never sent. After the call the
+        reservation is settled to the measured cost. So a set never passes its budget (as long
+        as OpenRouter charges no more than its listed prices), and a call is never refused
+        because of another set's spend. Refused calls reach the miners as Unavailable and never
+        count toward an endpoint's unavailable share.
 
         Dispatch order: probe-major within each set (one probe on every endpoint before the
-        next probe), round-robin across sets, so a set running out of budget loses its last
-        probes on all endpoints rather than whole endpoints. Calls in flight when a share or
-        the cap is reached still finish (at most OPENROUTER_CONCURRENCY - 1 extra calls)."""
+        next probe), round-robin across sets, so a set that runs out loses its last probes on
+        every endpoint, never whole endpoints."""
         prices = {p.slug: (p.price_in, p.price_out) for p in registry}
         fams = {f.name: f for f in self.families}
         sem = asyncio.Semaphore(OPENROUTER_CONCURRENCY)
         key = self.settings.openrouter_api_key or ""
-        cap = self.settings.round_spend_cap_usd
+        budget = self.settings.set_spend_cap_usd
+        fallback = self.settings.fallback_price_per_1k_usd / 1000
         sets = probe_sets if probe_sets is not None else [list(unique)]
-        share = cap / len(sets) if sets else cap
         askers: dict[ProbeKey, list[int]] = {}
         for i, pks in enumerate(sets):
             for pk in dict.fromkeys(pks):
                 askers.setdefault(pk, []).append(i)
-        spent = [0.0] * len(sets)
+        held = [0.0] * len(sets)  # settled spend + outstanding reservations, per set
         cost = 0.0
-        dropped: set[tuple[str, ProbeKey]] = set()
-        capped_sets: set[int] = set()
+        refused: set[tuple[str, ProbeKey]] = set()
+        refused_sets: set[int] = set()
 
-        async def chat_fn(slug, model, messages, *, max_tokens, temperature=0, top_p=None,
-                          extra=None) -> ChatResult:
-            return await self.router.chat(
-                slug, model, messages, max_tokens=max_tokens, temperature=temperature,
-                top_p=top_p, extra=extra, api_key=key,
-                prices=prices.get(slug) if model == plan.model else None,
-            )
+        def bound_chat(who: list[int]):
+            async def chat_fn(slug, model, messages, *, max_tokens, temperature=0, top_p=None,
+                              extra=None) -> ChatResult:
+                nonlocal cost
+                listed = prices.get(slug) if model == plan.model else None
+                need = worst_case_usd(messages, max_tokens, listed, fallback)
+                can = [i for i in who if held[i] + need <= budget]
+                if not can:
+                    raise SpendRefused(need)
+                payer = max(can, key=lambda i: budget - held[i])
+                held[payer] += need  # reserved before sending: in-flight calls never overshoot
+                try:
+                    res = await self.router.chat(
+                        slug, model, messages, max_tokens=max_tokens, temperature=temperature,
+                        top_p=top_p, extra=extra, api_key=key, prices=listed)
+                except BaseException:
+                    held[payer] -= need  # a failed call has no measured cost
+                    raise
+                held[payer] += res.cost_usd - need  # settle to the measured cost
+                cost += res.cost_usd
+                if res.cost_usd > need:
+                    log.warning("call to %s cost $%.6f, above its $%.6f reservation", slug,
+                                res.cost_usd, need)
+                return res
+            return chat_fn
 
         async def one(ep, pk: ProbeKey):
-            nonlocal cost
             messages, max_tokens = unique[pk]
+            who = askers.get(pk) or list(range(len(sets)))
+            chat_fn = bound_chat(who)
             async with sem:
-                who = askers.get(pk, [])
-                if cost >= cap or (who and all(spent[i] >= share for i in who)):
-                    dropped.add((ep.label, pk))  # L-1: over budget; never sent
-                    capped_sets.update(who)
-                    return Unavailable()
                 try:
                     if ep.role == "plant":
                         res = await fams[ep.family].call(chat_fn, ep.provider_slug, plan.model,
@@ -376,6 +417,10 @@ class Validator:
                     else:
                         res = await chat_fn(ep.provider_slug, plan.model, messages,
                                             max_tokens=max_tokens, temperature=0)
+                except SpendRefused:
+                    refused.add((ep.label, pk))  # the asking sets' own budgets; never sent
+                    refused_sets.update(who)
+                    return Unavailable()
                 except (EndpointUnavailable, RateLimited) as exc:
                     log.info("%s unavailable for one probe (%s)", ep.label, type(exc).__name__)
                     return Unavailable()
@@ -384,9 +429,6 @@ class Validator:
                 except Exception as exc:
                     log.warning("%s probe failed (%s)", ep.label, _brief(exc))
                     return Unavailable()
-                cost += res.cost_usd  # inside the semaphore: the next call sees it
-                for i in who:
-                    spent[i] += res.cost_usd / len(who)
             if res.status != "ok":
                 return Unavailable()
             return ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
@@ -430,11 +472,14 @@ class Validator:
                         self.probe_budget_s, len(pending))
         for t in pending:
             results[tasks[t]] = Unavailable()
-        if dropped:
-            log.warning("spend cap: %d of %d probe sets over their $%.4f share ($%.4f measured "
-                        "of the $%.4f round cap); %d calls not sent", len(capped_sets), len(sets),
-                        share, cost, cap, len(dropped))
-        return results, cost, dropped, len(capped_sets)
+        if refused:
+            log.warning("spend cap: %d of %d probe sets hit their $%.4f budget; %d calls not "
+                        "sent ($%.4f measured)", len(refused_sets), len(sets), budget,
+                        len(refused), cost)
+        if cost > self.settings.round_spend_cap_usd:  # guard only: the set bound prevents it
+            log.error("round spend $%.4f passed the $%.4f round cap", cost,
+                      self.settings.round_spend_cap_usd)
+        return results, cost, refused, len(refused_sets)
 
     # ---- the round --------------------------------------------------------------------
 
@@ -500,33 +545,46 @@ class Validator:
         suites = await asyncio.gather(*(self._get_suite(n, round_id, reveal_round)
                                         for n in miners))
         asked = {n.hotkey: (n, s) for n, s in zip(miners, suites, strict=True) if s is not None}
+        keys_of = {hk: probe_keys(suite) for hk, (_n, suite) in asked.items()}
+
+        # Probe sets: identical suites (Sybil copies) are one set with one budget. At most
+        # max_probed_sets are probed, picked uniformly at random when there are more; the
+        # miners of the others are not scored this round (no score, EMA untouched).
+        all_sets = list(dict.fromkeys(tuple(keys) for keys in keys_of.values()))
+        picked = set(all_sets)
+        if len(all_sets) > self.settings.max_probed_sets:
+            picked = set(self.rng.sample(all_sets, self.settings.max_probed_sets))
+        unprobed = {hk for hk, keys in keys_of.items() if tuple(keys) not in picked}
+        if unprobed:
+            log.warning("round %d: %d probe sets, only %d probed; %d miners not scored this round",
+                        round_id, len(all_sets), len(picked), len(unprobed))
+        probed = {hk: v for hk, v in asked.items() if hk not in unprobed}
         unique: dict[ProbeKey, tuple] = {}
-        keys_of: dict[str, list[ProbeKey]] = {}
-        for hk, (_n, suite) in asked.items():
-            keys_of[hk] = probe_keys(suite)
+        for hk, (_n, suite) in probed.items():
             for pk, probe in zip(keys_of[hk], suite.probes, strict=True):
                 unique.setdefault(pk, ([m.model_dump() for m in probe.messages], probe.max_tokens))
-
-        # one spend share per unique probe set: identical suites (Sybil copies) share one
-        probe_sets = list({tuple(keys): list(keys) for keys in keys_of.values()}.values())
-        results, cost, dropped, spend_capped_sets = await self._run_probes(
+        probe_sets = [list(keys) for keys in all_sets if keys in picked]
+        results, cost, refused, refused_sets = await self._run_probes(
             plan, registry, unique, probe_sets)
+        spend = {"per_set_cap": self.settings.set_spend_cap_usd,
+                 "round_cap": self.settings.round_spend_cap_usd, "sets_total": len(all_sets),
+                 "sets_probed": len(probe_sets), "sets_refused_calls": refused_sets}
         unavailable = set()
         for lb in [e.label for e in plan.endpoints]:
-            # calls dropped for spend never count: spend never makes an endpoint unavailable
-            mine = [r for call, r in results.items() if call[0] == lb and call not in dropped]
+            # calls refused for spend never count: spend never makes an endpoint unavailable
+            mine = [r for call, r in results.items() if call[0] == lb and call not in refused]
             if mine and sum(isinstance(r, Unavailable) for r in mine) >= UNAVAILABLE_SHARE * len(mine):
                 unavailable.add(lb)
         log.info("round %d: %d unique probes, %d calls, $%.4f, unavailable %s", round_id,
                  len(unique), len(results), cost, sorted(unavailable))
 
         async def respond(hk):
-            n, _suite = asked[hk]
+            n, _suite = probed[hk]
             er = EndpointResponses(round_id=round_id, reveal_round=reveal_round, results={
                 e.label: [results[(e.label, pk)] for pk in keys_of[hk]] for e in plan.endpoints})
             return hk, await self._get_sealed(n, er)
 
-        sealed = {hk: s for hk, s in await asyncio.gather(*(respond(hk) for hk in asked))
+        sealed = {hk: s for hk, s in await asyncio.gather(*(respond(hk) for hk in probed))
                   if s is not None}
         await self._publish("sealed hashes", self.store.record_sealed(
             {hk: hashlib.sha256(bytes.fromhex(s)).hexdigest() for hk, s in sealed.items()}))
@@ -535,11 +593,14 @@ class Validator:
         deadline += OPEN_GRACE_S
         opened = await asyncio.gather(*(self._open(hk, s, round_id, deadline)
                                         for hk, s in sealed.items()))
-        verdicts: dict[str, Verdicts | None] = {hk: None for hk in meta}
+        # unprobed miners are left out of scoring entirely (not zeroed)
+        verdicts: dict[str, Verdicts | None] = {hk: None for hk in meta if hk not in unprobed}
         verdicts.update(zip(sealed, opened, strict=True))
 
         scores = scoring.round_scores(plan, verdicts, unavailable)
-        ema = scoring.ema(self.state.ema, scores)
+        ema = scoring.ema({hk: v for hk, v in self.state.ema.items() if hk not in unprobed},
+                          scores)
+        ema.update({hk: v for hk, v in self.state.ema.items() if hk in unprobed})  # untouched
         self.state.ema = {hk: v for hk, v in ema.items() if hk in meta}
         self.state.save()
         uid_of = {hk: uid for hk, (uid, _k) in meta.items()}
@@ -557,7 +618,7 @@ class Validator:
         await self._publish("reveal", self.store.reveal_round(
             plan, scores, verdicts, real, head, cost, signed, unavailable=unavailable,
             miners=meta, ema=self.state.ema, weights=weights if weights_set else {},
-            spend_capped_sets=spend_capped_sets))
+            spend=spend, unprobed=unprobed))
         if head is None:
             log.warning("round %d revealed with no valid verdicts (none opened), $%.4f",
                         round_id, cost)
@@ -566,8 +627,7 @@ class Validator:
                      round_id, head.caught_pct, head.false_accusation_pct, cost)
         return RoundOutcome(round_id, "revealed", reveal_round, digest, scores, dict(self.state.ema),
                             weights, weights_set, head, cost, unavailable, verdicts,
-                            {hk: kind for hk, (_uid, kind) in meta.items()},
-                            spend_capped_sets)
+                            {hk: kind for hk, (_uid, kind) in meta.items()}, spend, unprobed)
 
     async def _refresh_registered(self, netuid: int) -> None:
         """Re-read the metagraph for the reveal-time index (best effort: on failure the

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -54,10 +55,16 @@ class Settings(BaseSettings):
     # verify: where the public documents are read (unset = SITE_DATA_URL, the site proxy)
     verify_base_url: str | None = Field(None, validation_alias=_env("QS_VERIFY_BASE_URL"))
     round_seconds: int = Field(7200, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
-    # validator: OpenRouter USD per round, split equally over the unique probe sets; a set over
-    # its share loses only its own remaining probes (endpoints stay available); hard ceiling
+    # validator spend cap (security review L-1). Each unique probe set (identical suites are one
+    # set) gets a fixed OpenRouter budget; at most floor(round / set) sets are probed per round,
+    # picked at random when there are more, so the round total never passes the round cap.
     round_spend_cap_usd: float = Field(
         0.15, gt=0, validation_alias=_env("QS_ROUND_SPEND_CAP_USD"))
+    set_spend_cap_usd: float = Field(0.02, gt=0, validation_alias=_env("QS_SET_SPEND_CAP_USD"))
+    # USD per 1k tokens reserved for a call whose endpoint has no price in the registry (sibling
+    # model calls, unpriced endpoints): above every price OpenRouter lists for these models
+    fallback_price_per_1k_usd: float = Field(
+        0.004, gt=0, validation_alias=_env("QS_FALLBACK_PRICE_PER_1K_USD"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
     # miners: callers need validator_permit and at least this much stake (alpha)
@@ -91,7 +98,14 @@ class Settings(BaseSettings):
     def _copier_default(self) -> Settings:
         if not self.copier_source_url:
             self.copier_source_url = self.blob_base_url
+        if self.set_spend_cap_usd > self.round_spend_cap_usd:
+            raise ValueError("QS_SET_SPEND_CAP_USD must not exceed QS_ROUND_SPEND_CAP_USD")
         return self
+
+    @property
+    def max_probed_sets(self) -> int:
+        """floor(round cap / set cap), with a tolerance so 0.06 / 0.03 is 2, not 1."""
+        return math.floor(self.round_spend_cap_usd / self.set_spend_cap_usd + 1e-9)
 
 
 def _example_values() -> set[str]:

@@ -125,6 +125,15 @@ export const PlanSchema = z.looseObject({
   nonce_hex: z.string(),
 });
 
+/** Validator spend cap per round (security review L-1): a fixed budget per unique probe set. */
+const SpendSchema = z.object({
+  per_set_cap: z.number().nonnegative(),
+  round_cap: z.number().nonnegative(),
+  sets_total: z.number().int().nonnegative(),
+  sets_probed: z.number().int().nonnegative(),
+  sets_refused_calls: z.number().int().nonnegative(),
+});
+
 const MinerSchema = z.object({
   hotkey: z.string(),
   uid: z.number().int().nonnegative(),
@@ -135,6 +144,8 @@ const MinerSchema = z.object({
   ema: z.number().nonnegative().optional(),
   /** The normalized weight set this round, 0 when weights were skipped (Task 14; optional likewise). */
   weight: z.number().nonnegative().optional(),
+  /** The miner's probe set was not picked this round: not scored (score 0 here), EMA untouched. */
+  unprobed: z.literal(true).optional(),
 });
 
 const RevealedRoundSchema = z.object({
@@ -153,6 +164,8 @@ const RevealedRoundSchema = z.object({
   headline: HeadlineSchema.nullable(),
   no_valid_verdicts: z.literal(true).optional(),
   cost_usd: z.number().nonnegative(),
+  /** Spend cap accounting (absent on rounds written before it). */
+  spend: SpendSchema.optional(),
 });
 
 export const RoundSchema = z.discriminatedUnion("status", [

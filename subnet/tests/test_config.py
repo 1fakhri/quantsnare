@@ -138,3 +138,20 @@ def test_round_spend_cap_setting(monkeypatch):
     monkeypatch.setenv("QS_ROUND_SPEND_CAP_USD", "0")
     with pytest.raises(ValueError):
         Settings()
+
+
+def test_set_spend_cap_settings(monkeypatch):
+    for k in ("QS_ROUND_SPEND_CAP_USD", "QS_SET_SPEND_CAP_USD", "QS_FALLBACK_PRICE_PER_1K_USD"):
+        monkeypatch.delenv(k, raising=False)
+    s = Settings()
+    assert s.set_spend_cap_usd == 0.02
+    assert s.fallback_price_per_1k_usd == 0.004  # above every listed price ($3.2/M)
+    assert s.max_probed_sets == 7  # floor(0.15 / 0.02)
+    monkeypatch.setenv("QS_SET_SPEND_CAP_USD", "0.05")
+    assert Settings().max_probed_sets == 3
+    monkeypatch.setenv("QS_SET_SPEND_CAP_USD", "0.03")
+    monkeypatch.setenv("QS_ROUND_SPEND_CAP_USD", "0.06")
+    assert Settings().max_probed_sets == 2  # 0.06 / 0.03 must not floor to 1
+    monkeypatch.setenv("QS_SET_SPEND_CAP_USD", "0.2")
+    with pytest.raises(ValueError, match="QS_SET_SPEND_CAP_USD"):
+        Settings()

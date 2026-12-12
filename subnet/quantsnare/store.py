@@ -26,10 +26,11 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
   rounds/<id>.json      written only at reveal: PRE_REVEAL_KEYS + the full reveal
                         (plan, plan_canonical = the exact canonical_json(plan) string whose
                         sha256 is plan_hash, unavailable, miners, real_target_verdicts,
-                        headline, cost_usd; spend_capped_sets: <count> when probe sets lost
-                        calls to their spend share). miners[] = {hotkey, uid, kind, verdicts, score,
+                        headline, cost_usd, spend = {per_set_cap, round_cap, sets_total,
+                        sets_probed, sets_refused_calls}). miners[] = {hotkey, uid, kind, verdicts, score,
                         ema (EMA after this round), weight (normalized weight set this round,
-                        0 when weights were skipped)}
+                        0 when weights were skipped), unprobed: true when the miner's probe set
+                        was not picked this round (not scored; score 0, EMA untouched)}
   index.json            status, headline (latest round with valid verdicts), last 50 rounds
                         (newest first), incentive per kind
                         rounds[].status is one of:
@@ -414,7 +415,8 @@ class Store:
         miners: Mapping[str, tuple[int, str]],
         ema: Mapping[str, float] | None = None,
         weights: Mapping[int, float] | None = None,
-        spend_capped_sets: int = 0,
+        spend: Mapping[str, float | int] | None = None,
+        unprobed: Collection[str] = (),
     ) -> None:
         """Overwrite rounds/<id>.json with the full reveal, then index.json and the buyer list.
 
@@ -427,12 +429,13 @@ class Store:
         round; empty when weights were skipped) add `ema` and `weight` to each miners[] entry
         (0 for a miner with none). Only the revealed document carries them.
 
-        `spend_capped_sets` > 0 adds spend_capped_sets to the round document: that many probe
-        sets lost calls to their share of the round spend cap (no endpoint is made
-        unavailable by spend). Absent otherwise."""
+        `spend` ({per_set_cap, round_cap, sets_total, sets_probed, sets_refused_calls}) is
+        recorded as the document's spend. Miners in `unprobed` (their probe set was not picked
+        this round; not scored, EMA untouched) carry unprobed: true."""
         assert self._doc is not None and self._doc["id"] == plan.round_id, "no staged round"
         head = asdict(headline) if headline is not None else None
         cost = round(cost, 6)
+        unprobed_set = set(unprobed)
         doc = dict(self._doc)
         doc.update(
             status="revealed",
@@ -450,6 +453,7 @@ class Store:
                     "score": round(scores.get(hk, 0.0), 6),
                     **({"ema": round(ema.get(hk, 0.0), 6)} if ema is not None else {}),
                     **({"weight": round(weights.get(uid, 0.0), 6)} if weights is not None else {}),
+                    **({"unprobed": True} if hk in unprobed_set else {}),
                 }
                 for hk, (uid, kind) in sorted(miners.items(), key=lambda kv: kv[1][0])
             ],
@@ -461,8 +465,8 @@ class Store:
                  "headline": head, "cost_usd": cost}
         if head is None:
             doc["no_valid_verdicts"] = entry["no_valid_verdicts"] = True
-        if spend_capped_sets:
-            doc["spend_capped_sets"] = spend_capped_sets
+        if spend is not None:
+            doc["spend"] = dict(spend)
         try:
             await self._blob.put_json(f"rounds/{plan.round_id}.json", doc)
         except BaseException:
