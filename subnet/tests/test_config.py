@@ -128,3 +128,13 @@ def test_revalidate_url_must_be_https_except_localhost(monkeypatch, url, ok):
     else:
         with pytest.raises(ConfigError, match="QS_WEB_REVALIDATE_URL"):
             load_settings("validator")
+
+
+def test_round_spend_cap_setting(monkeypatch):
+    monkeypatch.delenv("QS_ROUND_SPEND_CAP_USD", raising=False)
+    assert Settings().round_spend_cap_usd == 0.15
+    monkeypatch.setenv("QS_ROUND_SPEND_CAP_USD", "0.4")
+    assert Settings().round_spend_cap_usd == 0.4
+    monkeypatch.setenv("QS_ROUND_SPEND_CAP_USD", "0")
+    with pytest.raises(ValueError):
+        Settings()

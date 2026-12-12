@@ -23,6 +23,11 @@ occurrence index within the asking miner's suite. Identical probes from differen
 (the cheap adversaries, the Sybils) run once per endpoint and share the result; a probe a
 suite repeats on purpose (the reference's det_repeat pair) still runs twice.
 
+Spend cap (security review L-1): once the round's measured OpenRouter spend reaches
+QS_ROUND_SPEND_CAP_USD (default $0.15) no new provider call is sent. Every endpoint with a skipped
+call is unavailable (unscored, like a down endpoint), and the round document carries
+spend_capped: true. Each round starts again from $0.
+
 A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
 run_forever from starting new rounds (the process stays alive). Any other per-miner or
 per-endpoint failure is isolated: the endpoint becomes unavailable, the miner scores 0. Any
@@ -102,6 +107,7 @@ class RoundOutcome:
     unavailable: set[str] = field(default_factory=set)
     verdicts: dict[str, Verdicts | None] = field(default_factory=dict)
     kinds: dict[str, str] = field(default_factory=dict)  # miner hotkey -> kind
+    spend_capped: bool = False  # the round spend cap stopped new probes
 
 
 async def _default_opener(sealed_hex: str, deadline_s: float) -> bytes:
@@ -309,12 +315,19 @@ class Validator:
 
     async def _run_probes(
         self, plan: RoundPlan, registry: list[ProviderInfo], unique: dict[ProbeKey, tuple]
-    ) -> tuple[dict[tuple[str, ProbeKey], ProbeResult | Unavailable], float]:
+    ) -> tuple[dict[tuple[str, ProbeKey], ProbeResult | Unavailable], float, set[str]]:
+        """(results, measured spend in USD, labels with a probe skipped by the spend cap).
+
+        Calls are queued endpoint by endpoint, so when the cap cuts in, the endpoints it reaches
+        go unprobed as a block. Calls already in flight when the cap is reached still finish, so
+        the spend can pass the cap by at most OPENROUTER_CONCURRENCY - 1 calls."""
         prices = {p.slug: (p.price_in, p.price_out) for p in registry}
         fams = {f.name: f for f in self.families}
         sem = asyncio.Semaphore(OPENROUTER_CONCURRENCY)
         key = self.settings.openrouter_api_key or ""
+        cap = self.settings.round_spend_cap_usd
         cost = 0.0
+        capped: set[str] = set()
 
         async def chat_fn(slug, model, messages, *, max_tokens, temperature=0, top_p=None,
                           extra=None) -> ChatResult:
@@ -328,6 +341,9 @@ class Validator:
             nonlocal cost
             messages, max_tokens = unique[pk]
             async with sem:
+                if cost >= cap:  # L-1: no new probe once this round's spend reaches the cap
+                    capped.add(ep.label)
+                    return Unavailable()
                 try:
                     if ep.role == "plant":
                         res = await fams[ep.family].call(chat_fn, ep.provider_slug, plan.model,
@@ -344,7 +360,7 @@ class Validator:
                 except Exception as exc:
                     log.warning("%s probe failed (%s)", ep.label, _brief(exc))
                     return Unavailable()
-            cost += res.cost_usd
+                cost += res.cost_usd  # inside the semaphore: the next call sees it
             if res.status != "ok":
                 return Unavailable()
             return ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
@@ -379,7 +395,10 @@ class Validator:
                         self.probe_budget_s, len(pending))
         for t in pending:
             results[tasks[t]] = Unavailable()
-        return results, cost
+        if capped:
+            log.warning("round spend cap $%.4f reached ($%.4f measured): %d endpoints not fully "
+                        "probed, marked unavailable", cap, cost, len(capped))
+        return results, cost, capped
 
     # ---- the round --------------------------------------------------------------------
 
@@ -452,8 +471,9 @@ class Validator:
             for pk, probe in zip(keys_of[hk], suite.probes, strict=True):
                 unique.setdefault(pk, ([m.model_dump() for m in probe.messages], probe.max_tokens))
 
-        results, cost = await self._run_probes(plan, registry, unique)
-        unavailable = set()
+        results, cost, capped = await self._run_probes(plan, registry, unique)
+        spend_capped = bool(capped)
+        unavailable = set(capped)  # cut short by the spend cap: never scored on partial probes
         for lb in [e.label for e in plan.endpoints]:
             mine = [r for (label, _), r in results.items() if label == lb]
             if mine and sum(isinstance(r, Unavailable) for r in mine) >= UNAVAILABLE_SHARE * len(mine):
@@ -497,7 +517,8 @@ class Validator:
         await self._refresh_registered(netuid)
         await self._publish("reveal", self.store.reveal_round(
             plan, scores, verdicts, real, head, cost, signed, unavailable=unavailable,
-            miners=meta, ema=self.state.ema, weights=weights if weights_set else {}))
+            miners=meta, ema=self.state.ema, weights=weights if weights_set else {},
+            spend_capped=spend_capped))
         if head is None:
             log.warning("round %d revealed with no valid verdicts (none opened), $%.4f",
                         round_id, cost)
@@ -506,7 +527,7 @@ class Validator:
                      round_id, head.caught_pct, head.false_accusation_pct, cost)
         return RoundOutcome(round_id, "revealed", reveal_round, digest, scores, dict(self.state.ema),
                             weights, weights_set, head, cost, unavailable, verdicts,
-                            {hk: kind for hk, (_uid, kind) in meta.items()})
+                            {hk: kind for hk, (_uid, kind) in meta.items()}, spend_capped)
 
     async def _refresh_registered(self, netuid: int) -> None:
         """Re-read the metagraph for the reveal-time index (best effort: on failure the

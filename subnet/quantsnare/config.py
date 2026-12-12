@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     blob_rw_token: str | None = Field(None, validation_alias=_env("BLOB_READ_WRITE_TOKEN"))
     blob_base_url: str | None = Field(None, validation_alias=_env("BLOB_BASE_URL"))
     round_seconds: int = Field(7200, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
+    # validator: no new provider probe is sent once a round's measured OpenRouter spend (USD)
+    # reaches this; unprobed endpoints become unavailable and the round is marked spend_capped
+    round_spend_cap_usd: float = Field(
+        0.15, gt=0, validation_alias=_env("QS_ROUND_SPEND_CAP_USD"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
     # miners: callers need validator_permit and at least this much stake (alpha)

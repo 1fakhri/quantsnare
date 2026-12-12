@@ -54,10 +54,11 @@ async def fake_opener(sealed_hex: str, deadline_s: float) -> bytes:
 
 
 class FakeRouter:
-    def __init__(self, events, fail_slugs=(), credit_after=None):
+    def __init__(self, events, fail_slugs=(), credit_after=None, cost=0.001):
         self.events = events
         self.fail_slugs = set(fail_slugs)
         self.credit_after = credit_after
+        self.cost = cost  # USD reported per call (usage.cost)
         self.calls: list[dict] = []
         self.registry_calls = 0
 
@@ -76,7 +77,7 @@ class FakeRouter:
         if slug in self.fail_slugs:
             raise EndpointUnavailable("down")
         return ChatResult(text=f"out-{len(messages)}", tokens=["out"], logprobs=[[("out", -0.1)]],
-                          cost_usd=0.001)
+                          cost_usd=self.cost)
 
 
 class FakeChain:
@@ -206,7 +207,8 @@ def wallet(tmp_path):
 
 class Env:
     def __init__(self, tmp_path, wallet, miners, *, fail_slugs=(), credit_after=None,
-                 kinds=None, extra_neurons=(), round_seconds=300, seed=3, blob_cap=1500):
+                 kinds=None, extra_neurons=(), round_seconds=300, seed=3, blob_cap=1500,
+                 call_cost=0.001, spend_cap=0.15):
         self.events: list = []
         self.tmp = tmp_path
         tmp_path.mkdir(parents=True, exist_ok=True)
@@ -218,7 +220,7 @@ class Env:
             neurons.append(Neuron(i + 2, m.hotkey, "c", f"10.0.0.{i + 1}", 8091, True, 3.0))
         neurons += list(extra_neurons)
         self.chain = FakeChain(wallet, neurons, self.events)
-        self.router = FakeRouter(self.events, fail_slugs, credit_after)
+        self.router = FakeRouter(self.events, fail_slugs, credit_after, call_cost)
         self.blob = FakeBlob()
         kinds_path = tmp_path / "kinds.json"
         kinds_path.write_text(json.dumps(kinds or {}))
@@ -226,7 +228,7 @@ class Env:
             openrouter_api_key="sk-or-test", blob_rw_token=TOKEN, blob_base_url=BASE,
             network="ws://chain:9944", netuid=2, round_seconds=round_seconds,
             miner_kinds_path=str(kinds_path), min_validator_stake=1000,
-            blob_max_writes_30d=blob_cap,
+            blob_max_writes_30d=blob_cap, round_spend_cap_usd=spend_cap,
         )
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self.route))
         self.state_path = tmp_path / "state.json"
@@ -872,3 +874,56 @@ async def test_metagraph_refresh_failure_at_reveal_keeps_the_seal_time_list(tmp_
     assert out.status == "revealed"
     assert env.blob.doc("index.json")["registered_hotkeys"] == sorted(
         n.hotkey for n in env.chain.neurons)
+
+
+async def test_spend_cap_skips_remaining_probes(tmp_path, wallet):
+    """L-1: once the round's measured OpenRouter spend reaches QS_ROUND_SPEND_CAP_USD, no new
+    probe is sent; the endpoints it left unprobed are unavailable (unscored), and the round
+    document says spend_capped."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))],
+              call_cost=0.01, spend_cap=0.05)
+    out = await env.validator.run_round()
+    assert out.status == "revealed"
+    full = 20 * len(SUITE.probes)
+    assert len(env.router.calls) < full
+    assert 0.05 <= out.cost_usd < 0.05 + vmod.OPENROUTER_CONCURRENCY * 0.01
+    assert out.spend_capped
+    # an endpoint with any probe skipped is unavailable; fully probed ones stay available
+    sent = json.loads(env.miners["10.0.0.1:8091"].responses[0])
+    skipped = {lb for lb, rs in sent["results"].items()
+               if any(r == {"status": "unavailable"} for r in rs)}
+    assert len(skipped) >= 15 and len(skipped) < 20
+    assert out.unavailable == skipped
+    doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    assert doc["spend_capped"] is True
+    assert set(doc["unavailable"]) == skipped
+    plan = env.validator.plan
+    scored = [e for e in plan.endpoints if e.role != "target" and e.label not in skipped]
+    assert doc["headline"]["n_plants"] + doc["headline"]["n_controls"] == len(scored)
+    unscored = {e.label for e in plan.endpoints} - {e.label for e in scored}
+    assert all(lb in unscored for lb in skipped)
+    real = {e.provider_slug for e in plan.endpoints
+            if e.role == "target" and e.label not in skipped}
+    assert set(doc["real_target_verdicts"]) <= real
+
+
+async def test_spend_cap_counts_only_this_round(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], call_cost=0.002, spend_cap=0.05)
+    first = await env.validator.run_round()  # 40 calls x $0.002 = $0.08 > cap: capped
+    env.chain.head += 500
+    second = await env.validator.run_round()
+    assert first.spend_capped and second.spend_capped
+    assert len(env.router.calls) < 2 * 20 * len(SUITE.probes)
+    # each round starts from $0: the second sent probes again
+    assert second.cost_usd >= 0.05 and len(second.unavailable) < 20
+
+
+async def test_round_under_spend_cap_is_unchanged(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))])
+    out = await env.validator.run_round()
+    assert len(env.router.calls) == 20 * len(SUITE.probes)
+    assert out.cost_usd == pytest.approx(0.04) and not out.spend_capped
+    assert out.unavailable == set()
+    doc = env.blob.doc(f"rounds/{out.round_id}.json")
+    assert "spend_capped" not in doc
+    assert doc["headline"]["n_plants"] + doc["headline"]["n_controls"] == 15

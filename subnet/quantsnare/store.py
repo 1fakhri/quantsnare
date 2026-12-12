@@ -26,7 +26,8 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
   rounds/<id>.json      written only at reveal: PRE_REVEAL_KEYS + the full reveal
                         (plan, plan_canonical = the exact canonical_json(plan) string whose
                         sha256 is plan_hash, unavailable, miners, real_target_verdicts,
-                        headline, cost_usd). miners[] = {hotkey, uid, kind, verdicts, score,
+                        headline, cost_usd; spend_capped: true when the round spend cap
+                        stopped new probes). miners[] = {hotkey, uid, kind, verdicts, score,
                         ema (EMA after this round), weight (normalized weight set this round,
                         0 when weights were skipped)}
   index.json            status, headline (latest round with valid verdicts), last 50 rounds
@@ -413,6 +414,7 @@ class Store:
         miners: Mapping[str, tuple[int, str]],
         ema: Mapping[str, float] | None = None,
         weights: Mapping[int, float] | None = None,
+        spend_capped: bool = False,
     ) -> None:
         """Overwrite rounds/<id>.json with the full reveal, then index.json and the buyer list.
 
@@ -423,7 +425,11 @@ class Store:
 
         `ema` (hotkey -> EMA after this round) and `weights` (uid -> normalized weight set this
         round; empty when weights were skipped) add `ema` and `weight` to each miners[] entry
-        (0 for a miner with none). Only the revealed document carries them."""
+        (0 for a miner with none). Only the revealed document carries them.
+
+        `spend_capped` True adds spend_capped: true to the round document: the per-round
+        OpenRouter spend cap stopped new probes and the endpoints it left out are in
+        `unavailable`. Absent otherwise."""
         assert self._doc is not None and self._doc["id"] == plan.round_id, "no staged round"
         head = asdict(headline) if headline is not None else None
         cost = round(cost, 6)
@@ -455,6 +461,8 @@ class Store:
                  "headline": head, "cost_usd": cost}
         if head is None:
             doc["no_valid_verdicts"] = entry["no_valid_verdicts"] = True
+        if spend_capped:
+            doc["spend_capped"] = True
         try:
             await self._blob.put_json(f"rounds/{plan.round_id}.json", doc)
         except BaseException:
