@@ -24,7 +24,7 @@ occurrence index within the asking miner's suite. Identical probes from differen
 suite repeats on purpose (the reference's det_repeat pair) still runs twice.
 
 Spend cap (security review L-1): each unique probe set (identical suites in any order, e.g.
-Sybil copies, are one set) has a fixed budget, QS_SET_SPEND_CAP_USD (default $0.10). A probe is
+Sybil copies, are one set) has a fixed budget, QS_SET_SPEND_CAP_USD (default $0.18). A probe is
 admitted or refused whole, on every endpoint at once, against one uniform plan-blind worst case
 per call (so a refusal reveals no label); each call then settles to its measured cost, keeps
 the reservation when it failed after it may have been sent, and is refunded only if it never
@@ -146,6 +146,28 @@ def uniform_prices(registry: list[ProviderInfo], fallback_per_token: float) -> t
 def max_family_overhead(families: list[MutationFamily]) -> int:
     """The most prompt tokens any family adds to the miner's messages."""
     return max((int(getattr(f, "max_overhead_tokens", 0)) for f in families), default=0)
+
+
+REFERENCE_CHECK_SEEDS = 16
+
+
+def reference_reservations(registry: list[ProviderInfo], fallback_per_token: float,
+                           overhead: int, round_id: int, n_endpoints: int = 20,
+                           ) -> tuple[float, float]:
+    """(largest single probe, largest whole suite) that an honest reference suite reserves at
+    these prices: n_endpoints x worst_case_usd per probe, over REFERENCE_CHECK_SEEDS sample
+    secrets for this round (the suite's shape is fixed; only filler and codes vary)."""
+    from .miner.reference import build_suite
+
+    p_in, p_out = uniform_prices(registry, fallback_per_token)
+    single = whole = 0.0
+    for i in range(REFERENCE_CHECK_SEEDS):
+        secret = hashlib.sha256(b"reference-check|%d" % i).digest()
+        probes = build_suite(secret, round_id).probes.probes
+        per = [n_endpoints * worst_case_usd([m.model_dump() for m in p.messages], p.max_tokens,
+                                            p_in, p_out, overhead) for p in probes]
+        single, whole = max(single, *per), max(whole, sum(per))
+    return single, whole
 
 
 def _sent(exc: BaseException) -> bool:
@@ -361,6 +383,23 @@ class Validator:
 
     # ---- provider phase ---------------------------------------------------------------
 
+    def _check_reference_fits(self, registry: list[ProviderInfo], round_id: int) -> None:
+        """Round start: log an ERROR when, at this registry's prices, one honest reference probe
+        (20 x w, all endpoints) cannot fit the set cap (every such probe would be refused), and
+        a warning when a whole reference suite reserved at once could exceed it (review N1)."""
+        single, whole = reference_reservations(
+            registry, self.settings.fallback_price_per_1k_usd / 1000,
+            max_family_overhead(self.families), round_id)
+        cap = self.settings.set_spend_cap_usd
+        if single > cap:
+            log.error("spend cap: a reference probe reserves $%.4f (20 endpoints x worst case) at "
+                      "this registry's prices, above the $%.4f set cap: it would be refused every "
+                      "round; raise QS_SET_SPEND_CAP_USD", single, cap)
+        elif whole > cap:
+            log.warning("spend cap: a whole reference suite reserves up to $%.4f at this "
+                        "registry's prices, above the $%.4f set cap: some probes may be "
+                        "refused", whole, cap)
+
     def _pick_sets(self, members: dict[tuple, list[str]], round_id: int, *,
                    registered: set[str]) -> set[tuple]:
         """Fair rotation over probe sets (review (b)). Each hotkey carries a rotation mark: the
@@ -374,15 +413,17 @@ class Validator:
         newest), so neither fresh suites nor fresh UIDs can jump the queue: a waiting set is
         probed within ceil(sets ahead of it / max_probed_sets) rounds, at most
         ceil(sets / max_probed_sets) for the sets present when it arrived. A registered hotkey
-        that submits no suite is marked round_id every round, so a parked hotkey cannot let an
-        old mark age and then jump ahead of sets that kept taking part."""
+        that submits no suite is marked round_id + 0.5 every round: a parked hotkey cannot let
+        an old mark age, and on re-entry it queues behind the sets just probed, like a newcomer."""
         rot = self.state.rotation
         for hk in list(rot):
             if hk not in registered:
                 del rot[hk]  # deregistered: forget
         submitted = {hk for hks in members.values() for hk in hks}
         for hk in registered - submitted:
-            rot[hk] = float(round_id)  # no suite: waiting counts only rounds it took part in
+            # no suite: waiting counts only rounds it took part in, and it queues behind the sets
+            # probed this round (a newcomer's mark next round), never tied with them (N3)
+            rot[hk] = round_id + 0.5
         for hk in submitted:
             rot.setdefault(hk, round_id - 0.5)
         if len(members) <= self.settings.max_probed_sets:
@@ -591,6 +632,7 @@ class Validator:
             await self._record_incentive(previous)
         registry = [p for p in await self.router.fetch_registry(self.model) if p.supports_logprobs]
         round_id = previous + 1
+        self._check_reference_fits(registry, round_id)
         plan = make_plan(round_id, registry, self.rng, self.families, model=self.model)
         self.plan = plan
         digest = plan_hash(plan)

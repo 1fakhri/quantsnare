@@ -8,6 +8,7 @@ import json
 import random
 import re
 import time
+from pathlib import Path
 
 import bittensor as bt
 import httpx
@@ -1156,7 +1157,7 @@ async def test_parked_hotkey_does_not_jump_the_queue(tmp_path, wallet):
     for _ in range(6):  # every participating set is probed again meanwhile
         out = await env.validator.run_round()
         env.chain.head += 500
-    assert env.validator.state.rotation[parker.hotkey] == out.round_id  # reset while idle
+    assert env.validator.state.rotation[parker.hotkey] == out.round_id + 0.5  # reset while idle
     parker.mode = "ok"
     out = await env.validator.run_round()
     assert parker.hotkey in out.unprobed  # behind the sets that waited while taking part
@@ -1230,21 +1231,77 @@ def _default(field: str) -> float:
     return Settings.model_fields[field].default
 
 
-@pytest.mark.parametrize("seed", [b"a" * 32, b"b" * 32])
-async def test_default_budget_admits_every_reference_probe(tmp_path, wallet, seed):
-    """At the default caps and fallback price, with the snapshot's top listed prices, an honest
-    reference suite (long-context needle probes included; seed b"b" draws two) is never refused,
-    even though each probe reserves 20 uniform worst cases at once. Calls cost $0.0001 each,
-    above the measured live average (round 1: $0.0245 for 3 sets)."""
+
+
+FIXTURE = Path(__file__).parent / "fixtures" / "openrouter_endpoints_qwen3.8-27b.json"
+
+
+async def _fixture_registry(monkeypatch) -> list[ProviderInfo]:
+    """The snapshot registry with its real listed prices, parsed by openrouter.fetch_registry."""
+    import quantsnare.openrouter as orr
+
+    monkeypatch.setattr(orr, "_PRICES", {})
+    monkeypatch.setattr(orr, "_transport", httpx.MockTransport(
+        lambda r: httpx.Response(200, content=FIXTURE.read_bytes())))
+    return [p for p in await orr.fetch_registry("qwen/qwen3.8-27b") if p.supports_logprobs]
+
+
+async def test_default_budget_admits_every_reference_probe(monkeypatch):
+    """N1: statically, with no dependence on settlement timing: at the default fallback and the
+    snapshot's listed prices, the whole reference suite reserved at once (20 x w per probe, every
+    probe, two needles included) fits the default set cap, for the worst of many seeds."""
     from quantsnare.miner.reference import build_suite
 
-    env = spend_env(tmp_path, wallet,
-                    [FakeMiner(hk(1), suite=lambda r: build_suite(seed, r).probes)],
-                    call_cost=0.0001, set_cap=_default("set_spend_cap_usd"),
+    registry = await _fixture_registry(monkeypatch)
+    p_in, p_out = vmod.uniform_prices(registry, _default("fallback_price_per_1k_usd") / 1000)
+    overhead = vmod.max_family_overhead(load_families(include_withheld=True))
+    worst, two_needles = 0.0, 0
+    for seed in range(200):
+        for rid in (1, 2, 3):
+            probes = build_suite(hashlib.sha256(b"%d" % seed).digest(), rid).probes.probes
+            two_needles += sum(p.id.startswith("needle") for p in probes) == 2
+            worst = max(worst, sum(20 * vmod.worst_case_usd(
+                [m.model_dump() for m in p.messages], p.max_tokens, p_in, p_out, overhead)
+                for p in probes))
+    assert two_needles > 0  # the worst case includes suites with two needle probes
+    assert worst <= _default("set_spend_cap_usd"), worst
+    assert _default("round_spend_cap_usd") / _default("set_spend_cap_usd") >= 3 - 1e-9
+
+
+async def test_round_start_logs_an_error_when_a_reference_probe_cannot_fit(tmp_path, wallet,
+                                                                           caplog):
+    """N1: at round start, a single reference probe whose 20 x w exceeds the set cap at this
+    registry's prices is an ERROR (every such probe would be refused)."""
+    pricey = [dataclasses.replace(p, price_in=5e-5, price_out=5e-5) for p in REGISTRY]
+    env = spend_env(tmp_path, wallet, [FakeMiner(hk(1))], registry=pricey, set_cap=0.1,
+                    round_cap=0.3)
+    with caplog.at_level("ERROR", logger="quantsnare.validator"):
+        await env.validator.run_round()
+    assert any(r.levelname == "ERROR" and "reference" in r.getMessage() for r in caplog.records)
+
+
+async def test_round_start_is_quiet_at_default_prices(tmp_path, wallet, caplog, monkeypatch):
+    registry = await _fixture_registry(monkeypatch)
+    env = spend_env(tmp_path, wallet, [FakeMiner(hk(1))], registry=registry,
+                    set_cap=_default("set_spend_cap_usd"),
                     round_cap=_default("round_spend_cap_usd"),
                     fallback_per_1k=_default("fallback_price_per_1k_usd"))
-    out = await env.validator.run_round()
-    n = len(build_suite(seed, out.round_id).probes.probes)
-    assert out.spend["sets_refused_calls"] == 0
-    assert len(env.router.calls) == 20 * n
-    assert env.settings.max_probed_sets >= 3  # the demo runs 3 sets
+    with caplog.at_level("ERROR", logger="quantsnare.validator"):
+        await env.validator.run_round()
+    assert not [r for r in caplog.records if "reference" in r.getMessage()]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_idle_hotkeys_queue_behind_the_sets_just_probed(tmp_path, wallet, seed):
+    """N3: hotkeys kept idle in round 4 (registered, no suite) then submitting in round 5 rank
+    behind a set probed in round 4, never tied with it."""
+    env = spend_env(tmp_path, wallet, [], round_cap=0.04)  # 2 sets per round
+    v = env.validator
+    v.rng = random.Random(seed)
+    idle = [f"x{i}" for i in range(4)]
+    registered = {"h", *idle}
+    picked = v._pick_sets({("H",): ["h"]}, 4, registered=registered)  # h probed, x idle
+    assert picked == {("H",)}
+    assert v.state.rotation["h"] == 4 and all(v.state.rotation[x] == 4.5 for x in idle)
+    members = {("H",): ["h"], **{(x,): [x] for x in idle}}
+    assert ("H",) in v._pick_sets(members, 5, registered=registered)

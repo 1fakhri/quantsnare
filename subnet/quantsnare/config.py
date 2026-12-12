@@ -58,9 +58,11 @@ class Settings(BaseSettings):
     # validator spend cap (security review L-1). Each unique probe set (identical suites are one
     # set) gets a fixed OpenRouter budget; at most floor(round / set) sets are probed per round,
     # picked by fair rotation when there are more, so the round total never passes the round cap.
+    # $0.18 covers a whole reference suite reserved at once (two needles: <= $0.176 at the
+    # snapshot prices); measured spend is about $0.025 per round.
     round_spend_cap_usd: float = Field(
-        0.30, gt=0, validation_alias=_env("QS_ROUND_SPEND_CAP_USD"))
-    set_spend_cap_usd: float = Field(0.10, gt=0, validation_alias=_env("QS_SET_SPEND_CAP_USD"))
+        0.54, gt=0, validation_alias=_env("QS_ROUND_SPEND_CAP_USD"))
+    set_spend_cap_usd: float = Field(0.18, gt=0, validation_alias=_env("QS_SET_SPEND_CAP_USD"))
     # USD per 1k tokens: every reservation is priced at the higher of this and the top price the
     # registry lists (uniform_prices). $1/M is above every prompt price listed for the 27b
     # ($0.99/M) and every price for the sibling flash model ($0.5/M).

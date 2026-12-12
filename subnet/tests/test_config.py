@@ -132,7 +132,7 @@ def test_revalidate_url_must_be_https_except_localhost(monkeypatch, url, ok):
 
 def test_round_spend_cap_setting(monkeypatch):
     monkeypatch.delenv("QS_ROUND_SPEND_CAP_USD", raising=False)
-    assert Settings().round_spend_cap_usd == 0.30
+    assert Settings().round_spend_cap_usd == 0.54
     monkeypatch.setenv("QS_ROUND_SPEND_CAP_USD", "0.4")
     assert Settings().round_spend_cap_usd == 0.4
     monkeypatch.setenv("QS_ROUND_SPEND_CAP_USD", "0")
@@ -144,11 +144,11 @@ def test_set_spend_cap_settings(monkeypatch):
     for k in ("QS_ROUND_SPEND_CAP_USD", "QS_SET_SPEND_CAP_USD", "QS_FALLBACK_PRICE_PER_1K_USD"):
         monkeypatch.delenv(k, raising=False)
     s = Settings()
-    assert s.set_spend_cap_usd == 0.10
+    assert s.set_spend_cap_usd == 0.18
     assert s.fallback_price_per_1k_usd == 0.001  # $1/M: above every listed prompt price
-    assert s.max_probed_sets == 3  # floor(0.30 / 0.10) must not floor to 2
+    assert s.max_probed_sets == 3  # floor(0.54 / 0.18)
     monkeypatch.setenv("QS_SET_SPEND_CAP_USD", "0.05")
-    assert Settings().max_probed_sets == 6
+    assert Settings().max_probed_sets == 10  # floor(0.54 / 0.05)
     monkeypatch.setenv("QS_SET_SPEND_CAP_USD", "0.03")
     monkeypatch.setenv("QS_ROUND_SPEND_CAP_USD", "0.06")
     assert Settings().max_probed_sets == 2  # 0.06 / 0.03 must not floor to 1

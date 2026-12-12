@@ -81,13 +81,16 @@ def _revealed_fields(doc: dict) -> tuple[dict, int, str, int]:
     return plan, netuid, validator, block
 
 
-async def _not_servable(http: httpx.AsyncClient, base: str, round_id: int) -> str | None:
-    """After a 404, read index.json once: why waiting for this round would not help, or None
-    (the round may still be revealed soon, or the index is unreadable).
+async def _not_servable(http: httpx.AsyncClient, base: str,
+                        round_id: int) -> tuple[str, bool] | None:
+    """After a 404, read index.json once: (why waiting for this round would not help, whether a
+    mirror could serve it), or None (it may still be revealed soon, or the index is unreadable).
 
     The site proxy serves a round only while its cached index lists it revealed, and the index
-    keeps the last MAX_ROUNDS (50): an id below the oldest listed one has left the window, and an id
-    the index already lists revealed is waiting on the site cache."""
+    keeps the last MAX_ROUNDS (50): an id below the oldest listed one has left the window, an id
+    the index already lists revealed is waiting on the site cache, and an id listed failed or
+    paused_credit, or missing inside the window, will never be revealed (review N2). Only a
+    sealed id, or one newer than the newest listed, is worth the wait."""
     _status, index, _note = await _fetch_json(http, f"{base}/index.json")
     rounds = index.get("rounds") if isinstance(index, dict) else None
     if not isinstance(rounds, list):
@@ -99,11 +102,16 @@ async def _not_servable(http: httpx.AsyncClient, base: str, round_id: int) -> st
     oldest, newest = min(listed), max(listed)
     if round_id < oldest:
         return (f"outside the site's window: it serves only the last {MAX_ROUNDS} rounds "
-                f"(now {oldest}-{newest})")
-    if listed.get(round_id) == "revealed":
+                f"(now {oldest}-{newest})"), True
+    if round_id > newest:
+        return None
+    status = listed.get(round_id)
+    if status == "revealed":
         return ("listed as revealed but not served yet (not yet in the site cache); try again "
-                "in a few minutes")
-    return None
+                "in a few minutes"), True
+    if status == "sealed":
+        return None
+    return (f"was not revealed (status {status or 'not listed'})", False)
 
 
 async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.AsyncClient,
@@ -132,11 +140,15 @@ async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.Async
             return 2
         if status == 404 and not index_read:
             index_read = True
-            reason = await _not_servable(http, base, round_id)
-            if reason:
-                print(f"round {round_id}: {reason}")
-                print("to verify it, pass --base-url (or QS_VERIFY_BASE_URL) with a mirror of "
-                      "the validator's documents")
+            found = await _not_servable(http, base, round_id)
+            if found:
+                reason, mirror = found
+                if mirror:
+                    print(f"round {round_id}: {reason}")
+                    print("to verify it, pass --base-url (or QS_VERIFY_BASE_URL) with a mirror of "
+                          "the validator's documents")
+                else:
+                    print(f"round {round_id} {reason}: there is nothing to verify")
                 return 2
         if loop.time() >= end:
             what = f"status {doc.get('status')!r}" if isinstance(doc, dict) else note

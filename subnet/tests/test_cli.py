@@ -187,6 +187,20 @@ async def test_verify_round_not_revealed_yet_still_waits(capsys):
         assert "not revealed yet" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("rid", "status"), [(11, "failed"), (12, "paused_credit"),
+                                             (13, None)])
+async def test_verify_round_that_will_never_be_revealed_exits_at_once(capsys, rid, status):
+    """N2: an aborted (failed), paused_credit, or unlisted id inside the window is never
+    revealed: say so at once."""
+    http, seen = _site(_index((14, "sealed"), (12, "paused_credit"), (11, "failed"),
+                              (10, "revealed")))
+    assert await _verify(http, rid) == 2
+    assert seen == [f"/data/rounds/{rid}.json", "/data/index.json"]
+    out = capsys.readouterr().out
+    assert f"round {rid} was not revealed (status {status or 'not listed'})" in out
+    assert "not revealed yet" not in out
+
+
 async def test_verify_unreadable_index_falls_back_to_waiting(capsys):
     http, seen = _site(None, index_status=404)
     assert await _verify(http, 3, wait_s=0.05) == 2
@@ -203,9 +217,11 @@ async def test_verify_503_is_site_feed_unavailable(capsys):
 
 
 def test_verify_wait_comment_names_the_site_cache():
-    src = Path(cli.__file__).read_text("utf-8")
-    line = next(ln for ln in src.splitlines() if ln.startswith("VERIFY_WAIT_S"))
-    assert "Blob CDN" not in line
+    lines = Path(cli.__file__).read_text("utf-8").splitlines()
+    i = next(n for n, ln in enumerate(lines) if ln.startswith("VERIFY_WAIT_S"))
+    comment = " ".join(ln for ln in lines[max(0, i - 4):i] if ln.startswith("#"))
+    assert "site proxy" in comment and "revalidate" in comment  # review M4
+    assert "Blob CDN's minimum" not in lines[i]
 
 
 def test_verify_argparse_passes_base_url(monkeypatch):
