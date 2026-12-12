@@ -24,6 +24,9 @@ No list or delete calls are made by the round loop.
 
 Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
   rounds/<id>.json      written only at reveal: PRE_REVEAL_KEYS + the full reveal
+                        (plan, plan_canonical = the exact canonical_json(plan) string whose
+                        sha256 is plan_hash, unavailable, miners, real_target_verdicts,
+                        headline, cost_usd)
   index.json            status, headline (latest round with valid verdicts), last 50 rounds
                         (newest first), incentive per kind
                         rounds[].status is one of:
@@ -65,7 +68,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .plan import RoundPlan
+from .plan import RoundPlan, canonical_json
 from .protocol import Verdicts
 from .scoring import Headline
 
@@ -406,6 +409,9 @@ class Store:
         doc.update(
             status="revealed",
             plan=plan.model_dump(mode="json"),
+            # the exact bytes the plan hash was taken over: a browser hashes these as-is instead
+            # of re-serialising the plan (JSON.parse loses Python's number and escape formatting)
+            plan_canonical=canonical_json(plan).decode("utf-8"),
             unavailable=sorted(unavailable),
             miners=[
                 {

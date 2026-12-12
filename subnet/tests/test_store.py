@@ -202,8 +202,8 @@ async def test_revealed_doc_schema_and_plan_hash(blob, wallet):
     await run_pre_reveal(store, plan)
     await reveal(store, plan, wallet)
     doc = blob.doc("rounds/7.json")
-    assert set(doc) == PRE_KEYS | {"plan", "unavailable", "miners", "real_target_verdicts",
-                                   "headline", "cost_usd"}
+    assert set(doc) == PRE_KEYS | {"plan", "plan_canonical", "unavailable", "miners",
+                                   "real_target_verdicts", "headline", "cost_usd"}
     assert doc["status"] == "revealed"
     canon = json.dumps(doc["plan"], sort_keys=True, separators=(",", ":")).encode()
     assert canon == canonical_json(plan)
@@ -219,6 +219,20 @@ async def test_revealed_doc_schema_and_plan_hash(blob, wallet):
     assert doc["headline"] == {"caught_pct": 80.0, "false_accusation_pct": 10.0,
                                "n_plants": 10, "n_controls": 5}
     assert doc["cost_usd"] == 0.0123
+
+
+async def test_revealed_doc_carries_the_exact_canonical_plan_bytes(blob, wallet):
+    """plan_canonical is the exact string the plan hash was taken over (Task 13): a browser can
+    hash these bytes without re-serialising the plan."""
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    await reveal(store, plan, wallet)
+    assert [r.url.params["pathname"] for r, _ in blob.puts].count("rounds/7.json") == 1
+    doc = blob.doc("rounds/7.json")
+    assert doc["plan_canonical"] == canonical_json(plan).decode("utf-8")
+    assert hashlib.sha256(doc["plan_canonical"].encode("utf-8")).hexdigest() == doc["plan_hash"]
+    assert json.loads(doc["plan_canonical"]) == doc["plan"]
 
 
 async def test_index_schema_and_local_chain_status(blob, wallet):
