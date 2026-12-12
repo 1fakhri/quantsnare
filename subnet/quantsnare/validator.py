@@ -373,14 +373,18 @@ class Validator:
         carry no memory. A newcomer ranks behind every set already waiting (its mark is the
         newest), so neither fresh suites nor fresh UIDs can jump the queue: a waiting set is
         probed within ceil(sets ahead of it / max_probed_sets) rounds, at most
-        ceil(sets / max_probed_sets) for the sets present when it arrived."""
+        ceil(sets / max_probed_sets) for the sets present when it arrived. A registered hotkey
+        that submits no suite is marked round_id every round, so a parked hotkey cannot let an
+        old mark age and then jump ahead of sets that kept taking part."""
         rot = self.state.rotation
         for hk in list(rot):
             if hk not in registered:
                 del rot[hk]  # deregistered: forget
-        for hks in members.values():
-            for hk in hks:
-                rot.setdefault(hk, round_id - 0.5)
+        submitted = {hk for hks in members.values() for hk in hks}
+        for hk in registered - submitted:
+            rot[hk] = float(round_id)  # no suite: waiting counts only rounds it took part in
+        for hk in submitted:
+            rot.setdefault(hk, round_id - 0.5)
         if len(members) <= self.settings.max_probed_sets:
             picked = set(members)
         else:

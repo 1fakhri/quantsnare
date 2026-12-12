@@ -1140,6 +1140,28 @@ async def test_fresh_uids_queue_behind_waiting_sets(tmp_path, wallet):
     assert set(first) == {m.hotkey for m in honest}, first
 
 
+async def test_parked_hotkey_does_not_jump_the_queue(tmp_path, wallet):
+    """A hotkey that submits no suite has its rotation mark reset every round, so parking it
+    (letting an old mark age) and re-entering does not outrank sets that kept taking part."""
+    env, _honest = _rotation_env(tmp_path, wallet)
+    parker = FakeMiner(hk(999), suite=_one_probe("parker"))
+    env.add_miner(parker)  # 9 sets, 2 per round
+    for _ in range(12):  # take part until probed once: an old mark
+        out = await env.validator.run_round()
+        env.chain.head += 500
+        if parker.hotkey not in out.unprobed:
+            break
+    assert parker.hotkey not in out.unprobed
+    parker.mode = "offline"
+    for _ in range(6):  # every participating set is probed again meanwhile
+        out = await env.validator.run_round()
+        env.chain.head += 500
+    assert env.validator.state.rotation[parker.hotkey] == out.round_id  # reset while idle
+    parker.mode = "ok"
+    out = await env.validator.run_round()
+    assert parker.hotkey in out.unprobed  # behind the sets that waited while taking part
+
+
 async def test_reordered_suite_is_the_same_set(tmp_path, wallet):
     a = ProbeSuite(probes=[Probe(id="1", messages=[{"role": "user", "content": "one"}], max_tokens=8),
                            Probe(id="2", messages=[{"role": "user", "content": "two"}], max_tokens=8)])
