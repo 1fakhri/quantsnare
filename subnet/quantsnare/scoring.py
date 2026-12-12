@@ -1,7 +1,7 @@
 """Scoring: Brier skill score vs a coin-flip baseline, sybil split, EMA, chain weights.
 
-For one miner, over available plants (y=1, w=1) and controls (y=0, w=3); targets are
-never scored:
+For one miner, over available plants (y=1, w=1) and controls (y=0, w=3; reference-grade
+endpoints only, see plan.CLEAN_QUANTS); targets are never scored:
 
     S      = 1 - mean_i[ w_i * (p_i - y_i)^2 ]       (omitted label counts as p = 0.5)
     S0     = the same S with every p = 0.5            (depends only on the item counts)

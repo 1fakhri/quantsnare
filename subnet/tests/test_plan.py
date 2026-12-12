@@ -3,7 +3,16 @@ import json
 import random
 from pathlib import Path
 
-from quantsnare.plan import Endpoint, RoundPlan, canonical_json, make_plan, plan_hash
+import pytest
+
+from quantsnare.plan import (
+    CLEAN_QUANTS,
+    Endpoint,
+    RoundPlan,
+    canonical_json,
+    make_plan,
+    plan_hash,
+)
 from quantsnare.types import ProviderInfo
 
 FIX = Path(__file__).parent / "fixtures"
@@ -50,14 +59,65 @@ def test_plan_composition():
             assert e.family is None and e.params is None
 
 
-def test_every_provider_can_be_plant_and_control():
-    seen_plant, seen_clean = set(), set()
+def test_every_provider_can_be_plant_and_target():
+    seen = {"plant": set(), "target": set(), "control": set()}
     for s in range(200):
         for e in _plan(s).endpoints:
-            (seen_plant if e.role == "plant" else seen_clean).add(e.provider_slug)
+            seen[e.role].add(e.provider_slug)
     non_ref = {"together", "fireworks", "deepinfra", "novita"}
-    assert non_ref <= seen_plant and non_ref <= seen_clean
-    assert "cerebras" not in seen_plant  # the reference is always a control
+    assert non_ref <= seen["plant"] and non_ref <= seen["target"]
+    assert seen["control"] == {"cerebras", "together", "fireworks", "novita"}  # no fp4
+    assert "cerebras" not in seen["plant"] | seen["target"]  # the reference is always a control
+
+
+# fp4 and an unknown quant (OpenRouter's missing quantization becomes "unknown") next to the
+# reference-grade fp16 / bf16 / fp8 endpoints.
+MIXED = [
+    ProviderInfo("cerebras/fp16", "Cerebras", "fp16", True),
+    ProviderInfo("together/fp8", "Together", "fp8", False),
+    ProviderInfo("parasail/bf16", "Parasail", "bf16", False),
+    ProviderInfo("nebius/fp4", "Nebius", "fp4", False),
+    ProviderInfo("deepinfra/fp4", "DeepInfra", "fp4", False),
+    ProviderInfo("alibaba", "Alibaba", "unknown", False),
+    ProviderInfo("odd/int4", "Odd", "int4", False),
+]
+
+
+def test_clean_quants_are_the_reference_grades():
+    assert CLEAN_QUANTS == frozenset({"fp16", "bf16", "fp8"})
+
+
+def test_controls_are_only_reference_grade_endpoints():
+    for s in range(300):
+        plan = make_plan(1, MIXED, random.Random(s), FAMILIES)
+        controls = [e for e in plan.endpoints if e.role == "control"]
+        assert len(controls) == 5
+        assert all(e.declared_quant in CLEAN_QUANTS for e in controls), s
+        assert any(e.provider_slug == "cerebras/fp16" for e in controls), s  # reference always
+
+
+def test_fp4_and_unknown_still_serve_as_targets_and_plant_bases():
+    seen = {"plant": set(), "target": set()}
+    for s in range(200):
+        for e in make_plan(1, MIXED, random.Random(s), FAMILIES).endpoints:
+            if e.role in seen:
+                seen[e.role].add(e.provider_slug)
+    for role in ("plant", "target"):
+        assert {"nebius/fp4", "deepinfra/fp4", "alibaba", "odd/int4"} <= seen[role], role
+
+
+def test_empty_clean_pool_raises():
+    dirty = [p for p in MIXED if p.is_reference or p.declared_quant not in CLEAN_QUANTS]
+    with pytest.raises(ValueError, match="no reference-grade"):
+        make_plan(1, dirty, random.Random(0), FAMILIES)
+
+
+def test_single_clean_endpoint_may_repeat_as_control():
+    one = [p for p in MIXED if p.is_reference or p.declared_quant not in CLEAN_QUANTS]
+    one.append(ProviderInfo("only/fp8", "Only", "fp8", False))
+    plan = make_plan(1, one, random.Random(0), FAMILIES)
+    slugs = sorted(e.provider_slug for e in plan.endpoints if e.role == "control")
+    assert slugs == ["cerebras/fp16"] + ["only/fp8"] * 4
 
 
 def test_plan_hash_stable():
@@ -90,7 +150,6 @@ def test_endpoint_model():
     assert e.role == "target"
 
 
-import pytest
 from pydantic import ValidationError
 
 

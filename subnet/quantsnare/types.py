@@ -15,6 +15,8 @@ from typing import Any, Literal, Protocol
 class ProviderInfo:
     slug: str
     name: str
+    # OpenRouter's quantization, "unknown" when absent; only plan.CLEAN_QUANTS (fp16, bf16,
+    # fp8) may be drawn as controls
     declared_quant: str
     is_reference: bool  # the reference endpoint (Cerebras in production) is always a control
     supports_logprobs: bool = True

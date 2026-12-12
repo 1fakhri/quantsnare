@@ -1,5 +1,11 @@
 """Round plan: which anonymised endpoint is a target, control or planted mutation.
 
+"Degraded" means serving below the model's reference grade. Controls are scored as known-clean
+(truth 0, weight 3), so they are drawn only from endpoints whose declared quantization is a
+reference grade (CLEAN_QUANTS: fp16, bf16, fp8); the reference endpoint is always one of them.
+fp4, unknown and any other quantization serve only as targets or as plant bases, never as
+controls, so a miner that flags them is never charged with a false accusation.
+
 Canonical encoding (the TypeScript web verifier must match it byte for byte):
     json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     encoded as UTF-8, with Python's default ensure_ascii=True (non-ASCII becomes \\uXXXX).
@@ -21,6 +27,8 @@ from quantsnare.types import MutationFamily, ProviderInfo
 
 MODEL = "qwen/qwen3.8-27b"
 N_TARGETS, N_CONTROLS, N_PLANTS = 5, 5, 10
+# Declared quantizations at the model's reference grade: the only non-reference controls.
+CLEAN_QUANTS = frozenset({"fp16", "bf16", "fp8"})
 
 
 JS_MAX_SAFE = 2**53 - 1
@@ -53,13 +61,23 @@ def make_plan(
     model: str = MODEL,
     nonce_hex: str | None = None,
 ) -> RoundPlan:
-    """Draw a plan. Use random.SystemRandom in production, a seeded Random in tests."""
+    """Draw a plan. Use random.SystemRandom in production, a seeded Random in tests.
+
+    Controls: the reference, then N_CONTROLS - 1 draws (repeats allowed) from the non-reference
+    endpoints whose declared_quant is in CLEAN_QUANTS. Targets and plant bases: any
+    non-reference endpoint. ValueError if no non-reference endpoint is reference-grade."""
     refs = [p for p in registry if p.is_reference]
     others = [p for p in registry if not p.is_reference]
     if len(refs) != 1 or not others:
         raise ValueError("registry needs exactly one reference provider and at least one other")
     if not families:
         raise ValueError("at least one mutation family is required")
+    clean = [p for p in others if p.declared_quant in CLEAN_QUANTS]
+    if not clean:
+        quants = sorted({p.declared_quant for p in others})
+        raise ValueError(
+            f"no reference-grade endpoint to draw controls from: controls need a non-reference "
+            f"endpoint declaring one of {sorted(CLEAN_QUANTS)}, the registry has {quants}")
     ref = refs[0]
 
     def ep(p: ProviderInfo, role: str, fam: MutationFamily | None = None) -> Endpoint:
@@ -70,7 +88,7 @@ def make_plan(
         )
 
     eps = [ep(ref, "control")]
-    eps += [ep(rng.choice(others), "control") for _ in range(N_CONTROLS - 1)]
+    eps += [ep(rng.choice(clean), "control") for _ in range(N_CONTROLS - 1)]
     eps += [ep(rng.choice(others), "target") for _ in range(N_TARGETS)]
     withheld = [f for f in families if getattr(f, "withheld", False)]
     used_withheld = False

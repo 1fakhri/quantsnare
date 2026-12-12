@@ -104,7 +104,7 @@
     },
     {
       "label": "ep-12",
-      "provider_slug": "novita",
+      "provider_slug": "fireworks",
       "declared_quant": "fp8",
       "role": "control",
       "family": null,
