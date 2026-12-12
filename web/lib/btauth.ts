@@ -29,7 +29,14 @@ export const HEADERS = {
 } as const;
 export { ALLOWED_SKEW_S, DEMO_HOTKEY_SS58, DEMO_HOTKEY_URI, MAX_AGE_S };
 
-export type AuthFailure = "malformed" | "wrong_receiver" | "stale" | "bad_signature" | "replayed" | "nonce_store_full";
+export type AuthFailure =
+  | "malformed"
+  | "wrong_receiver"
+  | "stale"
+  | "bad_signature"
+  | "not_allowed"
+  | "replayed"
+  | "nonce_store_full";
 export type AuthResult = { ok: true; sender: string; nonce: bigint } | { ok: false; reason: AuthFailure };
 
 export function buildPayload(p: {
@@ -112,6 +119,11 @@ export async function verifyBtauth(
     target: string | readonly string[];
     selfSs58: string;
     nonceStore: NonceStore;
+    /**
+     * The caller check, run after the signature verifies and before the nonce is recorded (as the
+     * SDK's PermitGatedNonceStore does), so a signer who isn't allowed in can't fill the store.
+     */
+    allowed?: (sender: string) => boolean;
     nowNs?: bigint;
   },
 ): Promise<AuthResult> {
@@ -159,6 +171,7 @@ export async function verifyBtauth(
     }
   });
   if (!valid) return fail("bad_signature");
+  if (opts.allowed && !opts.allowed(sender)) return fail("not_allowed");
 
   const stored = opts.nonceStore.checkAndStore(sender, nonce);
   if (stored === "replayed") return fail("replayed");

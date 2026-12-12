@@ -1,0 +1,10 @@
+caller     5HStM5GogAMDavcNZFJfcDBNA2rEA6aQKfHenYqcBY4gkXWV  (public demo hotkey)
+GET        https://quantsnare.vercel.app/api/v1/verdicts?model=qwen/qwen3.8-27b
+HTTP       200
+signature  VALID (sr25519 over payload_json, validator 5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm)
+round      1 · qwen/qwen3.8-27b · generated 2026-12-11T07:18:22Z
+  alibaba                      P(degraded) 0.5453  uncertain
+  nebius/fp4                   P(degraded) 0.4084  uncertain
+  parasail/fp8                 P(degraded) 0.0659  clean
+  primeintellect/flex          P(degraded) 0.0344  clean
+ignore     {"provider": {"ignore": []}}

@@ -119,6 +119,24 @@ describe("btauth/1 against SDK-signed requests", () => {
   });
 });
 
+describe("caller gate (before the nonce is recorded)", () => {
+  it("a validly signed request from a sender that isn't allowed is refused and stores nothing", async () => {
+    const [get] = sdk.cases;
+    const store = new NonceStore();
+    const opts = { method: "GET", target: get.path, selfSs58: sdk.receiver_ss58, nonceStore: store, nowNs: NOW };
+    const r = await verifyBtauth(headersOf(get.headers), new Uint8Array(), { ...opts, allowed: () => false });
+    expect(r).toEqual({ ok: false, reason: "not_allowed" });
+    expect(store.size).toBe(0);
+    // a forged request never reaches the gate
+    const seen: string[] = [];
+    const bad = { ...get.headers, "X-Bittensor-Signature": "0x" + "00".repeat(64) };
+    await verifyBtauth(headersOf(bad), new Uint8Array(), { ...opts, allowed: (s) => (seen.push(s), true) });
+    expect(seen).toEqual([]);
+    expect(await verifyBtauth(headersOf(get.headers), new Uint8Array(), { ...opts, allowed: (s) => s === sdk.demo_ss58 })).toMatchObject({ ok: true });
+    expect(store.size).toBe(1);
+  });
+});
+
 describe("demo hotkey", () => {
   it("is the public dev-URI keypair //QuantsnareJudgeDemo, the same in Python and TS", async () => {
     expect(await demoAddress()).toBe(DEMO_HOTKEY_SS58);

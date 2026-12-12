@@ -18,11 +18,12 @@ import {
   PY_VERIFY_SNIPPET,
   REQUEST_HEADERS,
   SIGNED_PAYLOAD_LINES,
-  SITE_URL,
   TS_VERIFY_SNIPPET,
   apiExampleBody,
   callApiCommand,
+  callApiExpected,
   hashCheckCommand,
+  hashCheckExpected,
 } from "@/lib/judgeDocs";
 import { networkLabel, verifyCommand } from "@/lib/round";
 import type { Scoreboard } from "@/lib/schema";
@@ -144,14 +145,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 }
               />
               <Expected className="mt-3">
-                {m.round ? (
-                  <>
-                    <span className="break-all">{m.round.plan_hash ?? "—"}</span>
-                    {"\n"}MATCH
-                  </>
-                ) : (
-                  "the round's plan_hash, then MATCH"
-                )}
+                <span className="break-all">{hashCheckExpected(m.round?.plan_hash)}</span>
               </Expected>
             </div>
           </div>
@@ -252,7 +246,9 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
             >
               <CopyField label="curl + sha256 (runs now)" value={hashCheckCommand(blobBase, n)} />
               <CopyField label="quantsnare CLI (staged)" value={`uvx ${verifyCommand(n, validator)}`} />
-              <Expected>{`round ${n} … plan sha256 (recomputed) <hash> … on-chain commitment <hash>\nMATCH`}</Expected>
+              <Expected label="Expected from curl + sha256">
+                <span className="break-all">{hashCheckExpected(m.round?.plan_hash)}</span>
+              </Expected>
             </Step>
 
             <Step
@@ -271,7 +267,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               }
             >
               <CopyField label="Signed API call" value={callApiCommand(validator)} />
-              <Expected>{callApiExpected(m.list, validator)}</Expected>
+              <Expected>{callApiExpected(m.list?.payload ?? null, m.list?.validatorSs58 ?? null)}</Expected>
             </Step>
 
             <Step
@@ -280,11 +276,8 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               title="Run the reference miner"
               body={
                 <>
-                  The quickstart is in the README under{" "}
-                  <a href={`${REPO_URL}#run-a-miner`} className="text-fg-1 underline decoration-line-strong underline-offset-4 hover:decoration-fg-2">
-                    Run a miner
-                  </a>
-                  . The repo is private until submission.
+                  The quickstart is in the README under &ldquo;Run a miner&rdquo;. The repo goes public at submission;
+                  until then the command below won&apos;t clone.
                 </>
               }
             >
@@ -398,34 +391,15 @@ function Step({ n, state, title, body, children }: { n: number; state: Live; tit
   );
 }
 
-function Expected({ children, className }: { children: ReactNode; className?: string }) {
+function Expected({ children, className, label = "Expected" }: { children: ReactNode; className?: string; label?: string }) {
   return (
     <div className={cn("min-w-0", className)}>
-      <p className="eyebrow">Expected</p>
+      <p className="eyebrow">{label}</p>
       <pre className="mt-1.5 overflow-x-auto rounded-control border border-line bg-bg px-3 py-2 font-mono text-label leading-relaxed whitespace-pre-wrap break-words text-fg-2">
         {children}
       </pre>
     </div>
   );
-}
-
-/** What call_api.py prints for the current signed list (placeholders before the first reveal). */
-function callApiExpected(list: Scoreboard["verdicts"], validator: string): string {
-  const lines = [
-    `caller     ${DEMO.ss58}  (public demo hotkey)`,
-    `GET        ${SITE_URL}${API_PATH}?model=${list?.payload.model ?? DEFAULT_MODEL}`,
-    "HTTP       200",
-    `signature  VALID (sr25519 over payload_json, validator ${shortKey(validator)})`,
-  ];
-  if (!list) return [...lines.slice(0, 2), "HTTP       503  {\"error\":\"no_revealed_round\"}  (until the first reveal)"].join("\n");
-  const p = list.payload;
-  const flagged = p.verdicts.filter((v) => v.status === "flagged").map((v) => v.provider_slug).sort();
-  return [
-    ...lines,
-    `round      ${p.round_id} · ${p.model} · generated ${p.generated_at}`,
-    `           ${p.verdicts.length} verdicts`,
-    `ignore     ${JSON.stringify({ provider: { ignore: flagged } })}`,
-  ].join("\n");
 }
 
 function ApiDocs({ list, model }: { list: Scoreboard["verdicts"]; model: string }) {

@@ -21,7 +21,13 @@
  *   fallback   index + verdicts every 2 h                     =  24/day ->   720 / 30 d
  *   old rounds at most the 50 indexed revealed rounds, daily  <= 50/day -> 1,500 / 30 d
  *   copier adversary + `quantsnare verify`                    ~  50/day -> 1,500 / 30 d
- *   unlisted / 404 round ids: 0 (never fetched; Next caches only 200s, so a 404 would re-read)
+ *   unlisted / 404 round ids: 0 (never fetched)
+ *   missing documents: 0 extra. Next's fetch cache keeps only 200s, so each read also goes through
+ *              an unstable_cache entry with the same tags and revalidate that keeps a 404 (or bad
+ *              JSON) as a value: a missing index.json or verdicts/latest.json costs one read per
+ *              ping or 2 h fallback, the same lines as above, however often pages or the API ask
+ *   outages:   a failed read (network, 5xx) isn't cached by Next; each instance remembers it for
+ *              FAILURE_MEMO_S = 60 s and answers FeedUnavailableError without a fetch meanwhile
  *   total <= 7,470 at the configured write cap (8,720 at the Hobby write limit), < 10,000
  * In practice it is far lower: re-reading an unchanged blob is a CDN HIT (not charged; the store
  * holds objects for hours past their 60 s max-age and purges on overwrite), so the settle pass and
@@ -50,14 +56,17 @@
  *
  * Buyer API (Task 15, GET /api/v1/verdicts, dynamic per request): index.json (registered_hotkeys)
  * and verdicts/latest.json through getApiView, both the shared "latest" data-cache entries above.
- * A call never reads the store itself (the route test counts fetches and checks their cache
- * options), so API traffic adds nothing to the budget; it is also rate-limited before any read.
+ * A call never reads the store itself, present or missing (the route test counts fetches, their
+ * cache options and the cache entries' tags, including repeated 503s while the list is missing and
+ * a 60 s quiet period after a failed read), so API traffic adds nothing to the budget; it is also
+ * rate-limited before any read. Pages share the same read path, so the same holds for them.
  *
  * Errors: a 404 is null; a malformed document is null plus a console warning; an unreachable store
  * (network error, 5xx) throws FeedUnavailableError, so ISR keeps serving the last good page and a
  * first render falls back to the error boundary instead of caching an error page.
  */
 import "server-only";
+import { unstable_cache } from "next/cache";
 import type { ZodType } from "zod";
 import {
   IndexSchema,
@@ -106,7 +115,10 @@ const MALFORMED = Symbol("malformed");
  */
 export type DocReader = (path: string, tags: string[], revalidate: number) => Promise<unknown>;
 
-const blobRead: DocReader = async (path, tags, revalidate) => {
+/** What a read found, as a plain JSON value so Next's cache can hold it (misses included). */
+type ReadOutcome = { found: true; body: unknown } | { found: false; malformed: boolean };
+
+async function fetchDoc(path: string, tags: string[], revalidate: number): Promise<ReadOutcome> {
   let res: Response;
   try {
     res = await fetch(`${blobBase()}/${path}`, { next: { tags, revalidate } });
@@ -114,13 +126,40 @@ const blobRead: DocReader = async (path, tags, revalidate) => {
     if (err instanceof FeedUnavailableError) throw err;
     throw new FeedUnavailableError(`${path}: ${(err as Error).name}`);
   }
-  if (res.status === 404) return null;
+  if (res.status === 404) return { found: false, malformed: false };
   if (!res.ok) throw new FeedUnavailableError(`${path}: HTTP ${res.status}`);
   try {
-    return await res.json();
+    return { found: true, body: await res.json() };
   } catch {
-    return MALFORMED;
+    return { found: false, malformed: true };
   }
+}
+
+/** A failed read answers again without a fetch for this long (per instance): an outage isn't hammered. */
+export const FAILURE_MEMO_S = 60;
+const failures = new Map<string, { until: number; message: string }>();
+
+/** Test hook (vitest.setup.ts): forget remembered store failures. */
+export function forgetFeedFailures() {
+  failures.clear();
+}
+
+const blobRead: DocReader = async (path, tags, revalidate) => {
+  const failed = failures.get(path);
+  if (failed && Date.now() < failed.until) throw new FeedUnavailableError(failed.message);
+  let outcome: ReadOutcome;
+  try {
+    // Next's fetch cache keeps only 200s; this entry also keeps a 404 or bad JSON, under the same
+    // tags and revalidate, so a missing document is re-read once per ping or fallback, not per call.
+    outcome = await unstable_cache(() => fetchDoc(path, tags, revalidate), ["qs-blob-doc", path], { tags, revalidate })();
+  } catch (err) {
+    if (err instanceof FeedUnavailableError && !err.message.includes("BLOB_BASE_URL")) {
+      failures.set(path, { until: Date.now() + FAILURE_MEMO_S * 1000, message: err.message.replace(/^round feed unavailable: /, "") });
+    }
+    throw err;
+  }
+  failures.delete(path);
+  return outcome.found ? outcome.body : outcome.malformed ? MALFORMED : null;
 };
 
 function validate<T>(path: string, raw: unknown, schema: ZodType<T>): T | null {

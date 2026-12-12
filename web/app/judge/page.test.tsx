@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import indexFixture from "@/lib/fixtures/index.json";
 import roundFixture from "@/lib/fixtures/round-1-revealed.json";
 import verdictsFixture from "@/lib/fixtures/verdicts-latest.json";
+import { callApiExpected } from "@/lib/judgeDocs";
+import { VerdictPayloadSchema } from "@/lib/schema";
 import { DEMO_HOTKEY_SS58 } from "@/lib/buyerApi";
 import JudgePage from "./page";
 
@@ -64,6 +66,14 @@ describe("/judge", () => {
     expect(pres.some((t) => t.includes(`"payload_json": ${JSON.stringify(verdictsFixture.payload_json)}`))).toBe(true);
     expect(screen.getAllByText(new RegExp(DEMO_HOTKEY_SS58)).length).toBeGreaterThan(0);
     expect(screen.getByRole("heading", { name: "Known limits" })).toBeTruthy();
+    // the Expected blocks are the commands' real output (lib/judgeDocs.test.ts ties them to recordings)
+    const preText = pres.map((t) => t.replace(/\r\n/g, "\n"));
+    expect(preText.filter((t) => t === `${roundFixture.plan_hash}\nMATCH`).length).toBe(2); // hero + step 3
+    const payload = VerdictPayloadSchema.parse(JSON.parse(verdictsFixture.payload_json));
+    expect(preText).toContain(callApiExpected(payload, verdictsFixture.validator_ss58));
+    // step 5: plain text, no link into the private repo's README
+    expect(document.querySelector('main a[href*="github.com"]')).toBeNull();
+    expect(screen.getByText(/The repo goes public at submission/)).toBeTruthy();
   });
 
   it("zero revealed rounds: placeholders and an honest notice, no crash", async () => {
@@ -72,7 +82,7 @@ describe("/judge", () => {
     expect(screen.getByText("No round has been revealed yet.")).toBeTruthy();
     expect(copyValue("Recompute a round's plan hash")).toContain("/rounds/1.json");
     expect(copyValue("Signed API call")).toContain("--receiver <validator ss58>");
-    expect(screen.getByText(/HTTP\s+503\s+\{"error":"no_revealed_round"\}\s+\(until the first reveal\)/)).toBeTruthy();
+    expect(screen.getByText(/HTTP\s+503\s+\{"error":"no_revealed_round"\}$/)).toBeTruthy();
     // the docs still show a real signed list as the example
     expect(screen.getByText(/200 · example/)).toBeTruthy();
   });

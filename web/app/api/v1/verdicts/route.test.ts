@@ -5,7 +5,24 @@ import { DEMO_HOTKEY_SS58 } from "@/lib/btauth";
 import { signRequest } from "@/lib/btauth.testing";
 import indexFixture from "@/lib/fixtures/index.json";
 import verdictsFixture from "@/lib/fixtures/verdicts-latest.json";
+import { nextCache } from "@/test/nextCache";
 import { GET } from "./route";
+
+/* Next's cache: test/nextCache.ts in "store" mode (one entry per key, a missing document included). */
+const cacheCalls = nextCache.calls;
+const cacheStore = nextCache.store;
+vi.mock("next/cache", () => ({
+  unstable_cache:
+    <T,>(cb: () => Promise<T>, keyParts: string[], opts: { tags?: string[]; revalidate?: number | false } = {}) =>
+    async () => {
+      const key = keyParts.join("|");
+      cacheCalls.push({ key, tags: opts.tags ?? [], revalidate: opts.revalidate });
+      if (cacheStore.has(key)) return cacheStore.get(key) as T;
+      const value = await cb(); // a throw is not cached, as in Next
+      cacheStore.set(key, value);
+      return value;
+    },
+}));
 
 /*
  * verdicts-latest.json is the live signed list: payload_json signed by the validator hotkey with the
@@ -27,6 +44,7 @@ function freshIp() {
 }
 
 function serve(docs: Docs) {
+  cacheStore.clear(); // new documents: as if the validator's ping expired the "latest" tag
   fetchMock = vi.fn(async (url: string) => {
     const path = String(url).slice(BASE.length + 1);
     if (!(path in docs)) return new Response("not found", { status: 404 });
@@ -54,6 +72,7 @@ async function json(res: Response) {
 }
 
 beforeEach(() => {
+  nextCache.mode = "store";
   vi.stubEnv("BLOB_BASE_URL", BASE);
   vi.spyOn(console, "warn").mockImplementation(() => {});
   serve(LIVE);
@@ -116,18 +135,72 @@ describe("GET /api/v1/verdicts: 200", () => {
     expect((await GET(req(encoded, { ...h, "x-real-ip": freshIp() }))).status).toBe(401);
   });
 
+  it("spellings: lowercase %2f is accepted; %252F, or an extra parameter, never matches a signature over /", async () => {
+    const sign = (target: string) => signRequest({ method: "GET", target, receiver: VALIDATOR });
+    const send = async (target: string, h: Record<string, string>) =>
+      (await GET(req(target, { ...h, "x-real-ip": freshIp() }))).status;
+    const lower = "/api/v1/verdicts?model=qwen%2fqwen3.8-27b";
+    expect(await send(lower, await sign(TARGET))).toBe(200);
+    expect(await send(lower, await sign(lower))).toBe(200);
+    expect(await send("/api/v1/verdicts?model=qwen%252Fqwen3.8-27b", await sign(TARGET))).toBe(401);
+    expect(await send(`${TARGET}&x=1`, await sign(TARGET))).toBe(401);
+    expect(await send("/api/v1/verdicts?model=qwen%2Fqwen3.8-27b&x=1", await sign(TARGET))).toBe(401);
+  });
+
   it("reads only the two cached documents: zero uncached Blob reads per call", async () => {
     for (let i = 0; i < 3; i++) {
       fetchMock.mockClear();
       expect((await GET(await signed({ ip: freshIp() }))).status).toBe(200);
       const calls = fetchMock.mock.calls.map(([url, init]) => ({ path: String(url).slice(BASE.length + 1), init }));
-      expect(calls.map((c) => c.path).sort()).toEqual(["index.json", "verdicts/latest.json"]);
+      // first call fills the cache (2 tagged reads); every later call is served from it
+      expect(calls.map((c) => c.path).sort()).toEqual(i === 0 ? ["index.json", "verdicts/latest.json"] : []);
       for (const { init } of calls) {
         expect(init.cache).toBeUndefined(); // never "no-store"
         expect(init.next.tags).toEqual(["latest"]); // on-demand revalidation by the validator's ping
-        expect(init.next.revalidate).toBeGreaterThanOrEqual(3600); // a Next data-cache entry, not a per-request read
+        expect(init.next.revalidate).toBeGreaterThanOrEqual(3600);
       }
     }
+    for (const c of cacheCalls) {
+      expect(c.tags).toEqual(["latest"]); // a reveal's ping expires it
+      expect(c.revalidate).toBe(7200); // fallback <= 7200 s
+    }
+  });
+
+  it("a missing signed list is cached too: repeated anonymous 503s make 0 Blob reads", async () => {
+    serve({ "index.json": indexFixture }); // a fresh store between the first seal and the first reveal
+    expect((await GET(req(TARGET, { "x-real-ip": freshIp() }))).status).toBe(503);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    fetchMock.mockClear();
+    for (let i = 0; i < 5; i++) {
+      expect((await GET(req(TARGET, { "x-real-ip": freshIp() }))).status).toBe(503);
+      expect((await GET(await signed({ ip: freshIp() }))).status).toBe(503);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    serve({}); // no index either (before the first seal)
+    cacheStore.clear();
+    await GET(req(TARGET, { "x-real-ip": freshIp() }));
+    fetchMock.mockClear();
+    await GET(req(TARGET, { "x-real-ip": freshIp() }));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("an unreachable store isn't hammered: after a failed read, calls answer 503 without a read for 60 s", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const failing = vi.fn(async () => new Response("boom", { status: 502 }));
+    vi.stubGlobal("fetch", failing);
+    expect(await json(await GET(req(TARGET, { "x-real-ip": freshIp() })))).toEqual({ error: "feed_unavailable" });
+    const after = failing.mock.calls.length;
+    expect(after).toBeGreaterThan(0);
+    for (let i = 0; i < 5; i++) {
+      expect((await GET(await signed({ ip: freshIp() }))).status).toBe(503);
+    }
+    expect(failing).toHaveBeenCalledTimes(after);
+    vi.setSystemTime(Date.now() + 61_000);
+    serve(LIVE);
+    // unsigned (a signer nonce 61 s ahead would outlive this test): past the feed, so a 401
+    expect((await GET(req(TARGET, { "x-real-ip": freshIp() }))).status).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
   });
 });
 
@@ -163,6 +236,18 @@ describe("GET /api/v1/verdicts: errors", () => {
     expect(await json(res)).toEqual({ error: "not_registered" });
     serve({ ...LIVE, "index.json": withRegistered(["5SomeoneElse"]) });
     expect((await GET(await signed({ ip: freshIp(), uri: "//Alice" }))).status).toBe(403);
+  });
+
+  it("an unregistered caller is refused before its nonce is recorded (cannot fill the nonce store)", async () => {
+    const ip = freshIp();
+    const first = await signed({ ip, uri: "//Alice" });
+    const again = new Request(first.url, { headers: first.headers });
+    expect((await GET(first)).status).toBe(403);
+    // had the nonce been stored, the identical request would now be a replay (401); once Alice is
+    // registered it goes through, so the 403 wrote nothing
+    serve({ ...LIVE, "index.json": withRegistered([ALICE]) });
+    cacheStore.clear();
+    expect((await GET(again)).status).toBe(200);
   });
 
   it("400 without ?model=, 404 unknown_model listing the served model", async () => {
@@ -251,6 +336,16 @@ describe("GET /api/v1/verdicts: limits (charged before verification)", () => {
     }
     const res = await GET(req(TARGET, { "x-forwarded-for": "198.51.100.1", "X-Bittensor-Hotkey": hotkey }));
     expect(res.status).toBe(429);
+  });
+
+  it("IPv6 callers share one per-IP bucket per /64; another /64 has its own", async () => {
+    const prefix = `2001:db8:${(++ipCounter).toString(16)}:1`;
+    for (let i = 0; i < 120; i++) {
+      // a different address in the same /64 each time, and a different claimed hotkey
+      await GET(req(TARGET, { "x-real-ip": `${prefix}::${i.toString(16)}`, "X-Bittensor-Hotkey": `5V6Rotate${i}` }));
+    }
+    expect((await GET(await signed({ ip: `${prefix}:ffff:ffff:ffff:fffe` }))).status).toBe(429);
+    expect((await GET(await signed({ ip: `2001:db8:${(++ipCounter).toString(16)}:2::1` }))).status).toBe(200);
   });
 
   it("the claimed hotkey is the raw header truncated to 64 chars", async () => {

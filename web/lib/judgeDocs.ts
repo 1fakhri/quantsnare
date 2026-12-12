@@ -13,7 +13,8 @@ import {
   apiBody,
   type ApiBody,
 } from "./buyerApi";
-import { VerdictPayloadSchema } from "./schema";
+import { pyFloatRepr } from "./canonical";
+import { VerdictPayloadSchema, type VerdictPayload } from "./schema";
 
 export const SITE_URL = "https://quantsnare.vercel.app";
 export const DEFAULT_MODEL = "qwen/qwen3.8-27b";
@@ -27,6 +28,45 @@ export function hashCheckCommand(blobBase: string, roundId: number): string {
     `plan = json.dumps(d["plan"], sort_keys=True, separators=(",", ":"))`,
     `h = hashlib.sha256(plan.encode()).hexdigest()`,
     `print(h); print("MATCH" if h == d["plan_hash"] else "MISMATCH")'`,
+  ].join("\n");
+}
+
+/**
+ * What hashCheckCommand prints, exactly: the recomputed hash, then MATCH (lib/fixtures/
+ * hash-check-output.txt is a real run against round 1).
+ */
+export function hashCheckExpected(planHash: string | null | undefined): string {
+  return `${planHash ?? "<the round's plan_hash>"}\nMATCH`;
+}
+
+/** Python's urllib.parse.quote(s, safe="/"), for the model in the request path. */
+function pyQuote(s: string): string {
+  return Array.from(new TextEncoder().encode(s), (b) => {
+    const c = String.fromCharCode(b);
+    return /[A-Za-z0-9_.\-~/]/.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, "0")}`;
+  }).join("");
+}
+
+/**
+ * What callApiCommand prints, exactly, for this signed list (scripts/call_api.py's format;
+ * lib/fixtures/call-api-output.txt is a real run against the live list). Before the first reveal
+ * the call stops at the 503.
+ */
+export function callApiExpected(payload: VerdictPayload | null, validatorSs58: string | null): string {
+  const model = payload?.model ?? DEFAULT_MODEL;
+  const head = [
+    `caller     ${DEMO_HOTKEY_SS58}  (public demo hotkey)`,
+    `GET        ${SITE_URL}${API_PATH}?model=${pyQuote(model)}`,
+  ];
+  if (!payload) return [...head, "HTTP       503", '{"error":"no_revealed_round"}'].join("\n");
+  const ignore = [...new Set(payload.verdicts.filter((v) => v.status === "flagged").map((v) => v.provider_slug))].sort();
+  return [
+    ...head,
+    "HTTP       200",
+    `signature  VALID (sr25519 over payload_json, validator ${validatorSs58 ?? "<validator hotkey>"})`,
+    `round      ${payload.round_id} · ${payload.model} · generated ${payload.generated_at}`,
+    ...payload.verdicts.map((v) => `  ${v.provider_slug.padEnd(28)} P(degraded) ${pyFloatRepr(v.p).padEnd(7)} ${v.status}`),
+    `ignore     {"provider": {"ignore": [${ignore.map((x) => JSON.stringify(x)).join(", ")}]}}`,
   ].join("\n");
 }
 
@@ -64,7 +104,7 @@ export const API_ERRORS: { status: number; code: string; when: string }[] = [
   {
     status: 429,
     code: "rate_limited",
-    when: `Over ${API_LIMITS.perHotkeyIp.points} per ${API_LIMITS.perHotkeyIp.duration / 60} min per (hotkey, IP), or ${API_LIMITS.perIp.points} per ${API_LIMITS.perIp.duration / 60} min per IP. Charged before the signature is checked; see Retry-After.`,
+    when: `Over ${API_LIMITS.perHotkeyIp.points} per ${API_LIMITS.perHotkeyIp.duration / 60} min per (hotkey, IP), or ${API_LIMITS.perIp.points} per ${API_LIMITS.perIp.duration / 60} min per IP (IPv6: per /64). Charged before the signature is checked; see Retry-After.`,
   },
   { status: 503, code: "no_revealed_round", when: "No round has been revealed yet, or the signed list is missing or unreadable." },
   { status: 503, code: "feed_unavailable", when: "The public round store can't be reached." },

@@ -13,9 +13,11 @@ import { chargeApi } from "@/lib/limiter";
  *   3. charge the limiter on (claimed hotkey, IP) and IP -> 429 + Retry-After
  *   4. read index.json + verdicts/latest.json from the Next data cache (never a per-request Blob
  *      read); the receiver is the list's validator_ss58 -> 503 when there is no list
- *   5. btauth/1: signature, receiver, freshness (30 s), then the nonce -> 401 (generic)
- *   6. caller: registered_hotkeys from the index, or the public demo hotkey -> 403
- *   7. ?model= -> 400 missing, 404 not the signed list's model
+ *   5. btauth/1: receiver, freshness (30 s), signature -> 401 (generic)
+ *   6. caller: registered_hotkeys from the index, or the public demo hotkey -> 403, checked before
+ *      the nonce is recorded (an outsider's valid signatures never fill the nonce store)
+ *   7. the nonce -> 401 on a replay
+ *   8. ?model= -> 400 missing, 404 not the signed list's model
  * The data read (4) sits before verification because the receiver comes from the signed list; it
  * is a data-cache hit, so unauthenticated traffic still costs no Blob operation.
  *
@@ -83,19 +85,19 @@ export async function GET(request: Request): Promise<Response> {
   if (!list || !list.validatorSs58) return error(503, "no_revealed_round");
 
   const url = new URL(request.url);
+  const registered = new Set(view.index?.registered_hotkeys ?? []);
   const auth = await verifyBtauth(request.headers, new Uint8Array(), {
     method: request.method,
     target: receivedTargets(url),
     selfSs58: list.validatorSs58,
     nonceStore: nonces,
+    allowed: (sender) => sender === DEMO_HOTKEY_SS58 || registered.has(sender),
   });
   if (!auth.ok) {
+    if (auth.reason === "not_allowed") return error(403, "not_registered");
     if (auth.reason === "nonce_store_full") return error(429, "rate_limited", {}, { "retry-after": "60" });
     return error(401, "unauthorized");
   }
-
-  const registered = view.index?.registered_hotkeys ?? [];
-  if (auth.sender !== DEMO_HOTKEY_SS58 && !registered.includes(auth.sender)) return error(403, "not_registered");
 
   const model = url.searchParams.get("model");
   if (!model) return error(400, "missing_model");
