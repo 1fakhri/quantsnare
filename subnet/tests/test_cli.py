@@ -2,6 +2,7 @@
 verify_round itself is covered end to end in test_validator.py."""
 
 import asyncio
+from pathlib import Path
 
 import httpx
 import pytest
@@ -101,7 +102,8 @@ async def test_verify_defaults_to_the_site_proxy(monkeypatch, tmp_path, capsys):
     seen = _verify_env(monkeypatch, tmp_path)
     assert cli.SITE_DATA_URL == "https://quantsnare.vercel.app/data"
     assert await cli.run_verify(3) == 2  # 404: not revealed yet
-    assert seen == ["https://quantsnare.vercel.app/data/rounds/3.json"]
+    assert seen == ["https://quantsnare.vercel.app/data/rounds/3.json",
+                    "https://quantsnare.vercel.app/data/index.json"]  # 404: index read once
     out = capsys.readouterr().out
     assert "quantsnare.vercel.app/data/rounds/3.json" in out
     assert "blob.vercel-storage.com" not in out and "secret-store" not in out
@@ -111,21 +113,99 @@ async def test_verify_needs_no_store_url(monkeypatch, tmp_path):
     seen = _verify_env(monkeypatch, tmp_path)
     monkeypatch.delenv("BLOB_BASE_URL", raising=False)
     assert await cli.run_verify(5) == 2  # no SystemExit for a missing BLOB_BASE_URL
-    assert seen == ["https://quantsnare.vercel.app/data/rounds/5.json"]
+    assert seen[0] == "https://quantsnare.vercel.app/data/rounds/5.json"
 
 
 async def test_verify_base_url_env_override(monkeypatch, tmp_path):
     seen = _verify_env(monkeypatch, tmp_path)
     monkeypatch.setenv("QS_VERIFY_BASE_URL", "http://localhost:3000/data/")
     await cli.run_verify(2)
-    assert seen == ["http://localhost:3000/data/rounds/2.json"]
+    assert seen[0] == "http://localhost:3000/data/rounds/2.json"
 
 
 async def test_verify_base_url_flag_beats_env(monkeypatch, tmp_path):
     seen = _verify_env(monkeypatch, tmp_path)
     monkeypatch.setenv("QS_VERIFY_BASE_URL", "http://localhost:3000/data")
     await cli.run_verify(2, base_url="https://mirror.example/data")
-    assert seen == ["https://mirror.example/data/rounds/2.json"]
+    assert seen[0] == "https://mirror.example/data/rounds/2.json"
+
+
+# ---- verify explains rounds the site cannot serve (review I1) ----------------------------
+
+SITE = "https://quantsnare.vercel.app/data"
+
+
+def _site(index: dict | None, *, round_status: int = 404, index_status: int = 200):
+    """A MockTransport client: rounds/<id>.json -> round_status, index.json -> the index."""
+    seen: list[str] = []
+
+    def route(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        if req.url.path.endswith("/index.json"):
+            if index is None:
+                return httpx.Response(index_status, json={"error": "feed_unavailable"})
+            return httpx.Response(200, json=index)
+        return httpx.Response(round_status, json={"error": "not_found"})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(route)), seen
+
+
+def _index(*entries: tuple[int, str]) -> dict:
+    return {"status": "running", "rounds": [{"id": i, "status": s} for i, s in entries]}
+
+
+async def _verify(http, round_id: int, wait_s: float = 90.0) -> int:
+    # a 90 s wait budget: returning within 2 s proves there was no wait
+    return await asyncio.wait_for(cli.verify_round(
+        round_id, base_url=SITE, chain=_FakeChain(None), http=http, wait_s=wait_s,
+        poll_s=0.01), 2)
+
+
+async def test_verify_round_older_than_the_window_exits_at_once(capsys):
+    http, seen = _site(_index((60, "sealed"), (59, "revealed"), (11, "revealed")))
+    assert await _verify(http, 3) == 2
+    assert seen == ["/data/rounds/3.json", "/data/index.json"]
+    out = capsys.readouterr().out
+    assert "outside the site's window" in out and "11" in out and "60" in out
+    assert "--base-url" in out and "not revealed yet" not in out
+
+
+async def test_verify_round_listed_revealed_but_not_served_exits_at_once(capsys):
+    http, seen = _site(_index((12, "revealed"), (11, "revealed")))
+    assert await _verify(http, 12) == 2
+    assert seen == ["/data/rounds/12.json", "/data/index.json"]
+    out = capsys.readouterr().out
+    assert "site cache" in out and "--base-url" in out and "not revealed yet" not in out
+
+
+async def test_verify_round_not_revealed_yet_still_waits(capsys):
+    """The current round (sealed) and the next one are worth the wait; the index is read once."""
+    for rid in (12, 13):
+        http, seen = _site(_index((12, "sealed"), (11, "revealed")))
+        assert await _verify(http, rid, wait_s=0.05) == 2
+        assert seen.count("/data/index.json") == 1 and seen.count(f"/data/rounds/{rid}.json") > 1
+        assert "not revealed yet" in capsys.readouterr().out
+
+
+async def test_verify_unreadable_index_falls_back_to_waiting(capsys):
+    http, seen = _site(None, index_status=404)
+    assert await _verify(http, 3, wait_s=0.05) == 2
+    assert seen.count("/data/index.json") == 1
+    assert "not revealed yet" in capsys.readouterr().out
+
+
+async def test_verify_503_is_site_feed_unavailable(capsys):
+    http, seen = _site(_index((11, "revealed")), round_status=503)
+    assert await _verify(http, 11) == 2
+    assert seen == ["/data/rounds/11.json"]
+    out = capsys.readouterr().out
+    assert "site feed unavailable" in out and "not revealed yet" not in out
+
+
+def test_verify_wait_comment_names_the_site_cache():
+    src = Path(cli.__file__).read_text("utf-8")
+    line = next(ln for ln in src.splitlines() if ln.startswith("VERIFY_WAIT_S"))
+    assert "Blob CDN" not in line
 
 
 def test_verify_argparse_passes_base_url(monkeypatch):

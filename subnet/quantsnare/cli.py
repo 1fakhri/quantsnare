@@ -32,13 +32,17 @@ from pathlib import Path
 import httpx
 
 from .config import SITE_DATA_URL, WALLETS_DIR, Settings, load_settings
+from .store import MAX_ROUNDS
 
 log = logging.getLogger("quantsnare.cli")
 
 SERVE_RETRIES = 6
 SERVE_RETRY_S = 20.0
 MAX_DOC_BYTES = 2_000_000
-VERIFY_WAIT_S = 90.0  # > the Blob CDN's minimum 60 s cache
+# Waiting out "not revealed yet": the site proxy serves a round only once its cached index lists
+# it revealed, and the validator's revalidate ping expires that cache at the reveal and again ~65 s
+# later (web/lib/data.ts). 90 s covers the second expiry (and a direct store read's 60 s CDN TTL).
+VERIFY_WAIT_S = 90.0
 VERIFY_POLL_S = 10.0
 
 
@@ -77,6 +81,31 @@ def _revealed_fields(doc: dict) -> tuple[dict, int, str, int]:
     return plan, netuid, validator, block
 
 
+async def _not_servable(http: httpx.AsyncClient, base: str, round_id: int) -> str | None:
+    """After a 404, read index.json once: why waiting for this round would not help, or None
+    (the round may still be revealed soon, or the index is unreadable).
+
+    The site proxy serves a round only while its cached index lists it revealed, and the index
+    keeps the last MAX_ROUNDS (50): an id below the oldest listed one has left the window, and an id
+    the index already lists revealed is waiting on the site cache."""
+    _status, index, _note = await _fetch_json(http, f"{base}/index.json")
+    rounds = index.get("rounds") if isinstance(index, dict) else None
+    if not isinstance(rounds, list):
+        return None
+    listed = {r.get("id"): r.get("status") for r in rounds
+              if isinstance(r, dict) and type(r.get("id")) is int}
+    if not listed:
+        return None
+    oldest, newest = min(listed), max(listed)
+    if round_id < oldest:
+        return (f"outside the site's window: it serves only the last {MAX_ROUNDS} rounds "
+                f"(now {oldest}-{newest})")
+    if listed.get(round_id) == "revealed":
+        return ("listed as revealed but not served yet (not yet in the site cache); try again "
+                "in a few minutes")
+    return None
+
+
 async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.AsyncClient,
                        validator: str | None = None, wait_s: float = VERIFY_WAIT_S,
                        poll_s: float = VERIFY_POLL_S) -> int:
@@ -93,10 +122,22 @@ async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.Async
     url = f"{base}/rounds/{round_id}.json"
     loop = asyncio.get_running_loop()
     end = loop.time() + wait_s
+    index_read = False
     while True:
-        _status, doc, note = await _fetch_json(http, url)
+        status, doc, note = await _fetch_json(http, url)
         if isinstance(doc, dict) and doc.get("status") == "revealed" and "plan" in doc:
             break
+        if status == 503:  # the site proxy's feed_unavailable: waiting would not help
+            print(f"round {round_id}: site feed unavailable (HTTP 503) at {url}; try again later")
+            return 2
+        if status == 404 and not index_read:
+            index_read = True
+            reason = await _not_servable(http, base, round_id)
+            if reason:
+                print(f"round {round_id}: {reason}")
+                print("to verify it, pass --base-url (or QS_VERIFY_BASE_URL) with a mirror of "
+                      "the validator's documents")
+                return 2
         if loop.time() >= end:
             what = f"status {doc.get('status')!r}" if isinstance(doc, dict) else note
             print(f"round {round_id}: not revealed yet ({what}) at {url}")
