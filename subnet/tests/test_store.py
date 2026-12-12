@@ -590,3 +590,36 @@ async def test_hanging_ping_is_cut_off_by_a_hard_timeout(wallet, monkeypatch, ca
     assert loop.time() - t0 < 1.0
     assert len(blob.pings) == 1
     assert any("revalidate" in r.getMessage() for r in caplog.records)
+
+
+# ---- registered hotkeys (Task 15: who may call the web buyer API) -------------------------
+
+async def test_index_publishes_registered_hotkeys_at_seal_and_reveal_with_no_extra_put(
+        blob, wallet):
+    """The metagraph hotkeys ride on the two index writes a round already makes (public chain
+    data, so the writer invariant holds): sorted, de-duplicated, refreshed at each write."""
+    store = make_store(blob)
+    plan = a_plan()
+    store.set_registered_hotkeys(["5Zed", "5Amy", "5Zed"])
+    await run_pre_reveal(store, plan)
+    sealed_index = blob.puts[0][1]
+    assert sealed_index["registered_hotkeys"] == ["5Amy", "5Zed"]
+    assert_no_plan_secrets(sealed_index)
+    store.set_registered_hotkeys(["5Amy", "5Zed", "5New"])
+    await reveal(store, plan, wallet)
+    assert [r.url.params["pathname"] for r, _ in blob.puts] == [
+        "index.json", "rounds/7.json", "index.json", "verdicts/latest.json"]
+    assert blob.doc("index.json")["registered_hotkeys"] == ["5Amy", "5New", "5Zed"]
+
+
+async def test_registered_hotkeys_absent_until_set_and_kept_across_restart(blob, wallet):
+    store = make_store(blob)
+    plan = a_plan()
+    await run_pre_reveal(store, plan)
+    assert "registered_hotkeys" not in blob.doc("index.json")
+    store.set_registered_hotkeys(["5Amy"])
+    await reveal(store, plan, wallet)
+    again = make_store(blob)
+    await again.load()
+    await again.set_status("paused_credit")  # an index write before any metagraph read
+    assert blob.doc("index.json")["registered_hotkeys"] == ["5Amy"]

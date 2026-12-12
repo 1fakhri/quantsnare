@@ -437,6 +437,7 @@ class Validator:
         netuid = self.settings.netuid
         round_id = plan.round_id
         neurons = await self.chain.miners(netuid)
+        self.store.set_registered_hotkeys([n.hotkey for n in neurons])  # web API callers
         miners = self._select_miners(neurons)
         kinds = self._kinds()
         meta = {n.hotkey: (n.uid, kinds.get(n.hotkey, EXTERNAL)) for n in miners}
@@ -493,6 +494,7 @@ class Validator:
         head = scoring.headline(plan, verdicts, scores, unavailable) if valid else None
         signed = signed_verdict_list(self.wallet, model=plan.model, round_id=round_id,
                                      real_verdicts=real)
+        await self._refresh_registered(netuid)
         await self._publish("reveal", self.store.reveal_round(
             plan, scores, verdicts, real, head, cost, signed, unavailable=unavailable,
             miners=meta, ema=self.state.ema, weights=weights if weights_set else {}))
@@ -505,6 +507,16 @@ class Validator:
         return RoundOutcome(round_id, "revealed", reveal_round, digest, scores, dict(self.state.ema),
                             weights, weights_set, head, cost, unavailable, verdicts,
                             {hk: kind for hk, (_uid, kind) in meta.items()})
+
+    async def _refresh_registered(self, netuid: int) -> None:
+        """Re-read the metagraph for the reveal-time index (best effort: on failure the
+        seal-time list stands)."""
+        try:
+            neurons = await self.chain.miners(netuid)
+        except Exception as exc:
+            log.warning("could not refresh registered hotkeys (%s)", _brief(exc))
+            return
+        self.store.set_registered_hotkeys([n.hotkey for n in neurons])
 
     async def _set_weights(self, weights: dict[int, float]) -> bool:
         if not weights:

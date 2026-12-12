@@ -48,6 +48,10 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
                         incentive[kind] = [{round_id, value}]: chain incentive summed per kind,
                         read at the START of round round_id + 1 (lagged: round round_id's
                         commit-reveal weights need a reveal and an epoch to show up)
+                        registered_hotkeys = [ss58, ...] sorted: the subnet's metagraph hotkeys
+                        as of the latest seal or reveal (public chain data; the web buyer API
+                        admits these callers). Absent until the validator first sets it; carried
+                        by the index writes a round already makes, never an extra PUT
   verdicts/latest.json  {payload_json, signature_hex, validator_ss58}: the signed buyer list
 The read-write token is never logged and never appears in an exception message.
 
@@ -261,6 +265,7 @@ class Store:
         self._headline: dict | None = None
         self._rounds: list[dict] = []
         self._incentive: dict[str, list[dict]] = {}
+        self._registered: list[str] | None = None
         self._doc: dict | None = None
 
     def attach_budget(self, budget: WriteBudget) -> None:
@@ -292,6 +297,9 @@ class Store:
             self._incentive = {k: list(v) for k, v in (index.get("incentive") or {}).items()
                                if isinstance(v, list)}
             self._headline = index.get("headline")
+            registered = index.get("registered_hotkeys")
+            if isinstance(registered, list):
+                self._registered = sorted({h for h in registered if isinstance(h, str) and h})
         except (ValueError, AttributeError, TypeError):
             log.warning("index.json is malformed; starting a fresh index")
 
@@ -323,6 +331,8 @@ class Store:
             "rounds": self._rounds[:MAX_ROUNDS],
             "incentive": self._incentive,
         }
+        if self._registered is not None:
+            index["registered_hotkeys"] = self._registered
         await self._blob.put_json("index.json", index)
 
     def _set_entry(self, entry: dict) -> None:
@@ -330,6 +340,10 @@ class Store:
         self._rounds.insert(0, entry)
         self._rounds.sort(key=lambda r: r["id"], reverse=True)
         del self._rounds[MAX_ROUNDS:]
+
+    def set_registered_hotkeys(self, hotkeys: Collection[str]) -> None:
+        """The metagraph hotkeys (in memory; published with the next index write)."""
+        self._registered = sorted({h for h in hotkeys if h})
 
     def start_round(self, round_id: int, labels: list[str], reveal_drand_round: int) -> None:
         """Stage a new pre-reveal document in memory (no write)."""

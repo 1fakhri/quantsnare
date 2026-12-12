@@ -828,3 +828,47 @@ async def test_verify_malformed_or_oversized_document_exits_2(tmp_path, wallet, 
     monkeypatch.setattr(cli, "MAX_DOC_BYTES", 1000)
     assert await verify(env, out.round_id) == 2
     assert "larger than 1000 bytes" in capsys.readouterr().out
+
+
+async def test_index_registered_hotkeys_are_the_metagraph_at_seal_and_at_reveal(tmp_path, wallet):
+    """Task 15: the web API admits registered hotkeys from index.json; the validator writes the
+    metagraph hotkeys at seal and refreshes them at reveal (no extra PUT)."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2))])
+    first = list(env.chain.neurons)
+    late = Neuron(9, hk(9), "c", None, None, False, 0.0)
+    calls = 0
+    real_miners = env.chain.miners
+
+    async def miners(netuid):
+        nonlocal calls
+        calls += 1
+        return first if calls == 1 else [*first, late]
+
+    env.chain.miners = miners
+    out = await env.validator.run_round()
+    assert out.status == "revealed"
+    assert blob_puts(env) == ["index.json", f"rounds/{out.round_id}.json", "index.json",
+                              "verdicts/latest.json"]
+    sealed_index = env.blob.puts[0][1]
+    assert sealed_index["registered_hotkeys"] == sorted(n.hotkey for n in first)
+    assert env.blob.doc("index.json")["registered_hotkeys"] == sorted(
+        [n.hotkey for n in first] + [late.hotkey])
+    env.chain.miners = real_miners
+
+
+async def test_metagraph_refresh_failure_at_reveal_keeps_the_seal_time_list(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    calls = 0
+
+    async def miners(netuid):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("metagraph read failed")
+        return env.chain.neurons
+
+    env.chain.miners = miners
+    out = await env.validator.run_round()
+    assert out.status == "revealed"
+    assert env.blob.doc("index.json")["registered_hotkeys"] == sorted(
+        n.hotkey for n in env.chain.neurons)
