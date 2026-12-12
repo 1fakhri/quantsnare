@@ -157,7 +157,7 @@ describe("GET /api/v1/verdicts: 200", () => {
     }
     // the unstable_cache entries are the only cache layer (the fetch inside runs no-store), so the
     // ping's tag and the fallback are asserted on them
-    expect(new Set(cacheCalls.map((c) => c.key))).toEqual(new Set(["qs-blob-doc|index.json", "qs-blob-doc|verdicts/latest.json"]));
+    expect(new Set(cacheCalls.map((c) => c.key))).toEqual(new Set(["qs-blob-doc-v2|index.json", "qs-blob-doc-v2|verdicts/latest.json"]));
     for (const c of cacheCalls) {
       expect(c.tags).toEqual(["latest"]); // a reveal's ping expires it
       expect(c.revalidate).toBe(7200); // fallback <= 7200 s

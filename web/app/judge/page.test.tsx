@@ -50,7 +50,8 @@ describe("/judge", () => {
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Verify it yourself in 60 seconds");
     expect(screen.getByRole("button", { name: "Copy verify command" })).toBeTruthy();
     const cmd = copyValue("Recompute round 1's plan hash");
-    expect(cmd).toContain(`curl -s ${BASE}/rounds/1.json`);
+    expect(cmd.split("\n")[0]).toBe("curl -s https://quantsnare.vercel.app/data/rounds/1.json | python3 -c '");
+    expect(copyValue("curl + sha256 (runs now)")).toBe(cmd);
     expect(screen.getAllByText(roundFixture.plan_hash).length).toBeGreaterThan(0);
     expect(screen.getByText(/Local chain: the explorer link appears after the testnet deploy/)).toBeTruthy();
     expect(screen.queryByRole("link", { name: /taostats/i })).toBeNull(); // no dead explorer link
@@ -74,13 +75,18 @@ describe("/judge", () => {
     // step 5: plain text, no link into the private repo's README
     expect(document.querySelector('main a[href*="github.com"]')).toBeNull();
     expect(screen.getByText(/The repo goes public at submission/)).toBeTruthy();
+    // M-1: the documents come from the site's cache; the store origin is never published
+    expect(screen.getByText(/Documents are served from the site's cache of the validator's public store./)).toBeTruthy();
+    expect(screen.getByText("Proxied documents")).toBeTruthy();
+    expect(document.documentElement.outerHTML).not.toContain("blob.vercel-storage.com");
   });
 
   it("zero revealed rounds: placeholders and an honest notice, no crash", async () => {
     serve({});
     await renderJudge();
     expect(screen.getByText("No round has been revealed yet.")).toBeTruthy();
-    expect(copyValue("Recompute a round's plan hash")).toContain("/rounds/1.json");
+    expect(copyValue("Recompute a round's plan hash")).toContain("https://quantsnare.vercel.app/data/rounds/1.json");
+    expect(document.documentElement.outerHTML).not.toContain("blob.vercel-storage.com");
     expect(copyValue("Signed API call")).toContain("--receiver <validator ss58>");
     expect(screen.getByText(/HTTP\s+503\s+\{"error":"no_revealed_round"\}$/)).toBeTruthy();
     // the docs still show a real signed list as the example

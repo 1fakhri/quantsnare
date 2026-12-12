@@ -75,6 +75,8 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     expect(container.textContent).toContain("Built with Claude Code");
     // index.json once, the one revealed round once: nothing else
     expect(urls().sort()).toEqual(["index.json", "rounds/1.json"]);
+    // M-1: the validator's store origin is never published in a page
+    expect(document.documentElement.outerHTML).not.toContain("blob.vercel-storage.com");
   });
 
   it("no index yet: the empty state, no chart, no table", async () => {

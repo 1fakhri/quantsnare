@@ -32,9 +32,12 @@ x-subnet: &subnet
 services:
   chain:
     image: ghcr.io/raofoundation/subtensor-localnet:testnet
+    # Loopback only: //Alice is funded and sudo on this chain, and her key is public, so the RPC must
+    # never be reachable from the LAN or the internet. Services use ws://chain:9944 on the qs network;
+    # for remote access use an SSH tunnel.
     ports:
-      - "9944:9944"
-      - "9945:9945"
+      - "127.0.0.1:9944:9944"
+      - "127.0.0.1:9945:9945"
     networks: [qs]
 
   dev:

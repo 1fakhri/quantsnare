@@ -73,6 +73,8 @@ describe("/rounds/[id]: live data path", () => {
     expect(container.textContent).toContain("Built with Claude Code");
     // one index read and one round read, nothing else
     expect(urls().sort()).toEqual(["index.json", "rounds/1.json"]);
+    // M-1: the validator's store origin is never published in a page
+    expect(document.documentElement.outerHTML).not.toContain("blob.vercel-storage.com");
   });
 
   it("non-integer ids are a 404 with no read at all", async () => {

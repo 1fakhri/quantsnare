@@ -19,10 +19,14 @@ import { VerdictPayloadSchema, type VerdictPayload } from "./schema";
 export const SITE_URL = "https://quantsnare.vercel.app";
 export const DEFAULT_MODEL = "qwen/qwen3.8-27b";
 
-/** Step 3, the primary action: recompute round N's plan sha256 from the public document. Runs today. */
-export function hashCheckCommand(blobBase: string, roundId: number): string {
+/**
+ * Step 3, the primary action: recompute round N's plan sha256 from the public document. Runs today.
+ * It reads the site's copy (/data/, app/data/[...path]/route.ts: the stored bytes from the site's
+ * cache), never the validator's store origin, which is not published.
+ */
+export function hashCheckCommand(roundId: number): string {
   return [
-    `curl -s ${blobBase}/rounds/${roundId}.json | python3 -c '`,
+    `curl -s ${SITE_URL}/data/rounds/${roundId}.json | python3 -c '`,
     `import sys, json, hashlib`,
     `d = json.load(sys.stdin)`,
     `plan = json.dumps(d["plan"], sort_keys=True, separators=(",", ":"))`,

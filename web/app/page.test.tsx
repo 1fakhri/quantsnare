@@ -72,6 +72,8 @@ describe("Home: live data path", () => {
     expect(container.textContent).toMatch(/nebius\/fp4 declares fp4.*audited against "BF16".*reference cerebras\/fp16.*not flagged/);
     expect(container.textContent).toContain("Built with Claude Code");
     expect(screen.getByRole("link", { name: /github/i }).getAttribute("href")).toBe("https://github.com/1fakhri/quantsnare");
+    // M-1: the validator's store origin is never published in a page
+    expect(document.documentElement.outerHTML).not.toContain("blob.vercel-storage.com");
   });
 
   it("fixtures are unreachable in production: ?fixture= is ignored and the Blob feed is read", async () => {

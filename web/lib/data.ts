@@ -65,6 +65,13 @@
  * a 60 s quiet period after a failed read), so API traffic adds nothing to the budget; it is also
  * rate-limited before any read. Pages share the same read path, so the same holds for them.
  *
+ * Public documents (security gate 1, GET /data/<doc>, app/data/[...path]/route.ts): the site
+ * republishes index.json, verdicts/latest.json and revealed rounds/<id>.json from these same entries
+ * (getPublicDocText; the entry keeps the stored bytes, so they are served verbatim), so the store
+ * origin is never published and nobody outside can spend its read quota. The route ignores the
+ * query string and reads round documents only for ids the index lists as revealed, so it adds
+ * nothing to the budget; its CDN cache (s-maxage) means most requests never reach the function.
+ *
  * Errors: a 404 is null; a malformed document is null plus a console warning; an unreachable store
  * (network error, 5xx) throws FeedUnavailableError, so ISR keeps serving the last good page and a
  * first render falls back to the error boundary instead of caching an error page.
@@ -96,6 +103,11 @@ export const roundTag = (id: number) => `round-${id}`;
 const LATEST_S = 7200;
 const REVEALED_S = 86400;
 
+/** The public documents' paths in the store (and, under /data/, on the site). */
+const INDEX_PATH = "index.json";
+const LATEST_PATH = "verdicts/latest.json";
+const roundPath = (id: number) => `rounds/${id}.json`;
+
 export class FeedUnavailableError extends Error {
   constructor(what: string) {
     super(`round feed unavailable: ${what}`);
@@ -119,8 +131,20 @@ const MALFORMED = Symbol("malformed");
  */
 export type DocReader = (path: string, tags: string[], revalidate: number) => Promise<unknown>;
 
-/** What a read found, as a plain JSON value so Next's cache can hold it (misses included). */
-type ReadOutcome = { found: true; body: unknown } | { found: false; malformed: boolean };
+/**
+ * What a read found, as a plain JSON value so Next's cache can hold it (misses included). A found
+ * document keeps its bytes exactly as stored (already checked to parse), so /data can serve them
+ * verbatim and every reader parses the same text.
+ */
+type ReadOutcome = { found: true; text: string } | { found: false; malformed: boolean };
+
+/**
+ * The cache entry key prefix. Bump it whenever ReadOutcome's shape changes: Next keys an entry by the
+ * closure's source text plus these parts, and that closure doesn't change, so an entry written by an
+ * older build (Vercel keeps the data cache across deploys) would otherwise come back in the old shape.
+ * v2: { found: true, text } replaced { found: true, body } (the /data proxy, security gate 1).
+ */
+const ENTRY_KEY = "qs-blob-doc-v2";
 
 async function fetchDoc(path: string, tags: string[], revalidate: number): Promise<ReadOutcome> {
   let res: Response;
@@ -141,10 +165,11 @@ async function fetchDoc(path: string, tags: string[], revalidate: number): Promi
     throw new FeedUnavailableError(`${path}: body ${(err as Error).name}`);
   }
   try {
-    return { found: true, body: JSON.parse(text) };
+    JSON.parse(text);
   } catch {
     return { found: false, malformed: true }; // bytes arrived whole and aren't JSON: cached like a 404
   }
+  return { found: true, text };
 }
 
 /** A failed read answers again without a fetch for this long (per instance): an outage isn't hammered. */
@@ -156,7 +181,8 @@ export function forgetFeedFailures() {
   failures.clear();
 }
 
-const blobRead: DocReader = async (path, tags, revalidate) => {
+/** One document's cache entry. Throws FeedUnavailableError when the store can't be reached. */
+async function blobEntry(path: string, tags: string[], revalidate: number): Promise<ReadOutcome> {
   const failed = failures.get(path);
   if (failed && Date.now() < failed.until) throw new FeedUnavailableError(failed.message);
   let outcome: ReadOutcome;
@@ -164,7 +190,7 @@ const blobRead: DocReader = async (path, tags, revalidate) => {
     // The only cache layer (the fetch inside runs no-store). It keeps a 404 or bad JSON as a value,
     // under the document's tags and revalidate, so a missing document is re-read once per ping or
     // fallback, not per call. A throw is never stored: the failure memo above covers it.
-    outcome = await unstable_cache(() => fetchDoc(path, tags, revalidate), ["qs-blob-doc", path], { tags, revalidate })();
+    outcome = await unstable_cache(() => fetchDoc(path, tags, revalidate), [ENTRY_KEY, path], { tags, revalidate })();
   } catch (err) {
     if (err instanceof FeedUnavailableError && !err.message.includes("BLOB_BASE_URL")) {
       failures.set(path, { until: Date.now() + FAILURE_MEMO_S * 1000, message: err.message.replace(/^round feed unavailable: /, "") });
@@ -172,8 +198,14 @@ const blobRead: DocReader = async (path, tags, revalidate) => {
     throw err;
   }
   failures.delete(path);
-  return outcome.found ? outcome.body : outcome.malformed ? MALFORMED : null;
-};
+  return outcome;
+}
+
+/** An entry as the feed reads it: the parsed document, null for a 404, MALFORMED for bad bytes. */
+const entryValue = (outcome: ReadOutcome): unknown =>
+  outcome.found ? JSON.parse(outcome.text) : outcome.malformed ? MALFORMED : null;
+
+const blobRead: DocReader = async (path, tags, revalidate) => entryValue(await blobEntry(path, tags, revalidate));
 
 function validate<T>(path: string, raw: unknown, schema: ZodType<T>): T | null {
   if (raw === null) return null;
@@ -217,7 +249,7 @@ const byIdDesc = (index: PublicIndex) => [...index.rounds].sort((a, b) => b.id -
  */
 export function makeFeed(read: DocReader) {
   async function getIndex(): Promise<PublicIndex | null> {
-    return validate("index.json", await read("index.json", [LATEST_TAG], LATEST_S), IndexSchema);
+    return validate(INDEX_PATH, await read(INDEX_PATH, [LATEST_TAG], LATEST_S), IndexSchema);
   }
 
 
@@ -235,7 +267,7 @@ export function makeFeed(read: DocReader) {
       return { round: null, reason: older ? "older_than_window" : "not_found" };
     }
     if (entry.status !== "revealed") return { round: null, reason: entry.status };
-    const path = `rounds/${id}.json`;
+    const path = roundPath(id);
     const round = validate(path, await read(path, [roundTag(id)], REVEALED_S), RoundSchema);
     if (!round) return { round: null, reason: "unreadable" };
     if (round.id !== id) {
@@ -294,7 +326,7 @@ export function makeFeed(read: DocReader) {
   }
 
   async function getSignedVerdicts(): Promise<SignedVerdictList | null> {
-    const path = "verdicts/latest.json";
+    const path = LATEST_PATH;
     const env = validate(path, await read(path, [LATEST_TAG], LATEST_S), SignedEnvelopeSchema);
     if (!env) return null;
     let raw: unknown;
@@ -407,6 +439,7 @@ export function makeFeed(read: DocReader) {
     getRevealedRound,
     findKnownTruth,
     getApiView,
+    getSignedVerdicts,
   };
 }
 
@@ -426,4 +459,52 @@ export const {
   findKnownTruth,
   getApiView,
 } = blobFeed;
+
+/** A document the site republishes under /data/ (app/data/[...path]/route.ts). */
+export type PublicDoc = { kind: "index" } | { kind: "latest" } | { kind: "round"; id: number };
+
+/**
+ * The /data/ allowlist, matched on the decoded path segments exactly as the route receives them:
+ * index.json, verdicts/latest.json, rounds/<canonical integer>.json. Anything else is null and is
+ * answered before any read, so a dot-segment, an encoded slash (it arrives inside one segment), a
+ * leading zero or a sign never reaches the store, and every allowed path maps to one cache entry.
+ */
+export function parsePublicDocPath(segments: readonly string[]): PublicDoc | null {
+  const [a, b, ...rest] = segments;
+  if (rest.length > 0) return null;
+  if (b === undefined) return a === INDEX_PATH ? { kind: "index" } : null;
+  if (a === "verdicts" && b === "latest.json") return { kind: "latest" };
+  const m = a === "rounds" ? /^(0|[1-9]\d{0,14})\.json$/.exec(b) : null;
+  const id = m ? toRoundId(m[1]) : null;
+  return id === null ? null : { kind: "round", id };
+}
+
+/**
+ * The exact stored bytes of a public document, from the same cache entries the pages read (no other
+ * read path, no fetch outside unstable_cache), or null when the site would not show it: missing,
+ * malformed, failing its schema, or a round the cached index doesn't list as revealed (no round read
+ * then, the same rules and reasons as getRound). Throws FeedUnavailableError when the store can't
+ * be reached.
+ *
+ * Read budget: nothing beyond the header's lines. index.json and verdicts/latest.json are the
+ * shared "latest" entries; a round document is read only for ids the index lists as revealed, each
+ * cached 24 h. A request is one feed call over those entries, whatever its query string.
+ */
+export async function getPublicDocText(doc: PublicDoc): Promise<string | null> {
+  const texts = new Map<string, string>();
+  // the production reader, also keeping each found entry's bytes for this one request
+  const feed = makeFeed(async (path, tags, revalidate) => {
+    const outcome = await blobEntry(path, tags, revalidate);
+    if (outcome.found) texts.set(path, outcome.text);
+    return entryValue(outcome);
+  });
+  switch (doc.kind) {
+    case "index":
+      return (await feed.getIndex()) ? (texts.get(INDEX_PATH) ?? null) : null;
+    case "latest":
+      return (await feed.getSignedVerdicts()) ? (texts.get(LATEST_PATH) ?? null) : null;
+    case "round":
+      return (await feed.lookupRound(doc.id)).round ? (texts.get(roundPath(doc.id)) ?? null) : null;
+  }
+}
 

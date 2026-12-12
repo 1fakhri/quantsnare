@@ -68,7 +68,6 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
   const sb = await feed.getScoreboard();
   const m = judgeModel(sb);
   const nowMs = Date.now();
-  const blobBase = (process.env.BLOB_BASE_URL ?? "").replace(/\/+$/, "") || "https://<store>.public.blob.vercel-storage.com";
   const n = m.roundId ?? 1;
   const validator = m.validator ?? PLACEHOLDER_VALIDATOR;
 
@@ -135,7 +134,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 primary
                 label={m.roundId === null ? "Recompute a round's plan hash" : `Recompute round ${n}'s plan hash`}
                 buttonLabel="Copy verify command"
-                value={hashCheckCommand(blobBase, n)}
+                value={hashCheckCommand(n)}
                 secondary={
                   m.roundId !== null && (
                     <a href={`/rounds/${n}`} className={linkButton}>
@@ -155,7 +154,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               What is live now
             </h2>
             <ul className="flex flex-col divide-y divide-line">
-              <ScopeRow state="live" what="Round feed: public JSON on Vercel Blob" />
+              <ScopeRow state="live" what="Round feed: public JSON at /data, from the site's cache of the validator's store" />
               <ScopeRow state="live" what="Plan commit before probing, sealed verdicts, reveal" />
               <ScopeRow state="live" what="Signed buyer API (btauth/1) and signed verdict list" />
               <ScopeRow
@@ -241,10 +240,11 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 <>
                   The revealed plan is public; its sha256 must be the committed hash. <code className="font-mono text-fg-1">uvx quantsnare verify</code> also
                   reads the chain (staged: it ships with the public repo and testnet). The curl + sha256 check runs today.
+                  Documents are served from the site&apos;s cache of the validator&apos;s public store.
                 </>
               }
             >
-              <CopyField label="curl + sha256 (runs now)" value={hashCheckCommand(blobBase, n)} />
+              <CopyField label="curl + sha256 (runs now)" value={hashCheckCommand(n)} />
               <CopyField label="quantsnare CLI (staged)" value={`uvx ${verifyCommand(n, validator)}`} />
               <Expected label="Expected from curl + sha256">
                 <span className="break-all">{hashCheckExpected(m.round?.plan_hash)}</span>
@@ -322,7 +322,11 @@ const linkButton =
 const KNOWN_LIMITS: { term: string; body: string }[] = [
   {
     term: "Public mirror",
-    body: "The same signed list is public at the Blob URL. The API exists to show btauth/1 caller auth and a signed response, not to gate secret data.",
+    body: "The same signed list is public at /data/verdicts/latest.json. The API exists to show btauth/1 caller auth and a signed response, not to gate secret data.",
+  },
+  {
+    term: "Proxied documents",
+    body: "The public documents under /data are served from the site's cache of the validator's store, so they can trail a new round by a few minutes. The store origin is not published, to protect its free-tier read quota.",
   },
   {
     term: "Nonce store per instance",

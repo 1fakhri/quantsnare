@@ -38,7 +38,10 @@ async function loadSnippet() {
 describe("/judge Expected blocks are what the commands print", () => {
   it("step 3 / hero: curl + sha256 prints the recomputed hash, then MATCH", () => {
     // the command's Python: json.dumps(plan, sort_keys=True, separators=(",", ":")) -> sha256 -> two prints
-    const cmd = hashCheckCommand("https://store.example", 1);
+    const cmd = hashCheckCommand(1);
+    // the site's own copy (app/data/[...path]/route.ts), never the validator's store origin
+    expect(cmd.split("\n")[0]).toBe(`curl -s https://quantsnare.vercel.app/data/rounds/1.json | python3 -c '`);
+    expect(cmd).not.toMatch(/blob|vercel-storage/i);
     expect(cmd).toContain(`json.dumps(d["plan"], sort_keys=True, separators=(",", ":"))`);
     expect(cmd).toContain(`print(h); print("MATCH" if h == d["plan_hash"] else "MISMATCH")`);
     // canonicalJson is that json.dumps (lib/canonical.ts), so this is the hash the command recomputes

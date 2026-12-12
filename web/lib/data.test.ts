@@ -498,7 +498,7 @@ describe("the read cache (unstable_cache entries; test/nextCache.ts in store mod
       fetchMock = vi.fn(async () => droppedBody());
       vi.stubGlobal("fetch", fetchMock);
       await expect(getScoreboard()).rejects.toBeInstanceOf(FeedUnavailableError);
-      expect(nextCache.store.has("qs-blob-doc|index.json")).toBe(false); // a throw is never an entry
+      expect(nextCache.store.has("qs-blob-doc-v2|index.json")).toBe(false); // a throw is never an entry
       expect(warn).not.toHaveBeenCalled(); // not reported as a malformed document
       const reads = fetchMock.mock.calls.length;
       await expect(getScoreboard()).rejects.toBeInstanceOf(FeedUnavailableError);
@@ -515,7 +515,7 @@ describe("the read cache (unstable_cache entries; test/nextCache.ts in store mod
     nextCache.mode = "store";
     serve({ ...ALL, "index.json": "{not json" });
     expect(await getScoreboard()).toBeNull();
-    expect(nextCache.store.get("qs-blob-doc|index.json")).toEqual({ found: false, malformed: true });
+    expect(nextCache.store.get("qs-blob-doc-v2|index.json")).toEqual({ found: false, malformed: true });
     fetchMock.mockClear();
     expect(await getScoreboard()).toBeNull();
     expect(urls()).not.toContain("index.json");
@@ -526,8 +526,16 @@ describe("the read cache (unstable_cache entries; test/nextCache.ts in store mod
     serve(ALL);
     await getScoreboard();
     const byKey = Object.fromEntries(nextCache.calls.map((c) => [c.key, c]));
-    expect(byKey["qs-blob-doc|index.json"]).toMatchObject({ tags: ["latest"], revalidate: 7200 });
-    expect(byKey["qs-blob-doc|verdicts/latest.json"]).toMatchObject({ tags: ["latest"], revalidate: 7200 });
-    expect(byKey["qs-blob-doc|rounds/1.json"]).toMatchObject({ tags: ["round-1"], revalidate: 86400 });
+    expect(byKey["qs-blob-doc-v2|index.json"]).toMatchObject({ tags: ["latest"], revalidate: 7200 });
+    expect(byKey["qs-blob-doc-v2|verdicts/latest.json"]).toMatchObject({ tags: ["latest"], revalidate: 7200 });
+    expect(byKey["qs-blob-doc-v2|rounds/1.json"]).toMatchObject({ tags: ["round-1"], revalidate: 86400 });
+  });
+
+  it("a found document's entry holds the stored bytes as they arrived (what /data serves), not a re-encoding", async () => {
+    nextCache.mode = "store";
+    const raw = JSON.stringify(indexFixture, null, 1) + "\n";
+    serve({ ...ALL, "index.json": raw });
+    expect((await getScoreboard())?.index.netuid).toBe(2);
+    expect(nextCache.store.get("qs-blob-doc-v2|index.json")).toEqual({ found: true, text: raw });
   });
 });
