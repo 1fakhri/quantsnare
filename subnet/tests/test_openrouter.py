@@ -167,6 +167,21 @@ async def test_200_with_other_embedded_error_is_unavailable(monkeypatch):
         await chat("c", MODEL, MSGS, max_tokens=8)
 
 
+@pytest.mark.parametrize("body", [
+    {"choices": [{"message": {"content": "x"}}], "usage": {"prompt_tokens": "many"}},
+    {"choices": [{"message": {"content": "x"}}], "usage": {"cost": "free"}},
+    {"choices": "nope"},
+    ["not", "an", "object"],
+])
+async def test_malformed_200_body_is_unavailable(monkeypatch, body):
+    """After sending, a malformed body is EndpointUnavailable, never the ValueError that
+    body validation raises before sending (the validator refunds a spend reservation only
+    for errors raised before sending)."""
+    use(monkeypatch, lambda r: httpx.Response(200, json=body))
+    with pytest.raises(EndpointUnavailable):
+        await chat("c", MODEL, MSGS, max_tokens=8)
+
+
 async def test_total_deadline_maps_to_unavailable(monkeypatch):
     import asyncio
 

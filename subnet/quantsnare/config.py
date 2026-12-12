@@ -57,14 +57,15 @@ class Settings(BaseSettings):
     round_seconds: int = Field(7200, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
     # validator spend cap (security review L-1). Each unique probe set (identical suites are one
     # set) gets a fixed OpenRouter budget; at most floor(round / set) sets are probed per round,
-    # picked at random when there are more, so the round total never passes the round cap.
+    # picked by fair rotation when there are more, so the round total never passes the round cap.
     round_spend_cap_usd: float = Field(
-        0.15, gt=0, validation_alias=_env("QS_ROUND_SPEND_CAP_USD"))
-    set_spend_cap_usd: float = Field(0.02, gt=0, validation_alias=_env("QS_SET_SPEND_CAP_USD"))
-    # USD per 1k tokens reserved for a call whose endpoint has no price in the registry (sibling
-    # model calls, unpriced endpoints): above every price OpenRouter lists for these models
+        0.30, gt=0, validation_alias=_env("QS_ROUND_SPEND_CAP_USD"))
+    set_spend_cap_usd: float = Field(0.10, gt=0, validation_alias=_env("QS_SET_SPEND_CAP_USD"))
+    # USD per 1k tokens: every reservation is priced at the higher of this and the top price the
+    # registry lists (uniform_prices). $1/M is above every prompt price listed for the 27b
+    # ($0.99/M) and every price for the sibling flash model ($0.5/M).
     fallback_price_per_1k_usd: float = Field(
-        0.004, gt=0, validation_alias=_env("QS_FALLBACK_PRICE_PER_1K_USD"))
+        0.001, gt=0, validation_alias=_env("QS_FALLBACK_PRICE_PER_1K_USD"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
     # miners: callers need validator_permit and at least this much stake (alpha)

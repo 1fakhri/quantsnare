@@ -20,7 +20,7 @@ from quantsnare import validator as vmod
 from quantsnare.config import Settings
 from quantsnare.mutations import load_families
 from quantsnare.openrouter import CreditExhausted, EndpointUnavailable
-from quantsnare.plan import plan_hash
+from quantsnare.plan import make_plan, plan_hash
 from quantsnare.protocol import Probe, ProbeSuite, Verdicts, encode_verdicts
 from quantsnare.sealing import SealError
 from quantsnare.store import Store
@@ -63,6 +63,7 @@ class FakeRouter:
         self.cost = cost  # USD reported per call (usage.cost), or a function of max_tokens
         self.registry = REGISTRY if registry is None else registry
         self.delay = delay  # seconds per call: lets OPENROUTER_CONCURRENCY calls overlap
+        self.presend_error = False  # raise ValueError as body validation does, before sending
         self.calls: list[dict] = []
         self.registry_calls = 0
 
@@ -78,6 +79,8 @@ class FakeRouter:
                            "max_tokens": max_tokens, "prices": prices})
         if self.credit_after is not None and len(self.calls) > self.credit_after:
             raise CreditExhausted("402")
+        if self.presend_error:
+            raise ValueError("max_tokens 99 exceeds the cap of 64")
         if self.delay:
             await asyncio.sleep(self.delay)
         if slug in self.fail_slugs:
@@ -186,7 +189,8 @@ class FakeMiner:
             self.probe_bodies.append(json.loads(req.content))
             if self.mode == "big":
                 return httpx.Response(200, content=b"[" + b" " * 70_000 + b"]")
-            return httpx.Response(200, json=self.suite.model_dump())
+            suite = self.suite(self.probe_bodies[-1]["round_id"]) if callable(self.suite) else self.suite
+            return httpx.Response(200, json=suite.model_dump())
         self.responses.append(req.content)
         body = json.loads(req.content)
         if self.mode == "garbage":
@@ -246,6 +250,13 @@ class Env:
         for m in miners:
             if m.mode == "oracle":
                 m.oracle = lambda: self.validator.plan
+
+    def add_miner(self, m: "FakeMiner") -> None:
+        """Register one more axon-serving miner (a newly registered UID)."""
+        i = len(self.miners)
+        self.miners[f"10.0.{i // 200 + 1}.{i % 200 + 1}:8091"] = m
+        self.chain.neurons.append(Neuron(len(self.chain.neurons) + 1, m.hotkey, "c",
+                                         f"10.0.{i // 200 + 1}.{i % 200 + 1}", 8091, True, 3.0))
 
     def new_validator(self):
         store = Store(TOKEN, network="ws://chain:9944", netuid=2,
@@ -885,20 +896,23 @@ async def test_metagraph_refresh_failure_at_reveal_keeps_the_seal_time_list(tmp_
         n.hotkey for n in env.chain.neurons)
 
 
-# ---- spend cap: fixed budget per probe set, reserved before sending (security review L-1) ---
+# ---- spend cap: fixed budget per probe set, whole probes reserved at a uniform worst case ----
+# (security review L-1; fix round 1: C1 label oracle, fail-open refund, set fairness)
 
 COSTLY = ProbeSuite(probes=[
     Probe(id=f"c{i}", messages=[{"role": "user", "content": f"costly-{i}"}], max_tokens=9 + i)
     for i in range(4)])  # max_tokens tells the calls apart (truncate_context may cut content)
-# Every price 0, so every reservation uses the fallback price (cerebras is priced in REGISTRY).
-FREE = [dataclasses.replace(p, price_in=0.0, price_out=0.0) for p in REGISTRY]
+# Listed prices from $0 to the snapshot's $0.99/M prompt and $3.2/M completion: reservations must
+# not depend on them (C1).
+PRICED = [dataclasses.replace(p, price_in=pin, price_out=pout) for p, (pin, pout) in zip(
+    REGISTRY, [(9.9e-7, 3.2e-6), (2e-7, 1.5e-6), (0.0, 0.0), (3.5e-8, 1.05e-6), (4.5e-7, 2e-6),
+               (1e-7, 1e-6), (1e-7, 1e-6)], strict=True)]
 
 
 def costly_pricing(max_tokens):
-    """$0.0025 for a COSTLY call (max_tokens 9-12), $0.0001 for anything else. At the 0.1/1k
-    fallback a COSTLY reservation is >= (9 + 16 prompt tokens) x 1e-4 = $0.0025, so the actual
-    cost never exceeds the reservation."""
-    return 0.0025 if max_tokens >= 9 else 0.0001
+    """$0.0004 for a COSTLY call (max_tokens 9-12), $0.0001 for anything else: both below the
+    uniform reservation (> $0.00045 per COSTLY call at the $4/M fallback)."""
+    return 0.0004 if max_tokens >= 9 else 0.0001
 
 
 def calls_with(router, max_tokens):
@@ -909,20 +923,58 @@ def sent_results(env, miner_no):
     return json.loads(env.miners[f"10.0.0.{miner_no}:8091"].responses[0])["results"]
 
 
+def probe_statuses(results: dict) -> list[set[str]]:
+    """Per probe index, the set of statuses across all 20 labels."""
+    n = len(next(iter(results.values())))
+    return [{rs[j]["status"] for rs in results.values()} for j in range(n)]
+
+
 def spend_env(tmp_path, wallet, miners, **kw):
-    kw = {"call_cost": costly_pricing, "registry": FREE, "fallback_per_1k": 0.1, **kw}
+    kw = {"call_cost": costly_pricing, "registry": PRICED, **kw}
     return Env(tmp_path, wallet, miners, **kw)
 
 
+def test_worst_case_usd():
+    msgs = [{"role": "system", "content": "sé"}, {"role": "user", "content": "hello"}]
+    bound = (3 + 8) + (5 + 8) + 8  # UTF-8 bytes + 8 per message + 8
+    assert vmod.prompt_token_bound(msgs) == bound
+    assert vmod.worst_case_usd(msgs, 10, 1e-6, 2e-6) == pytest.approx(10 * 2e-6 + bound * 1e-6)
+    assert vmod.worst_case_usd(msgs, 10, 1e-6, 2e-6, overhead_tokens=50) == pytest.approx(
+        10 * 2e-6 + (bound + 50) * 1e-6)
+
+
+def test_uniform_prices_are_the_top_listed_or_the_fallback():
+    assert vmod.uniform_prices(PRICED, 4e-6) == (4e-6, 4e-6)  # fallback above every listing
+    assert vmod.uniform_prices(PRICED, 1e-7) == (9.9e-7, 3.2e-6)  # top listing above fallback
+    assert vmod.uniform_prices([], 4e-6) == (4e-6, 4e-6)
+
+
+def test_family_overhead_bounds_every_family():
+    """The uniform reservation covers whatever a family does to the miner's messages."""
+    import quantsnare.mutations as mut
+
+    fams = load_families(include_withheld=True)
+    overhead = vmod.max_family_overhead(fams)
+    assert overhead == mut.SystemPrompt.max_overhead_tokens > 0
+    bare = [{"role": "user", "content": "x" * 50}]
+    sysd = [{"role": "system", "content": "be brief"}, *bare]
+    for hidden in mut.SYSTEM_PROMPTS:
+        for msgs in (bare, sysd):
+            out = [dict(m) for m in msgs]
+            if out[0]["role"] == "system":
+                out[0]["content"] = f"{hidden}\n\n{out[0]['content']}"
+            else:
+                out.insert(0, {"role": "system", "content": hidden})
+            assert vmod.prompt_token_bound(out) <= vmod.prompt_token_bound(msgs) + overhead
+
+
 async def test_one_set_never_overshoots_its_budget(tmp_path, wallet):
-    """Reservation: with 6 calls in flight at once, checking settled spend alone would pass the
-    $0.02 budget; reserving each call's worst case before sending never does."""
+    """6 calls in flight at once: whole-probe reservations keep the set under $0.02."""
     env = spend_env(tmp_path, wallet, [FakeMiner(hk(1), suite=COSTLY)], router_delay=0.01)
     out = await env.validator.run_round()
     spent = sum(costly_pricing(c["max_tokens"]) for c in env.router.calls)
     assert 0 < spent <= 0.02 + 1e-12
     assert out.cost_usd == pytest.approx(spent)
-    assert len(env.router.calls) < 20 * len(COSTLY.probes)
     assert out.spend["sets_refused_calls"] == 1
     assert out.unavailable == set()
 
@@ -933,14 +985,11 @@ async def test_expensive_set_does_not_affect_other_sets(tmp_path, wallet):
     # the honest set's probes (alpha, beta) all ran, on every endpoint
     assert len(calls_with(env.router, {8})) == 40
     assert all(r["status"] == "ok" for rs in sent_results(env, 1).values() for r in rs)
-    # the expensive set ran until its own budget refused it, first probe first (probe-major)
-    costly = calls_with(env.router, {9, 10, 11, 12})
-    assert 0 < sum(costly_pricing(c["max_tokens"]) for c in costly) <= 0.02 + 1e-12
-    assert len(costly) < 80
-    assert all(c["max_tokens"] == 9 for c in costly)  # ~8 calls fit, all of the first probe
-    got = sent_results(env, 2)
-    assert sum(rs[0]["status"] == "ok" for rs in got.values()) == len(costly)
-    assert all(r == {"status": "unavailable"} for rs in got.values() for r in rs[1:])
+    # the expensive set: its first two probes ran on all 20 endpoints, the last two on none
+    assert sorted(c["max_tokens"] for c in calls_with(env.router, {9, 10, 11, 12})) == (
+        [9] * 20 + [10] * 20)
+    assert probe_statuses(sent_results(env, 2)) == [{"ok"}, {"ok"}, {"unavailable"},
+                                                   {"unavailable"}]
     assert out.unavailable == set()
     assert out.spend == {"per_set_cap": 0.02, "round_cap": 0.15, "sets_total": 2,
                          "sets_probed": 2, "sets_refused_calls": 1}
@@ -950,9 +999,66 @@ async def test_expensive_set_does_not_affect_other_sets(tmp_path, wallet):
     assert out.scores[hk(1)] > 0.5
 
 
+@pytest.mark.parametrize("seed", range(6))
+async def test_refusals_are_whole_probes_whatever_the_role(tmp_path, wallet, seed):
+    """C1: listed prices from $0 to $3.2/M, sibling-model plants (fallback price), system-prompt
+    and truncation plants: refusals still fall only on whole probes, so no refusal pattern
+    varies by label."""
+    suite = ProbeSuite(probes=[
+        Probe(id=f"p{i}", messages=[{"role": "user", "content": "q" * (40 + 60 * i)}],
+              max_tokens=16 + 8 * i) for i in range(6)])
+    env = spend_env(tmp_path, wallet, [FakeMiner(hk(1), suite=suite)], seed=seed,
+                    call_cost=lambda mt: 0.0001, set_cap=0.02)
+    out = await env.validator.run_round()
+    families = {e.family for e in env.validator.plan.endpoints if e.role == "plant"}
+    assert families & {"sibling_swap", "sibling_dilution", "system_prompt", "truncate_context"}
+    statuses = probe_statuses(sent_results(env, 1))
+    assert all(s in ({"ok"}, {"unavailable"}) for s in statuses), statuses
+    admitted = [s == {"ok"} for s in statuses]
+    assert any(admitted) and not all(admitted)
+    assert len(env.router.calls) == 20 * sum(admitted)
+    assert out.unavailable == set()
+
+
+async def test_post_send_failure_keeps_its_reservation(tmp_path, wallet):
+    """A timeout (any failure after sending) settles at the reservation: OpenRouter may still
+    bill it. All 20 calls of the first COSTLY probe time out; the budget then admits one more
+    probe, not all four."""
+    env = spend_env(tmp_path, wallet, [FakeMiner(hk(1), suite=COSTLY)],
+                    fail_slugs={p.slug for p in REGISTRY})
+    out = await env.validator.run_round()
+    assert sorted(c["max_tokens"] for c in env.router.calls) == [9] * 20 + [10] * 20
+    assert out.spend["sets_refused_calls"] == 1
+    assert out.cost_usd > 0  # failed calls are counted at their reservation
+
+
+async def test_pre_send_error_refunds_its_reservation(tmp_path, wallet):
+    env = spend_env(tmp_path, wallet, [FakeMiner(hk(1), suite=COSTLY)])
+    env.router.presend_error = True  # body validation fails before anything is sent
+    out = await env.validator.run_round()
+    assert len(env.router.calls) == 20 * len(COSTLY.probes)  # every probe was admitted
+    assert out.spend["sets_refused_calls"] == 0 and out.cost_usd == 0
+
+
+async def test_round_held_total_is_a_hard_limit(tmp_path, wallet):
+    """Called directly with more sets than the round cap allows: the round-level held total
+    refuses probes past QS_ROUND_SPEND_CAP_USD even though each set has budget left."""
+    env = spend_env(tmp_path, wallet, [], set_cap=0.02, round_cap=0.02)
+    v = env.validator
+    plan = make_plan(1, PRICED, random.Random(1), v.families)
+    suites = [ProbeSuite(probes=[Probe(id="a", messages=[{"role": "user", "content": f"s{i}"}],
+                                       max_tokens=12)]) for i in range(4)]
+    keys = [vmod.probe_keys(s) for s in suites]
+    unique = {k[0]: ([m.model_dump() for m in s.probes[0].messages], 12)
+              for k, s in zip(keys, suites, strict=True)}
+    _results, cost, refused, refused_sets = await v._run_probes(plan, PRICED, unique, keys)
+    assert cost <= 0.02 + 1e-12
+    assert refused_sets >= 1 and refused
+
+
 async def test_dilution_probes_exactly_max_sets_and_excludes_the_rest(tmp_path, wallet):
-    """6 distinct suites, round cap $0.06 / set cap $0.02 -> 3 sets probed (seeded rng). The
-    others are not scored this round: no score, EMA untouched (not decayed), no /responses."""
+    """6 distinct suites, round cap $0.06 / set cap $0.02 -> 3 sets probed. The others are not
+    scored this round: no score, EMA untouched (not decayed), no /responses."""
     suites = [ProbeSuite(probes=[Probe(id="x", messages=[{"role": "user", "content": f"m{i}"}],
                                        max_tokens=20 + i)]) for i in range(6)]
     miners = [FakeMiner(hk(i), suite=s) for i, s in enumerate(suites)]
@@ -977,22 +1083,72 @@ async def test_dilution_probes_exactly_max_sets_and_excludes_the_rest(tmp_path, 
     doc = env.blob.doc(f"rounds/{out.round_id}.json")
     flags = {m["hotkey"]: m.get("unprobed", False) for m in doc["miners"]}
     assert {h for h, u in flags.items() if u} == out.unprobed
-    assert doc["spend"]["sets_probed"] == 3
-    assert all(m["unprobed"] is True for m in doc["miners"] if m["hotkey"] in out.unprobed)
 
 
-async def test_dilution_pick_is_random_per_round(tmp_path, wallet):
-    suites = [ProbeSuite(probes=[Probe(id="x", messages=[{"role": "user", "content": f"m{i}"}],
-                                       max_tokens=20 + i)]) for i in range(6)]
-    picks = set()
-    for seed in range(8):
-        miners = [FakeMiner(hk(i), suite=s) for i, s in enumerate(suites)]
-        env = spend_env(tmp_path / str(seed), wallet, miners, call_cost=0.0001, round_cap=0.06,
-                        seed=seed)
+def _one_probe(tag: str, max_tokens: int = 20) -> ProbeSuite:
+    return ProbeSuite(probes=[Probe(id="x", messages=[{"role": "user", "content": tag}],
+                                    max_tokens=max_tokens)])
+
+
+def _rotation_env(tmp_path, wallet):
+    """2 honest miners whose suites change every round (like the reference: round-seeded) and 6
+    attackers; round cap $0.04 / set cap $0.02 -> 2 of the 8 sets probed per round."""
+    honest = [FakeMiner(hk(100 + i), suite=lambda r, i=i: _one_probe(f"honest-{i}-{r}"))
+              for i in range(2)]
+    attackers = [FakeMiner(hk(200 + i), suite=_one_probe(f"atk-{i}")) for i in range(6)]
+    env = spend_env(tmp_path, wallet, honest + attackers, call_cost=0.0001, round_cap=0.04)
+    return env, honest
+
+
+async def test_fair_rotation_probes_every_set_within_the_bound(tmp_path, wallet):
+    """8 sets, 2 per round: every set is probed within ceil(8 / 2) = 4 rounds, every time, even
+    though the honest suites (round-seeded) are new keys every round."""
+    env, _honest = _rotation_env(tmp_path, wallet)
+    probed_rounds: dict[str, list[int]] = {}
+    for r in range(1, 10):
         out = await env.validator.run_round()
-        picks.add(frozenset(out.unprobed))
-        assert len(out.unprobed) == 3
-    assert len(picks) > 1
+        assert out.spend["sets_probed"] == 2
+        for h in out.kinds:
+            if h not in out.unprobed:
+                probed_rounds.setdefault(h, []).append(r)
+        env.chain.head += 500
+    assert set(probed_rounds) == set(out.kinds)
+    for h, rounds in probed_rounds.items():
+        gaps = [b - a for a, b in zip([0, *rounds], rounds, strict=False)]
+        assert max(gaps) <= 4, (h, rounds)
+    # the rotation memory survives a restart
+    saved = json.loads(env.state_path.read_text())["rotation"]
+    assert set(saved) == set(out.kinds)
+    assert env.new_validator().state.rotation == saved
+
+
+async def test_fresh_uids_queue_behind_waiting_sets(tmp_path, wallet):
+    """The attacker registers 4 fresh UIDs with fresh suites every round: newcomers queue behind
+    every set already waiting, so the honest sets are still probed within 4 rounds."""
+    env, honest = _rotation_env(tmp_path, wallet)
+    first: dict[str, int] = {}
+    fresh = 0
+    for r in range(1, 5):
+        out = await env.validator.run_round()
+        for m in honest:
+            if m.hotkey not in out.unprobed:
+                first.setdefault(m.hotkey, r)
+        for _ in range(4):
+            fresh += 1
+            env.add_miner(FakeMiner(hk(300 + fresh), suite=_one_probe(f"fresh-{fresh}")))
+        env.chain.head += 500
+    assert set(first) == {m.hotkey for m in honest}, first
+
+
+async def test_reordered_suite_is_the_same_set(tmp_path, wallet):
+    a = ProbeSuite(probes=[Probe(id="1", messages=[{"role": "user", "content": "one"}], max_tokens=8),
+                           Probe(id="2", messages=[{"role": "user", "content": "two"}], max_tokens=8)])
+    b = ProbeSuite(probes=list(reversed(a.probes)))
+    env = spend_env(tmp_path, wallet, [FakeMiner(hk(1), suite=a), FakeMiner(hk(2), suite=b)],
+                    round_cap=0.02)  # max_sets = 1: as two sets, one miner would go unprobed
+    out = await env.validator.run_round()
+    assert out.spend["sets_total"] == 1 and out.unprobed == set()
+    assert len(env.router.calls) == 40
 
 
 async def test_sybil_copies_share_one_set(tmp_path, wallet):
@@ -1011,8 +1167,8 @@ async def test_sybil_copies_share_one_set(tmp_path, wallet):
 
 
 async def test_spend_never_makes_an_endpoint_unavailable(tmp_path, wallet):
-    """A budget too small for any call: every call is refused, yet no endpoint is unavailable
-    and every plant and control is still scored (missing p counts as 0.5)."""
+    """A budget too small for any probe: every probe is refused whole, yet no endpoint is
+    unavailable and every plant and control is still scored (missing p counts as 0.5)."""
     env = spend_env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2), suite=COSTLY)],
                     set_cap=0.001, round_cap=0.002)
     out = await env.validator.run_round()
@@ -1044,5 +1200,29 @@ async def test_each_round_gets_a_fresh_budget(tmp_path, wallet):
     env.chain.head += 500
     second = await env.validator.run_round()
     assert first.spend["sets_refused_calls"] == second.spend["sets_refused_calls"] == 1
-    assert 0 < n1 and len(env.router.calls) - n1 > 0
+    assert n1 == 40 and len(env.router.calls) == 80
     assert second.cost_usd <= 0.02 + 1e-12
+
+
+def _default(field: str) -> float:
+    return Settings.model_fields[field].default
+
+
+@pytest.mark.parametrize("seed", [b"a" * 32, b"b" * 32])
+async def test_default_budget_admits_every_reference_probe(tmp_path, wallet, seed):
+    """At the default caps and fallback price, with the snapshot's top listed prices, an honest
+    reference suite (long-context needle probes included; seed b"b" draws two) is never refused,
+    even though each probe reserves 20 uniform worst cases at once. Calls cost $0.0001 each,
+    above the measured live average (round 1: $0.0245 for 3 sets)."""
+    from quantsnare.miner.reference import build_suite
+
+    env = spend_env(tmp_path, wallet,
+                    [FakeMiner(hk(1), suite=lambda r: build_suite(seed, r).probes)],
+                    call_cost=0.0001, set_cap=_default("set_spend_cap_usd"),
+                    round_cap=_default("round_spend_cap_usd"),
+                    fallback_per_1k=_default("fallback_price_per_1k_usd"))
+    out = await env.validator.run_round()
+    n = len(build_suite(seed, out.round_id).probes.probes)
+    assert out.spend["sets_refused_calls"] == 0
+    assert len(env.router.calls) == 20 * n
+    assert env.settings.max_probed_sets >= 3  # the demo runs 3 sets

@@ -201,6 +201,8 @@ async def chat(
                     data = resp.json()
                 except ValueError as exc:
                     raise EndpointUnavailable("non-JSON response") from exc
+                if not isinstance(data, dict):
+                    raise EndpointUnavailable("malformed response: not a JSON object")
                 err = data.get("error")
                 if err:
                     # OpenRouter can report 402/429 inside a 200 body; honour the embedded code.
@@ -221,4 +223,8 @@ async def chat(
                 continue
             if code != 200:
                 raise EndpointUnavailable(f"HTTP {code}: {resp.text[:300]}")
-            return _parse_result(data, model, provider_slug, prices)
+            try:
+                return _parse_result(data, model, provider_slug, prices)
+            except (ValueError, TypeError, AttributeError, IndexError) as exc:
+                # sent and answered: never the pre-send ValueError of body validation
+                raise EndpointUnavailable(f"malformed response: {type(exc).__name__}") from exc

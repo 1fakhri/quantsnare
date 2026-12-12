@@ -40,6 +40,10 @@ def _sibling_slug(provider_slug: str) -> str:
 class SystemPrompt:
     name = "system_prompt"
     withheld = False
+    # Prompt tokens this family can add (validator spend reservation): the longest hidden prompt
+    # in UTF-8 bytes plus 8 (a new system message's template, which also covers the "\n\n"
+    # separator when it is prepended to an existing one). Other families add none.
+    max_overhead_tokens = max(len(p.encode("utf-8")) for p in SYSTEM_PROMPTS) + 8
 
     def sample_params(self, rng: random.Random) -> dict[str, int | str]:
         return {"prompt_idx": rng.randint(0, len(SYSTEM_PROMPTS) - 1)}
