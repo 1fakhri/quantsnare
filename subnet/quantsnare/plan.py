@@ -6,7 +6,9 @@ reference grade (CLEAN_QUANTS: fp16, bf16, fp8); the reference endpoint is alway
 Plant bases come from the same clean pool (the reference included), so every provider that can
 be scored can be either a control or a plant: recognising a provider reveals no label. fp4,
 unknown and any other quantization appear only as targets (unscored real-provider verdicts),
-so a miner that flags them is never charged with a false accusation.
+so a miner that flags them is never charged with a false accusation. The owner can also exclude
+named clean providers (QS_EXCLUDED_CLEAN_PROVIDERS, default wafer/fp8, whose fp8 output reads
+as degraded): they leave both scored pools and stay eligible as targets, like non-clean ones.
 
 Canonical encoding (the TypeScript web verifier must match it byte for byte):
     json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
@@ -21,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+from collections.abc import Collection
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StrictInt, StrictStr
@@ -62,25 +65,33 @@ def make_plan(
     *,
     model: str = MODEL,
     nonce_hex: str | None = None,
+    excluded: Collection[str] = frozenset(),
 ) -> RoundPlan:
     """Draw a plan. Use random.SystemRandom in production, a seeded Random in tests.
 
     Controls: the reference, then N_CONTROLS - 1 draws (repeats allowed) from the non-reference
-    endpoints whose declared_quant is in CLEAN_QUANTS. Plant bases: draws from those same clean
-    endpoints plus the reference. Targets: any non-reference endpoint. ValueError if no
-    non-reference endpoint is reference-grade."""
+    endpoints whose declared_quant is in CLEAN_QUANTS and whose slug is not in `excluded`. Plant
+    bases: draws from those same clean endpoints plus the reference. Targets: any non-reference
+    endpoint, excluded ones included. `excluded` (the owner's QS_EXCLUDED_CLEAN_PROVIDERS)
+    removes an endpoint from both scored pools at once, so its name still says nothing about its
+    role. ValueError if no non-reference endpoint is reference-grade and allowed, or if the
+    reference itself is excluded."""
     refs = [p for p in registry if p.is_reference]
     others = [p for p in registry if not p.is_reference]
     if len(refs) != 1 or not others:
         raise ValueError("registry needs exactly one reference provider and at least one other")
     if not families:
         raise ValueError("at least one mutation family is required")
-    clean = [p for p in others if p.declared_quant in CLEAN_QUANTS]
+    if refs[0].slug in excluded:
+        raise ValueError(f"the reference {refs[0].slug} is an excluded clean provider; "
+                         f"an excluded provider can never be the reference")
+    clean = [p for p in others if p.declared_quant in CLEAN_QUANTS and p.slug not in excluded]
     if not clean:
         quants = sorted({p.declared_quant for p in others})
         raise ValueError(
             f"no reference-grade endpoint to draw controls from: controls need a non-reference "
-            f"endpoint declaring one of {sorted(CLEAN_QUANTS)}, the registry has {quants}")
+            f"endpoint declaring one of {sorted(CLEAN_QUANTS)} and not excluded "
+            f"({sorted(excluded)}), the registry has {quants}")
     ref = refs[0]
     plant_bases = [ref, *clean]  # the scored roles share one pool: identity reveals no label
 

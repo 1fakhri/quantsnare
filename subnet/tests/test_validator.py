@@ -1566,3 +1566,28 @@ async def test_credit_exhausted_in_health_check_pauses(tmp_path, wallet):
     assert out.status == "paused_credit" and env.validator.paused
     assert env.chain.commitment is None and env.router.calls == []
     assert env.blob.doc("index.json")["status"] == "paused_credit"
+
+
+# --- owner-excluded clean providers --------------------------------------------------------------
+
+def test_healthy_pool_never_crowns_an_excluded_stand_in():
+    registry = [ProviderInfo("cerebras/fp16", "Cerebras", "fp16", True),
+                ProviderInfo("x/bf16", "X", "bf16", False),
+                ProviderInfo("c/fp16", "C", "fp16", False)]
+    pool = vmod.healthy_pool(registry, {"cerebras/fp16"}, excluded={"x/bf16"})
+    assert [p.slug for p in pool if p.is_reference] == ["c/fp16"]
+    with pytest.raises(vmod.ReferenceUnavailable):
+        vmod.healthy_pool(registry, {"cerebras/fp16"}, excluded={"x/bf16", "c/fp16"})
+
+
+WAFER_REGISTRY = [*REGISTRY, ProviderInfo("wafer/fp8", "Wafer", "fp8", False)]
+
+
+@pytest.mark.parametrize("seed", range(6))
+async def test_validator_applies_the_excluded_clean_providers_setting(tmp_path, wallet, seed):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], seed=seed, registry=WAFER_REGISTRY)
+    assert env.validator.settings.excluded_clean_slugs == frozenset({"wafer/fp8"})  # the default
+    out = await env.validator.run_round()
+    assert out.status == "revealed"
+    scored = {e.provider_slug for e in env.validator.plan.endpoints if e.role != "target"}
+    assert "wafer/fp8" not in scored

@@ -61,7 +61,7 @@ import logging
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -119,15 +119,18 @@ class ReferenceUnavailable(ValueError):
     """The reference failed its health check and no fp16/bf16 endpoint can stand in."""
 
 
-def healthy_pool(registry: list[ProviderInfo], dropped: set[str]) -> list[ProviderInfo]:
+def healthy_pool(registry: list[ProviderInfo], dropped: set[str],
+                 excluded: Collection[str] = frozenset()) -> list[ProviderInfo]:
     """The registry minus the endpoints that failed the health check. When every reference is
-    among them, the first healthy endpoint (registry order) declaring fp16 or bf16 becomes the
-    reference for this round; with none, ReferenceUnavailable. An empty clean pool is left to
-    make_plan's ValueError."""
+    among them, the first healthy, non-excluded endpoint (registry order) declaring fp16 or bf16
+    becomes the reference for this round; with none, ReferenceUnavailable. An excluded provider
+    (QS_EXCLUDED_CLEAN_PROVIDERS) never stands in. An empty clean pool is left to make_plan's
+    ValueError."""
     pool = [p for p in registry if p.slug not in dropped]
     refs = [p for p in registry if p.is_reference]
     if refs and all(r.slug in dropped for r in refs):
-        stand_in = next((p for p in pool if p.declared_quant in REFERENCE_STAND_IN_QUANTS), None)
+        stand_in = next((p for p in pool if p.declared_quant in REFERENCE_STAND_IN_QUANTS
+                         and p.slug not in excluded), None)
         if stand_in is None:
             raise ReferenceUnavailable(
                 f"reference {', '.join(r.slug for r in refs)} failed its health check and no "
@@ -744,7 +747,7 @@ class Validator:
             log.warning("round %d: health check left %d of %d endpoints out of the draw: %s",
                         round_id, len(dropped), len(registry), health["dropped"])
         try:
-            pool = healthy_pool(registry, dropped)
+            pool = healthy_pool(registry, dropped, self.settings.excluded_clean_slugs)
         except ReferenceUnavailable as exc:
             log.error("round %d skipped before the commit: %s; nothing more is spent this round "
                       "($%.6f on health checks)", round_id, exc, health_cost)
@@ -753,7 +756,8 @@ class Validator:
                                                          if p.is_reference]:
             log.warning("round %d: reference failed its health check; %s stands in", round_id,
                         next(p.slug for p in pool if p.is_reference))
-        plan = make_plan(round_id, pool, self.rng, self.families, model=self.model)
+        plan = make_plan(round_id, pool, self.rng, self.families, model=self.model,
+                         excluded=self.settings.excluded_clean_slugs)
         self.plan = plan
         digest = plan_hash(plan)
         block = await self.chain.commit_plan_hash(netuid, digest)

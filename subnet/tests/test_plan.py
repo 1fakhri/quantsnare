@@ -209,3 +209,47 @@ def test_withheld_guarantee():
         assert any(e.family == "hidden" for e in with_w.endpoints if e.role == "plant")
         without = make_plan(1, REGISTRY, random.Random(seed), base)
         assert not any(e.family == "hidden" for e in without.endpoints)
+
+
+# --- owner-excluded clean providers (QS_EXCLUDED_CLEAN_PROVIDERS) ------------------------------------
+
+WITH_WAFER = [*MIXED, ProviderInfo("wafer/fp8", "Wafer", "fp8", False)]
+EXCLUDED = frozenset({"wafer/fp8"})
+
+
+def test_excluded_provider_is_never_a_control_or_a_plant_base():
+    """Excluded from both scored pools at once: excluding it from only one would let its
+    provider name hint at the role it can take."""
+    seen = {"plant": set(), "target": set(), "control": set()}
+    for s in range(400):
+        for e in make_plan(1, WITH_WAFER, random.Random(s), FAMILIES, excluded=EXCLUDED).endpoints:
+            seen[e.role].add(e.provider_slug)
+    assert "wafer/fp8" not in seen["control"] | seen["plant"]
+    assert seen["control"] == seen["plant"] == {"cerebras/fp16", "together/fp8", "parasail/bf16"}
+
+
+def test_excluded_provider_can_still_be_a_target():
+    seen = set()
+    for s in range(200):
+        seen |= {e.provider_slug for e in make_plan(1, WITH_WAFER, random.Random(s), FAMILIES,
+                                                    excluded=EXCLUDED).endpoints
+                 if e.role == "target"}
+    assert "wafer/fp8" in seen
+
+
+def test_without_exclusions_the_provider_is_clean_as_before():
+    seen = _seen_by_role(WITH_WAFER)
+    assert "wafer/fp8" in seen["control"] and "wafer/fp8" in seen["plant"]
+
+
+def test_exclusions_that_empty_the_clean_pool_raise():
+    only = [p for p in WITH_WAFER if p.is_reference or p.declared_quant not in CLEAN_QUANTS]
+    only.append(ProviderInfo("wafer/fp8", "Wafer", "fp8", False))
+    make_plan(1, only, random.Random(0), FAMILIES)  # fine while wafer is allowed
+    with pytest.raises(ValueError, match="no reference-grade"):
+        make_plan(1, only, random.Random(0), FAMILIES, excluded=EXCLUDED)
+
+
+def test_an_excluded_provider_can_never_be_the_reference():
+    with pytest.raises(ValueError, match="excluded"):
+        make_plan(1, WITH_WAFER, random.Random(0), FAMILIES, excluded={"cerebras/fp16"})

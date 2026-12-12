@@ -71,6 +71,12 @@ class Settings(BaseSettings):
     # validator: per-call timeout of the pre-round provider health check (one max_tokens-1 call
     # per registry endpoint before the plan is drawn; a failing endpoint sits the round out)
     health_timeout_s: float = Field(20, gt=0, validation_alias=_env("QS_HEALTH_TIMEOUT_S"))
+    # validator: comma-separated provider slugs taken out of the control AND plant-base pools
+    # (both, so a provider's name never hints at its role); they stay eligible as targets and can
+    # never be the reference. wafer/fp8 declares fp8 but its output reads as degraded (detector
+    # v2 report), so as a control it would be a known-clean label the detector rightly flags.
+    excluded_clean_providers: str = Field(
+        "wafer/fp8", validation_alias=_env("QS_EXCLUDED_CLEAN_PROVIDERS"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
     # miners: callers need validator_permit and at least this much stake (alpha)
@@ -107,6 +113,10 @@ class Settings(BaseSettings):
         if self.set_spend_cap_usd > self.round_spend_cap_usd:
             raise ValueError("QS_SET_SPEND_CAP_USD must not exceed QS_ROUND_SPEND_CAP_USD")
         return self
+
+    @property
+    def excluded_clean_slugs(self) -> frozenset[str]:
+        return frozenset(s.strip() for s in self.excluded_clean_providers.split(",") if s.strip())
 
     @property
     def max_probed_sets(self) -> int:

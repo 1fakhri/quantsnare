@@ -165,3 +165,14 @@ def test_health_timeout_setting(monkeypatch):
     monkeypatch.setenv("QS_HEALTH_TIMEOUT_S", "0")
     with pytest.raises(ValueError):
         Settings()
+
+
+def test_excluded_clean_providers_default_and_parsing(monkeypatch):
+    monkeypatch.delenv("QS_EXCLUDED_CLEAN_PROVIDERS", raising=False)
+    s = load_settings("miner")
+    assert s.excluded_clean_providers == "wafer/fp8"
+    assert s.excluded_clean_slugs == frozenset({"wafer/fp8"})
+    monkeypatch.setenv("QS_EXCLUDED_CLEAN_PROVIDERS", " wafer/fp8, odd/fp8 ,,")
+    assert load_settings("miner").excluded_clean_slugs == frozenset({"wafer/fp8", "odd/fp8"})
+    monkeypatch.setenv("QS_EXCLUDED_CLEAN_PROVIDERS", "")
+    assert load_settings("miner").excluded_clean_slugs == frozenset()
