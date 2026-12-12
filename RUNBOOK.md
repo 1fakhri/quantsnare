@@ -81,3 +81,38 @@ The rolling 30-day write counter is kept in the validator state file,
   the last 30 days, so a reset counter can let the validator pass the Hobby limit (2,000 advanced
   operations per 30 days; going over locks the store for 30 days). Back up the state file before
   wiping `.wallets`, or lower `QS_BLOB_MAX_WRITES_30D` for the next 30 days.
+
+## 7. Rotating the Blob store
+
+Rotate when the store origin (`https://<id>.public.blob.vercel-storage.com`) has been published:
+anyone holding it can spend the account's Blob read quota directly. Hobby quotas are per account,
+not per store, so a retired store stays a quota risk until it is deleted. Last rotation: 2026-12-12,
+`quantsnare-rounds` → `quantsnare-public-2` (the old store is kept, not deleted).
+
+1. Pick a gap between rounds: `docker compose --profile run logs --since 30m validator` shows only
+   weight keep-alives. Stop the writer: `docker compose --profile run stop validator`.
+2. Create a public store in the same Vercel team: `POST https://api.vercel.com/storage/stores/blob?teamId=…`
+   with `{"name": "…", "access": "public", "region": "iad1"}` (1 advanced operation).
+3. Get its read-write token: the secrets endpoint needs a dashboard sudo challenge, so connect the
+   store to the project instead (`POST /v1/storage/stores/<id>/connections` with `projectId`,
+   `envVarEnvironments`, `envVarPrefix`, `"type": "integration"`) and read the created env var with
+   `GET /v1/projects/<project>/env/<envId>`. The public origin is
+   `https://<token part 4, lowercased>.public.blob.vercel-storage.com`.
+4. Copy every object byte for byte: list the old store, download each object, PUT it to the new one
+   with the same pathname, `x-content-type` and `x-cache-control-max-age`, then compare sha256 of
+   each pair. Add every list, create and PUT to `blob_writes` in
+   `.wallets/qs-validator-state.json` while the validator is stopped (unix-time floats).
+5. Switch `BLOB_READ_WRITE_TOKEN` and `BLOB_BASE_URL` in `app/.env`, `ht/.secrets/quantsnare.env`,
+   the 1Password item "Quantsnare Vercel Blob rw token" (`credential` = token, `store` = bare URL),
+   and the Vercel project env (Production and Preview). Move the project's store connection from the
+   old store to the new one so the dashboard shows the right store.
+6. Redeploy production from `app/web`, then
+   `docker compose --profile run up -d --force-recreate validator miners`. The restart starts a round
+   at once; start the miners first if you want every miner probed in it.
+7. Verify: `/`, `/rounds/<N>` and `/data/*` return 200; the new round lands in the new store and
+   on the site; `quantsnare verify --round <latest>` prints MATCH (older rounds can print
+   UNVERIFIABLE once the next commitment replaces theirs, so run it before the restart if you need
+   it for an older round); the new host appears in no rendered HTML, JS chunk or tracked file.
+
+Never print the token or the full origin. Deleting the old store (`DELETE /storage/stores/blob/<id>`)
+is free and is the only way to end its quota exposure; it needs the owner's approval.
