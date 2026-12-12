@@ -61,7 +61,9 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     expect(cta.getAttribute("href")).toBe("https://github.com/1fakhri/quantsnare#run-a-miner");
     expect(screen.getByText(/One round recorded so far/)).toBeTruthy();
     expect(screen.getByText("Incentive 0: validator weights not yet applied.")).toBeTruthy();
-    expect(container.querySelectorAll("circle[data-dot]")).toHaveLength(5);
+    // the 5 kinds coincide at 0: one neutral marker with the count, not the colour painted last
+    expect(container.querySelectorAll("circle[data-dot]")).toHaveLength(0);
+    expect(container.querySelector("[data-coincident-label]")!.textContent).toBe("5 kinds · 0.0000");
     // per-miner table over the lookback; EMA and weight aren't in this older document: "—"
     const table = screen.getByRole("table", { name: /per-miner/i });
     expect(within(table).getByText(/over 1 round/i)).toBeTruthy();
@@ -126,6 +128,9 @@ describe("/miners: every state (dev fixtures)", () => {
     const { container } = await renderState("incentive-zero");
     expect(container.querySelectorAll("path[data-line]").length).toBeGreaterThan(0);
     expect(screen.getByText("Incentive 0: validator weights not yet applied.")).toBeTruthy();
+    // every published weight is 0 (never set): the table claims no last weight
+    const table = screen.getByRole("table", { name: /per-miner/i });
+    for (const c of table.querySelectorAll("[data-weight]")) expect(c.textContent).toMatch(/—$/);
   });
 
   it("revealed rounds but no incentive recorded: the chart's empty state, the table still shows", async () => {

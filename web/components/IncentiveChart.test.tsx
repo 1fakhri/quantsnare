@@ -194,4 +194,58 @@ describe("IncentiveChart", () => {
     expect(container.querySelectorAll("[data-end-label]")).toHaveLength(0);
     expect(screen.getByRole("group", { name: /legend/i })).toBeTruthy();
   });
+
+  it("coincident single-round dots: one neutral marker with a count, never the colour painted last", () => {
+    const five = [s("reference", 0), s("always_clean", 0), s("copier", 0), s("sybil", 0), s("lookup", 0)];
+    const { container } = render(<IncentiveChart series={five} />);
+    expect(container.querySelectorAll("circle[data-dot]")).toHaveLength(0);
+    const groups = container.querySelectorAll("[data-coincident]");
+    expect(groups).toHaveLength(1);
+    expect(groups[0].getAttribute("data-coincident")).toBe("reference always_clean copier sybil lookup");
+    expect(groups[0].querySelector("circle")!.getAttribute("fill")).toBe("var(--text-2)");
+    expect(groups[0].querySelector("[data-coincident-label]")!.textContent).toBe("5 kinds · 0.0000");
+    // no series-coloured marker anywhere
+    for (const c of container.querySelectorAll("circle")) expect(c.getAttribute("fill")).not.toMatch(/--data-/);
+  });
+
+  it("only the coinciding markers merge; a distinct one keeps its colour", () => {
+    const { container } = render(<IncentiveChart series={[s("reference", 0.5), s("copier", 0), s("lookup", 0)]} />);
+    const dots = container.querySelectorAll("circle[data-dot]");
+    expect(dots).toHaveLength(1);
+    expect(dots[0].getAttribute("fill")).toBe("var(--data-reference)");
+    expect(container.querySelector("[data-coincident]")!.getAttribute("data-coincident")).toBe("copier lookup");
+    expect(container.querySelector("[data-coincident-label]")!.textContent).toBe("2 kinds · 0.0000");
+  });
+
+  it("coincident line ends get the neutral marker too (all-zero over several rounds)", () => {
+    const { container } = render(<IncentiveChart series={[s("reference", 0, 0, 0), s("copier", 0, 0, 0), s("sybil", 0, 0, 0)]} />);
+    expect(container.querySelectorAll("path[data-line]")).toHaveLength(3);
+    expect(container.querySelectorAll("circle[data-last]")).toHaveLength(0);
+    expect(container.querySelector("[data-coincident-label]")!.textContent).toBe("3 kinds · 0.0000");
+    // the crosshair highlight merges the same way
+    fireEvent.focus(screen.getByRole("group", { name: /incentive by round chart/i }));
+    expect(container.querySelectorAll("circle[data-coincident-active]")).toHaveLength(1);
+  });
+
+  it("a tap (pointerdown, no move) picks the nearest round; the status readout stays quiet for pointer moves", () => {
+    const { container } = render(<IncentiveChart series={SIX} />);
+    const hit = container.querySelector('rect[fill="transparent"]')!;
+    hit.closest("svg")!.getBoundingClientRect = () => ({ left: 0, top: 0, width: 720, height: 320, right: 720, bottom: 320, x: 0, y: 0, toJSON: () => ({}) });
+    fireEvent.pointerDown(hit, { clientX: 60, pointerType: "touch" });
+    expect(screen.getByTestId("crosshair").getAttribute("data-round")).toBe("1");
+    // a touch pointer leaving after the tap keeps the picked round
+    fireEvent.pointerLeave(hit, { pointerType: "touch" });
+    expect(screen.getByTestId("crosshair").getAttribute("data-round")).toBe("1");
+    expect(screen.getByRole("status").textContent).toBe("");
+    fireEvent.pointerMove(hit, { clientX: 700 });
+    expect(screen.getByTestId("crosshair").getAttribute("data-round")).toBe("3");
+    expect(screen.getByRole("status").textContent).toBe("");
+    // keyboard speaks
+    const chart = screen.getByRole("group", { name: /incentive by round chart/i });
+    fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    expect(screen.getByRole("status").textContent).toMatch(/^Round 2: /);
+    // a mouse leaving clears it when the chart isn't focused
+    fireEvent.pointerLeave(hit, { pointerType: "mouse" });
+    expect(screen.queryByTestId("crosshair")).toBeNull();
+  });
 });

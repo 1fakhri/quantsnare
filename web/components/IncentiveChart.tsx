@@ -22,6 +22,32 @@ const LABEL_GAP = 16;
 /** Below this chart width end labels drop (the 390 px layout). */
 const END_LABEL_MIN_W = 640;
 const fmt = (v: number) => v.toFixed(4);
+/** Markers closer than one radius (px) at the same round coincide: one neutral marker stands for them. */
+const COINCIDE_PX = 4;
+
+type Mark = { kind: string; value: number; cx: number; cy: number };
+
+/**
+ * Groups markers that sit on top of each other (same x, y within COINCIDE_PX). A coincident group
+ * must never show as the colour of whichever series happens to be painted last.
+ */
+export function coincidentGroups(marks: Mark[]): Mark[][] {
+  const sorted = [...marks].sort((a, b) => a.cx - b.cx || a.cy - b.cy || slotOf(a.kind) - slotOf(b.kind));
+  const groups: Mark[][] = [];
+  for (const m of sorted) {
+    const g = groups[groups.length - 1];
+    const prev = g?.[g.length - 1];
+    if (prev && Math.abs(prev.cx - m.cx) < 0.5 && m.cy - prev.cy < COINCIDE_PX) g.push(m);
+    else groups.push([m]);
+  }
+  return groups;
+}
+
+/** "5 kinds · 0.0000" ("≈" when the values differ below the marker's size). */
+function groupLabel(g: Mark[]): string {
+  const same = g.every((m) => fmt(m.value) === fmt(g[0].value));
+  return `${g.length} kinds · ${same ? "" : "≈"}${fmt(g[0].value)}`;
+}
 
 /** The container's content width; a viewBox keeps the SVG fitted before the first measure. */
 function useWidth(initial: number) {
@@ -49,6 +75,8 @@ export function IncentiveChart({ series }: { series: Series[] }) {
   const [table, setTable] = useState(false);
   const [active, setActive] = useState<number | null>(null);
   const [focused, setFocused] = useState(false);
+  /** The sr-only readout speaks for keyboard and focus moves only, never for every pointer move. */
+  const [announce, setAnnounce] = useState(false);
   const [width, measureRef] = useWidth(720);
 
   if (!ordered.length || !rounds.length) {
@@ -132,6 +160,8 @@ export function IncentiveChart({ series }: { series: Series[] }) {
             setActive={setActive}
             focused={focused}
             setFocused={setFocused}
+            announce={announce}
+            setAnnounce={setAnnounce}
           />
         </div>
       )}
@@ -159,9 +189,11 @@ type PlotProps = {
   setActive: Dispatch<SetStateAction<number | null>>;
   focused: boolean;
   setFocused: (f: boolean) => void;
+  announce: boolean;
+  setAnnounce: (a: boolean) => void;
 };
 
-function Plot({ width, ordered, visible, rounds, active, setActive, focused, setFocused }: PlotProps) {
+function Plot({ width, ordered, visible, rounds, active, setActive, focused, setFocused, announce, setAnnounce }: PlotProps) {
   const W = Math.max(280, width);
   const H = W < 480 ? 240 : 320;
   const single = rounds.length === 1;
@@ -198,8 +230,10 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
     return best;
   };
 
+  /** Pointer move (mouse, pen) and pointer down (a touch tap fires no move) pick the nearest round. */
   function onPointerMove(e: PointerEvent<SVGRectElement>) {
-    const svg = e.currentTarget.ownerSVGElement!;
+    setAnnounce(false);
+    const svg = e.currentTarget.closest("svg")!;
     const rect = svg.getBoundingClientRect();
     if (!rect.width) return;
     setActive(nearest(((e.clientX - rect.left) * W) / rect.width));
@@ -215,6 +249,7 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
       : undefined;
     if (to !== undefined) {
       e.preventDefault();
+      setAnnounce(true);
       setActive(to);
     } else if (e.key === "Escape") {
       setActive(null);
@@ -237,6 +272,23 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
           .sort((a, b) => b.value - a.value || slotOf(a.kind) - slotOf(b.kind));
   const ax = activeId === null ? 0 : x(activeId);
 
+  // end markers (the dots of a single round) and crosshair markers, with coincident ones grouped
+  const endMark = (s: Series): Mark => {
+    const p = s.points[s.points.length - 1];
+    return { kind: s.kind, value: p.value, cx: x(p.round_id), cy: y(p.value) };
+  };
+  const endGroups = coincidentGroups(visible.map(endMark));
+  const soloEnds = new Set(endGroups.filter((g) => g.length === 1).map((g) => g[0].kind));
+  const activeMarks: Mark[] =
+    activeId === null
+      ? []
+      : visible.flatMap((s) => {
+          const p = s.points.find((q) => q.round_id === activeId);
+          return p ? [{ kind: s.kind, value: p.value, cx: ax, cy: y(p.value) }] : [];
+        });
+  const activeGroups = coincidentGroups(activeMarks);
+  const soloActive = new Set(activeGroups.filter((g) => g.length === 1).map((g) => g[0].kind));
+
   return (
     <div
       role="group"
@@ -245,6 +297,7 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
       tabIndex={0}
       onFocus={() => {
         setFocused(true);
+        setAnnounce(true);
         // functional: a pointer move just before this focus (a tap) may not have rendered yet
         setActive((a) => a ?? rounds.length - 1);
       }}
@@ -300,14 +353,12 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
         {visible.map((s) => {
           const color = seriesColor(s.kind);
           const pts = s.points;
-          const end = pts[pts.length - 1];
-          const at = activeId === null ? undefined : pts.find((p) => p.round_id === activeId);
           return (
             <g key={s.kind} data-series={s.kind}>
               {single ? (
-                pts.map((p) => (
-                  <circle key={p.round_id} data-dot cx={x(p.round_id)} cy={y(p.value)} r={4} fill={color} stroke="var(--surface-1)" strokeWidth={2} />
-                ))
+                soloEnds.has(s.kind) && (
+                  <circle data-dot cx={x(pts[0].round_id)} cy={y(pts[0].value)} r={4} fill={color} stroke="var(--surface-1)" strokeWidth={2} />
+                )
               ) : (
                 <>
                   <path
@@ -319,13 +370,45 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
                     strokeLinejoin="round"
                     strokeLinecap="round"
                   />
-                  <circle data-last cx={x(end.round_id)} cy={y(end.value)} r={4} fill={color} stroke="var(--surface-1)" strokeWidth={2} />
+                  {soloEnds.has(s.kind) && (
+                    <circle data-last cx={endMark(s).cx} cy={endMark(s).cy} r={4} fill={color} stroke="var(--surface-1)" strokeWidth={2} />
+                  )}
                 </>
               )}
-              {at && <circle cx={x(at.round_id)} cy={y(at.value)} r={5} fill={color} stroke="var(--surface-1)" strokeWidth={2} />}
+              {soloActive.has(s.kind) && (
+                <circle cx={ax} cy={y(activeMarks.find((m) => m.kind === s.kind)!.value)} r={5} fill={color} stroke="var(--surface-1)" strokeWidth={2} />
+              )}
             </g>
           );
         })}
+
+        {/* coincident markers: one neutral mark with a text count, never one series' colour */}
+        {endGroups
+          .filter((g) => g.length > 1)
+          .map((g) => {
+            const { cx, cy } = g[0];
+            const left = cx > M.left + plotW * 0.6;
+            return (
+              <g key={`end-${cx}-${cy}`} data-coincident={g.map((m) => m.kind).join(" ")}>
+                <circle cx={cx} cy={cy} r={4} fill="var(--text-2)" stroke="var(--surface-1)" strokeWidth={2} />
+                <text
+                  data-coincident-label
+                  x={left ? cx - 10 : cx + 10}
+                  y={cy - 10}
+                  textAnchor={left ? "end" : "start"}
+                  fill="var(--text-2)"
+                  className="font-mono text-[11px] tabular-nums"
+                >
+                  {groupLabel(g)}
+                </text>
+              </g>
+            );
+          })}
+        {activeGroups
+          .filter((g) => g.length > 1)
+          .map((g) => (
+            <circle key={`at-${g[0].cy}`} data-coincident-active cx={g[0].cx} cy={g[0].cy} r={5} fill="var(--text-2)" stroke="var(--surface-1)" strokeWidth={2} />
+          ))}
 
         {labelled &&
           ends.map((e) => (
@@ -348,8 +431,10 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
           height={plotH}
           fill="transparent"
           onPointerMove={onPointerMove}
-          onPointerLeave={() => {
-            if (!focused) setActive(null);
+          onPointerDown={onPointerMove}
+          onPointerLeave={(e) => {
+            // a touch pointer "leaves" right after the tap: the picked round stays
+            if (e.pointerType === "mouse" && !focused) setActive(null);
           }}
         />
       </svg>
@@ -385,7 +470,7 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
         </div>
       )}
       <p role="status" className="sr-only">
-        {activeId === null ? "" : `Round ${activeId}: ${readout.map((r) => `${seriesLabel(r.kind)} ${fmt(r.value)}`).join(", ")}`}
+        {activeId === null || !announce ? "" : `Round ${activeId}: ${readout.map((r) => `${seriesLabel(r.kind)} ${fmt(r.value)}`).join(", ")}`}
       </p>
     </div>
   );

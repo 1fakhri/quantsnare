@@ -127,7 +127,15 @@ export type MinerStat = {
   lastScore: number;
   /** From its newest round; null when that document predates the field. */
   ema: number | null;
+  /**
+   * Its weight from the newest round in the lookback that set weights (published weights sum > 0).
+   * A round whose weights all read 0 skipped set_weights (rate limit, chain error, nothing earned):
+   * the chain still holds the earlier weights, so that round's 0 isn't the miner's weight.
+   * null when no round in the lookback set weights (or the documents predate the field).
+   */
   weight: number | null;
+  /** The round `weight` comes from; null with it. */
+  weightRound: number | null;
   /** Share of available plants with P >= 0.6 (a missing P is not flagged); null with no plant. */
   plantAccuracy: number | null;
   /** Share of available controls with P >= 0.6; null with no control. */
@@ -142,10 +150,11 @@ export function minerStats(rounds: RevealedRound[]): MinerStat[] {
     const live = round.plan.endpoints.filter((e) => !round.unavailable.includes(e.label));
     const plants = live.filter((e) => e.role === "plant").map((e) => e.label);
     const controls = live.filter((e) => e.role === "control").map((e) => e.label);
+    const weightsSet = round.miners.reduce((t, m) => t + (m.weight ?? 0), 0) > 0;
     const flagged = (v: Record<string, number>, label: string) => typeof v[label] === "number" && v[label] >= FLAG_P;
     for (const m of round.miners) {
       const a: Acc = acc.get(m.hotkey) ?? {
-        hotkey: m.hotkey, uid: m.uid, kind: "external", rounds: 0, meanScore: 0, lastScore: 0, ema: null, weight: null,
+        hotkey: m.hotkey, uid: m.uid, kind: "external", rounds: 0, meanScore: 0, lastScore: 0, ema: null, weight: null, weightRound: null,
         plantAccuracy: null, falseAccusationRate: null, scoreSum: 0, plants: 0, caught: 0, controls: 0, accused: 0,
       };
       // newest round wins for identity and the "last" figures (rounds run oldest -> newest)
@@ -155,7 +164,10 @@ export function minerStats(rounds: RevealedRound[]): MinerStat[] {
       a.scoreSum += m.score;
       a.lastScore = m.score;
       a.ema = m.ema ?? null;
-      a.weight = m.weight ?? null;
+      if (weightsSet && m.weight !== undefined) {
+        a.weight = m.weight;
+        a.weightRound = round.id;
+      }
       a.plants += plants.length;
       a.caught += plants.filter((l) => flagged(m.verdicts, l)).length;
       a.controls += controls.length;

@@ -134,6 +134,24 @@ test.describe("/miners", () => {
     expect((await page.getByRole("button", { name: "Table view" }).boundingBox())!.height).toBeGreaterThanOrEqual(44);
   });
 
+  test("coincident dots: the live-like single round shows one neutral marker with the count, at 1440 and 390", async ({ page }) => {
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+      await open(page, "/miners?fixture=local");
+      await expect(page.locator("circle[data-dot]")).toHaveCount(0);
+      const label = page.locator("[data-coincident-label]");
+      await expect(label).toHaveCount(1);
+      await expect(label).toHaveText("5 kinds · 0.0000");
+      await chart(page).scrollIntoViewIfNeeded();
+      const frame = (await chart(page).boundingBox())!;
+      const lb = (await label.boundingBox())!;
+      expect(lb.x).toBeGreaterThanOrEqual(frame.x);
+      expect(lb.x + lb.width).toBeLessThanOrEqual(frame.x + frame.width);
+      await noHorizontalScroll(page);
+      await shot(page, `coincident-${width}`);
+    }
+  });
+
   for (const [fixture, text, name] of [
     ["local", /One round recorded so far/, "live-like-one-round-zero"],
     ["incentive-one", /One round recorded so far/, "one-round"],
@@ -169,5 +187,25 @@ test.describe("/miners", () => {
     await open(page, "/?fixture=revealed");
     await page.getByRole("link", { name: "Incentive by round →" }).click();
     await expect(page).toHaveURL(/\/miners$/);
+  });
+});
+
+test.describe("/miners on a touchscreen", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test("a real tap (pointerdown, no pointermove) picks the tapped round, and a second tap moves it", async ({ page }) => {
+    await open(page, "/miners?fixture=incentive");
+    await chart(page).scrollIntoViewIfNeeded();
+    const box = (await chart(page).locator("svg").boundingBox())!;
+    const readout = page.getByTestId("chart-tooltip");
+    await expect(readout).toContainText("Round 20 · latest");
+    await page.touchscreen.tap(box.x + box.width * 0.25, box.y + box.height * 0.5);
+    const crosshair = page.getByTestId("crosshair");
+    await expect(crosshair).toHaveAttribute("data-round", /^[2-5]$/);
+    const first = Number(await crosshair.getAttribute("data-round"));
+    await expect(readout.getByText(`Round ${first}`, { exact: true })).toBeVisible();
+    await page.touchscreen.tap(box.x + box.width * 0.75, box.y + box.height * 0.5);
+    await expect(crosshair).toHaveAttribute("data-round", /^1[3-7]$/);
+    await shot(page, "mobile-chart-touch-tap");
   });
 });

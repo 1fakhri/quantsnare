@@ -143,13 +143,37 @@ describe("minerStats (the per-miner table over the lookback)", () => {
       lastScore: 0.8,
       ema: 0.5,
       weight: 0.7,
+      weightRound: 2,
       plantAccuracy: expect.closeTo(2 / 3, 9), // 0.9 ✓, 0.5 ✗ | 0.6 ✓ (ep-02 unavailable)
       falseAccusationRate: expect.closeTo(1 / 4, 9), // 0.1, 0.7 ✗ | missing, 0.2
     });
     // an unknown kind is external; a document without ema/weight shows "—" (null)
-    expect(b).toMatchObject({ hotkey: "5B", uid: 9, kind: "external", rounds: 1, meanScore: 0, lastScore: 0, ema: null, weight: null });
+    expect(b).toMatchObject({ hotkey: "5B", uid: 9, kind: "external", rounds: 1, meanScore: 0, lastScore: 0, ema: null, weight: null, weightRound: null });
     expect(b.plantAccuracy).toBe(0);
     expect(b.falseAccusationRate).toBe(0.5);
+  });
+
+  it("last weight set: from the newest round whose weights were set (sum > 0), not a rate-limited one", () => {
+    const rounds = twoRounds();
+    rounds[0].miners[1].weight = 0; // round 2 set weights: 5B legitimately got 0
+    const r2 = rounds[0];
+    // round 3: weights not set (rate limit), so every weight reads 0 while the chain keeps round 2's
+    const r3: RevealedRound = {
+      ...clone(r2),
+      id: 3,
+      plan: { ...r2.plan, round_id: 3 },
+      miners: r2.miners.map((m) => ({ ...clone(m), score: 0.9, ema: 0.6, weight: 0 })),
+    };
+    const [a, b] = minerStats([r3, ...rounds]);
+    expect(a).toMatchObject({ lastScore: 0.9, ema: 0.6, weight: 0.7, weightRound: 2 });
+    expect(b).toMatchObject({ weight: 0, weightRound: 2 });
+  });
+
+  it("no round in the window set weights: null (the table shows —), even where documents carry 0", () => {
+    const rounds = twoRounds();
+    rounds[0].miners[0].weight = 0;
+    rounds[0].miners[1].weight = 0;
+    for (const m of minerStats(rounds)) expect(m).toMatchObject({ weight: null, weightRound: null });
   });
 
   it("rows follow the slot order, then uid; no rounds -> no rows", () => {
