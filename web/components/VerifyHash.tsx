@@ -4,9 +4,10 @@ import { ArrowClockwise, ArrowSquareOut, CheckCircle, Question, ShieldCheck, War
 import { useState } from "react";
 import { canonicalJson, sha256Hex } from "@/lib/canonical";
 import { cn } from "@/lib/cn";
-import { explorerBlockUrl, verifyCommand } from "@/lib/round";
+import { explorerBlockUrl, uvxVerifyCommand } from "@/lib/round";
 import { CopyField } from "./CopyField";
 import { useReportVerify } from "./RoundVerify";
+import { isLocalNetwork } from "@/lib/status";
 import { StagedCommand } from "./StagedCommand";
 import { controlClass } from "./styles";
 
@@ -43,14 +44,15 @@ const groups = (hex: string) => hex.match(/.{1,4}/g) ?? [];
  *
  * The outcome is shared with the page (RoundVerify): a MISMATCH strikes the header's figures, marks
  * Revealed ✕ and dims the matrix (UI gate 1, M11). After a run the button turns ghost and says what
- * it found and when. The chain CLI is staged, so it is read-only; "Copy verify command" copies only
- * the runnable curl check (M12 + C5).
+ * it found and when. On a local chain the chain CLI is staged, so it is read-only (M12 + C5); on a
+ * public chain it installs from the repo and can be copied.
  */
 export function VerifyHash({ roundId, committedHash, commitBlock, network, validatorSs58, source, hashCheck = null, missed = false }: VerifyHashProps) {
   const [outcome, setOutcome] = useState<Outcome>({ kind: "idle" });
   const report = useReportVerify();
   const sealed = source === null;
   const exact = !!source?.planCanonical;
+  const local = isLocalNetwork(network);
 
   async function verify() {
     if (!source || !committedHash) return;
@@ -123,7 +125,7 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
             <p id="verify-nohash-note" className="text-meta text-fg-2">
               This round&apos;s document has no plan hash recorded, so there is nothing to compare in the browser. Its
               on-chain commitment is what <code className="font-mono text-fg-3">quantsnare verify --round {roundId}</code>{" "}
-              reads (staged: turns on with the public repo).
+              reads{local ? " (staged: turns on with the testnet deploy)" : ""}.
             </p>
           ) : (
             <p className="text-meta text-fg-3">
@@ -181,10 +183,16 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
               </a>
             ) : (
               <p className="text-meta text-fg-3">
-                The local chain has no public explorer: the CLI below reads the commitment, once it ships with the public repo.
+                The local chain has no public explorer: only its operator can reach the node, so the CLI check below turns on
+                with the testnet deploy.
               </p>
             )}
-            {validatorSs58 && <StagedCommand label="Chain check · CLI" value={verifyCommand(roundId, validatorSs58)} />}
+            {validatorSs58 &&
+              (local ? (
+                <StagedCommand label="Chain check · CLI" value={uvxVerifyCommand(network, roundId, validatorSs58)} />
+              ) : (
+                <CopyField label="Chain check · CLI" buttonLabel="Copy CLI command" value={uvxVerifyCommand(network, roundId, validatorSs58)} />
+              ))}
             {hashCheck && (
               <>
                 <p className="text-meta text-fg-2">

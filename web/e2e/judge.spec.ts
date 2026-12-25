@@ -37,15 +37,12 @@ for (const [name, width] of [
     test("revealed: checklist, LIVE vs STAGED, API docs; the primary copy works", async ({ page, context }) => {
       await context.grantPermissions(["clipboard-read", "clipboard-write"]);
       await open(page, "/judge?fixture=revealed");
-      // honest about STAGED steps: on testnet four of the five run, the miner step waits for the public repo
-      await expect(page.getByRole("heading", { level: 1 })).toHaveText("Verify it yourself: four checks run now");
+      // honest about STAGED steps: on testnet all five run, nothing is STAGED
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText("Verify it yourself: five checks run now");
       await expect(page.locator("ol > li")).toHaveCount(5);
-      // C5: staged commands are read-only (no Copy); step badges sit above their titles
-      for (const label of ["quantsnare CLI", "Reference miner"]) {
-        const staged = page.locator("[data-staged]").filter({ hasText: label });
-        await expect(staged).toContainText("STAGED");
-        await expect(staged.getByRole("button")).toHaveCount(0);
-      }
+      // step badges sit above their titles; the public repo leaves nothing STAGED on testnet
+      await expect(page.locator("[data-staged]")).toHaveCount(0);
+      await expect(page.getByText("STAGED", { exact: true })).toHaveCount(0);
       for (let i = 0; i < 5; i++) {
         const li = page.locator("ol > li").nth(i);
         const tag = (await li.locator("[data-state-tag]").boundingBox())!;
@@ -104,6 +101,10 @@ for (const [name, width] of [
       await open(page, "/judge?fixture=local");
       await expect(page.getByText(/Local chain: the explorer link appears after the testnet deploy/)).toBeVisible();
       await expect(page.getByRole("link", { name: /taostats/i })).toHaveCount(0);
+      // still staged on the local chain: the chain check, read-only
+      const staged = page.locator("[data-staged]");
+      await expect(staged).toContainText("Turns on with the testnet deploy");
+      await expect(staged.getByRole("button")).toHaveCount(0);
       await expect(page.getByText("LOCAL CHAIN · testnet pending")).toBeVisible();
       await noHorizontalScroll(page);
       await shot(page, `${name}-local`);

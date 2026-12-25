@@ -37,6 +37,8 @@ describe("RoundStateNotice (UI gate 1, round minors)", () => {
     const staged = container.querySelector("[data-staged]")!;
     expect(staged.textContent).toContain("quantsnare verify --round 12");
     expect(staged.textContent).toContain("STAGED");
+    expect(staged.textContent).toContain("Needs a mirror of the validator's documents; none is published");
+    expect(staged.textContent).not.toMatch(/public repo/i);
     expect(staged.querySelector("button")).toBeNull();
     expect(screen.getByText(/keeps the last 50 rounds/).textContent).not.toContain("quantsnare verify");
   });

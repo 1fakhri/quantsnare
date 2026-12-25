@@ -27,7 +27,7 @@ import {
   hashCheckCommand,
   hashCheckExpected,
 } from "@/lib/judgeDocs";
-import { networkLabel, verifyCommand } from "@/lib/round";
+import { networkLabel, uvxVerifyCommand } from "@/lib/round";
 import type { Scoreboard } from "@/lib/schema";
 import { REPO_URL } from "@/lib/repo";
 import { isLocalNetwork } from "@/lib/status";
@@ -48,6 +48,12 @@ export const metadata: Metadata = { title: "Verify it yourself · Quantsnare" };
 
 const CONTAINER = "mx-auto max-w-[1240px] px-6 md:px-10";
 const PLACEHOLDER_VALIDATOR = "<validator ss58>";
+/** Step 5, the README's quickstart: the bootstrap's demo wallet is qs-miners, hotkey miner-1. */
+const MINER_COMMAND = [
+  `git clone ${REPO_URL} && cd quantsnare`,
+  "docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9",
+  "docker compose run --rm -e QS_WALLET_NAME=qs-miners dev uv run quantsnare miner --kind reference --hotkey miner-1",
+].join("\n");
 
 type Live = "live" | "staged";
 
@@ -60,6 +66,7 @@ function judgeModel(sb: Scoreboard | null) {
     round,
     roundId: round?.id ?? null,
     netuid: sb?.index.netuid ?? null,
+    chainUrl: sb?.index.network ?? "local",
     network: sb ? (local ? "local chain" : networkLabel(sb.index.network)) : "local chain",
     local,
     validator: list?.validatorSs58 ?? round?.validator_ss58 ?? null,
@@ -78,7 +85,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
   const n = m.roundId ?? 1;
   const validator = m.validator ?? PLACEHOLDER_VALIDATOR;
   // the five steps' states, so the H1 counts what runs today (UI gate 1 minor: honest about STAGED)
-  const states: Live[] = [m.local ? "staged" : "live", m.local ? "staged" : "live", "live", "live", "staged"];
+  const states: Live[] = [m.local ? "staged" : "live", m.local ? "staged" : "live", "live", "live", "live"];
   const live = states.filter((s) => s === "live").length;
   const checks = `${WORDS[live]} ${live === 1 ? "check runs" : "checks run"} now`;
   const off = m.roundId === null ? NO_ROUND : undefined;
@@ -140,7 +147,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
             </h1>
             <p data-testid="judge-lede" className="mt-5 max-w-[60ch] text-pretty text-lead text-fg-2">
               The plan-hash check below takes under a minute.{" "}
-              {live === 5 ? "" : `${cap(WORDS[5 - live])} more ${5 - live === 1 ? "turns" : "turn"} on with ${m.local ? "the testnet deploy and the public repo" : "the public repo"}. `}
+              {live === 5 ? "" : `${cap(WORDS[5 - live])} more ${5 - live === 1 ? "turns" : "turn"} on with the testnet deploy. `}
               Each round&apos;s plan is hashed and committed before any probe runs, miners&apos; verdicts stay sealed
               until it reveals, and the buyer list is signed by the validator. Nothing here needs an account.
             </p>
@@ -178,7 +185,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 what={m.local ? "Chain: a local subtensor now; Bittensor testnet next" : `Chain: ${m.network}`}
               />
               <ScopeRow state={m.local ? "staged" : "live"} what="Explorer links (taostats) for the netuid and commits" />
-              <ScopeRow state="staged" what="Public repo, the uvx quantsnare CLI and the miner quickstart: private until submission" />
+              <ScopeRow state="live" what="Public repo: the subnet code, the quantsnare CLI and the miner quickstart" />
             </ul>
           </aside>
         </section>
@@ -189,8 +196,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
             Five checks
           </h2>
           <p className="mt-3 max-w-[60ch] text-meta text-fg-2">
-            Each has a command to copy and the output to expect. Steps marked staged turn on with the testnet deploy
-            and the public repo.
+            Each comes with the output to expect.{m.local ? " Steps marked staged turn on with the testnet deploy." : ""}
           </p>
           <ol className="mt-10 flex flex-col">
             <Step
@@ -255,13 +261,17 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               body={
                 <>
                   The revealed plan is public; its sha256 must be the committed hash. <code className="font-mono text-fg-1">uvx quantsnare verify</code> also
-                  reads the chain (staged: it ships with the public repo and testnet). The curl + sha256 check runs today.
+                  reads the chain{m.local ? " (staged: only the operator can reach the local chain, so it turns on with testnet)" : " (it needs Linux, macOS or WSL)"}. The curl + sha256 check runs today.
                   Documents are served from the site&apos;s cache of the validator&apos;s public store.
                 </>
               }
             >
               <CopyField label="curl + sha256 (runs now)" value={hashCheckCommand(n)} disabled={off} />
-              <StagedCommand label="quantsnare CLI" value={`uvx ${verifyCommand(n, validator)}`} />
+              {m.local ? (
+                <StagedCommand label="quantsnare CLI" value={uvxVerifyCommand(m.chainUrl, n, validator)} />
+              ) : (
+                <CopyField label="quantsnare CLI" value={uvxVerifyCommand(m.chainUrl, n, validator)} disabled={off} />
+              )}
               <Expected label="Expected from curl + sha256">
                 <span className="break-all">{hashCheckExpected(m.round?.plan_hash)}</span>
               </Expected>
@@ -293,16 +303,16 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               title="Run the reference miner"
               body={
                 <>
-                  The quickstart is in the README under &ldquo;Run a miner&rdquo;. The repo goes public at submission;
-                  until then the command below won&apos;t clone.
+                  The{" "}
+                  <a href={`${REPO_URL}#run-a-miner`} className="text-fg-1 underline decoration-line-strong underline-offset-4 hover:decoration-fg-2">
+                    README quickstart
+                  </a>
+                  , on your own local chain: it needs Docker and no API key. The first build takes a few minutes.
                 </>
               }
             >
-              <StagedCommand
-                label="Reference miner"
-                value={`git clone ${REPO_URL} && cd quantsnare\ndocker compose run --rm dev uv run quantsnare miner --kind reference`}
-              />
-              <Expected>{"Uvicorn running on http://0.0.0.0:8091\n(signed POST /probes and /responses from the validator)"}</Expected>
+              <CopyField label="Reference miner on your own local chain" value={MINER_COMMAND} />
+              <Expected>{"ok: register miner-9   (bootstrap)\nINFO quantsnare.cli: miner miner-1 (reference) <ss58> on <ip>:8091\nINFO quantsnare.cli: served axon <ip>:8091"}</Expected>
             </Step>
           </ol>
         </section>

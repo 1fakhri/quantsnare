@@ -59,7 +59,7 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     );
     // the repo is private until submission: the primary never leads to a 404
     const cta = screen.getByRole("link", { name: "Run a miner" });
-    expect(cta.getAttribute("href")).toBe("/judge#run-a-miner");
+    expect(cta.getAttribute("href")).toBe("https://github.com/1fakhri/quantsnare#run-a-miner");
     // M7: no 300 px frame around one grey dot; a compact notice, and the table is the first block
     expect(screen.getByTestId("chart-notice").textContent).toContain(
       "Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then. The chart starts at the first non-zero round.",

@@ -29,11 +29,10 @@ describe("One stale treatment (UI gate 1 minor): a slim banner under the header,
   });
 });
 
-describe("SiteFooter: the repo link before go-public (UI gate 1 minor)", () => {
-  it("a private repo is shown as STAGED text, never a link that 404s", () => {
+describe("SiteFooter: the repo link (public since 2026-12-25)", () => {
+  it("links the public repo and no longer marks it STAGED", () => {
     const { container } = render(<SiteFooter netuid={2} nowMs={Date.now()} />);
-    expect(container.querySelector('a[href*="github.com"]')).toBeNull();
-    expect(container.textContent).toMatch(/github\.com\/1fakhri\/quantsnare/);
-    expect(container.textContent).toMatch(/STAGED/);
+    expect(container.querySelector('a[href="https://github.com/1fakhri/quantsnare"]')).not.toBeNull();
+    expect(container.textContent).not.toMatch(/STAGED/);
   });
 });

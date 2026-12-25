@@ -57,17 +57,18 @@ docker compose run --rm --no-deps dev uv run quantsnare verify --round 5
 `verify` reads the published round, recomputes the plan hash, checks it against the commitment, and re-scores the
 miners. It prints `MATCH` or the first mismatch.
 
+The commitment is read from the chain. While the subnet runs on a local chain only the operator can reach it,
+so anyone else can check the plan hash with the command on [/judge](https://quantsnare.vercel.app/judge).
+
 ## Run a miner
 
 <a id="run-a-miner"></a>
 
-The reference miner is a full working detector. To start from it:
+The reference miner is a full working detector. To run it on your own local chain (Docker, no API key):
 
 ```sh
-cp .env.example .env            # set QS_NETWORK / QS_NETUID / wallet names
-docker compose up -d chain      # or point QS_NETWORK at the target network
-docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9   # local chain only
-docker compose run --rm dev uv run quantsnare miner --kind reference --hotkey <your-hotkey> --port 8091
+docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9
+docker compose run --rm -e QS_WALLET_NAME=qs-miners dev uv run quantsnare miner --kind reference --hotkey miner-1
 ```
 
 A miner implements two calls: return a probe suite, and return sealed verdicts for the anonymised responses. See

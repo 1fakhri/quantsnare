@@ -36,8 +36,8 @@ test.describe("/miners", () => {
     await open(page, "/miners?fixture=incentive");
     await expect(page.getByText("FIXTURE · synthetic data")).toBeVisible();
     await expect(page.getByTestId("incentive-headline")).toContainText("After round 20, the reference detector earns");
-    // the repo is private until submission: the primary leads to /judge's step 5, never a 404
-    await expect(page.getByRole("link", { name: "Run a miner" })).toHaveAttribute("href", "/judge#run-a-miner");
+    // the repo is public: the primary leads to the README quickstart
+    await expect(page.getByRole("link", { name: "Run a miner" })).toHaveAttribute("href", "https://github.com/1fakhri/quantsnare#run-a-miner");
     // M6: the Sybil rule as numbers
     await expect(page.getByTestId("sybil-rule")).toContainText(/\d hotkeys × 0\.\d{3} = 0\.\d{3}: the same as one hotkey sending that answer/);
     await noHorizontalScroll(page);

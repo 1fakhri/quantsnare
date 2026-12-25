@@ -47,9 +47,9 @@ describe("/judge", () => {
   it("live data: round 1's hash in the primary copy and the expected output, the local chain said plainly", async () => {
     serve({ "index.json": indexFixture, "rounds/1.json": roundFixture, "verdicts/latest.json": verdictsFixture });
     await renderJudge();
-    // honest about STAGED steps: on the local chain two of the five checks run today
-    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Verify it yourself: two checks run now");
-    expect(screen.getByTestId("judge-lede").textContent).toMatch(/^The plan-hash check below takes under a minute\. Three more turn on with the testnet deploy and the public repo\./);
+    // honest about STAGED steps: on the local chain three of the five checks run today
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Verify it yourself: three checks run now");
+    expect(screen.getByTestId("judge-lede").textContent).toMatch(/^The plan-hash check below takes under a minute\. Two more turn on with the testnet deploy\./);
     expect(screen.getByRole("button", { name: "Copy verify command" })).toBeTruthy();
     const cmd = copyValue("Recompute round 1's plan hash");
     expect(cmd.split("\n")[0]).toBe("curl -s https://quantsnare.vercel.app/data/rounds/1.json | python3 -c '");
@@ -58,13 +58,18 @@ describe("/judge", () => {
     expect(screen.getByText(/Local chain: the explorer link appears after the testnet deploy/)).toBeTruthy();
     expect(screen.queryByRole("link", { name: /taostats/i })).toBeNull(); // no dead explorer link
     expect(copyValue("Signed API call")).toContain(`--receiver ${verdictsFixture.validator_ss58}`);
-    // C5: a STAGED command is read-only, with no Copy button (step 3's CLI, step 5's clone)
+    // the chain check stays STAGED for its remaining reason (testnet), read-only with no Copy button
     const cli = screen.getByLabelText("quantsnare CLI (staged, not runnable yet)", { selector: "pre" });
-    expect(cli.textContent).toBe(`uvx quantsnare verify --round 1 --validator ${verdictsFixture.validator_ss58}`);
+    expect(cli.textContent).toContain(`quantsnare verify --round 1 --validator ${verdictsFixture.validator_ss58}`);
+    expect(cli.textContent).toContain("git+https://github.com/1fakhri/quantsnare#subdirectory=subnet");
     expect(cli.closest("[data-staged]")!.querySelector("button")).toBeNull();
-    const clone = screen.getByLabelText("Reference miner (staged, not runnable yet)", { selector: "pre" });
-    expect(clone.textContent).toMatch(/^git clone /);
-    expect(clone.closest("[data-staged]")!.querySelector("button")).toBeNull();
+    expect(cli.closest("[data-staged]")!.textContent).toContain("Turns on with the testnet deploy");
+    // the repo is public: the miner quickstart is a normal, copyable command
+    const miner = copyValue("Reference miner on your own local chain");
+    expect(miner).toMatch(/^git clone https:\/\/github\.com\/1fakhri\/quantsnare && cd quantsnare\n/);
+    expect(miner).toContain("scripts/localnet_bootstrap.py --miners 9");
+    expect(miner).toContain("-e QS_WALLET_NAME=qs-miners");
+    expect(screen.getByLabelText("Reference miner on your own local chain", { selector: "pre" }).closest("[data-staged]")).toBeNull();
     expect(document.getElementById("run-a-miner")).toBeTruthy();
     // step badges always sit on their own line above the title
     for (const li of document.querySelectorAll("ol > li")) {
@@ -99,9 +104,9 @@ describe("/judge", () => {
     expect(preText.filter((t) => t === `${roundFixture.plan_hash}\nMATCH`).length).toBe(2); // hero + step 3
     const payload = VerdictPayloadSchema.parse(JSON.parse(verdictsFixture.payload_json));
     expect(preText).toContain(callApiExpected(payload, verdictsFixture.validator_ss58));
-    // step 5: plain text, no link into the private repo's README
-    expect(document.querySelector('main a[href*="github.com"]')).toBeNull();
-    expect(screen.getByText(/The repo goes public at submission/)).toBeTruthy();
+    // step 5 links the public README; nothing still speaks of a private repo
+    expect(document.querySelector('main a[href="https://github.com/1fakhri/quantsnare#run-a-miner"]')).not.toBeNull();
+    expect(document.body.textContent).not.toMatch(/goes public|at submission|private until/i);
     // M-1: the documents come from the site's cache; the store origin is never published
     expect(screen.getByText(/Documents are served from the site's cache of the validator's public store./)).toBeTruthy();
     expect(screen.getByText("Proxied documents")).toBeTruthy();

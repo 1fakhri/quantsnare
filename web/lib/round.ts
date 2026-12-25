@@ -2,6 +2,7 @@
  * Pure derivations for the round view (/rounds/[id], Task 13 rulings). Server-side, except the
  * timeline's time-dependent state, which takes `nowMs` from the caller.
  */
+import { REPO_URL } from "./repo";
 import { costPerVerdict, networkVerdicts, REVEAL_GRACE_MS, truthOutcome, weightsReported, type Role } from "./board";
 import { drandRoundTimeMs } from "./drand";
 import type { RevealedRound, SealedEntry, VerdictStatus } from "./schema";
@@ -222,6 +223,14 @@ export function networkLabel(network: string): string {
 /** The CLI check a judge runs against the chain (it reads the commitment at the commit block). */
 export const verifyCommand = (roundId: number, validatorSs58: string) =>
   `quantsnare verify --round ${roundId} --validator ${validatorSs58}`;
+
+/**
+ * The same check, runnable from anywhere: the package isn't on PyPI, so uvx installs it from the
+ * public repo. On a local chain only the operator can reach the node, so no network is set there
+ * (and the pages show the command STAGED).
+ */
+export const uvxVerifyCommand = (network: string, roundId: number, validatorSs58: string) =>
+  `${isLocalNetwork(network) ? "" : `QS_NETWORK=${network} `}uvx --from "git+${REPO_URL}#subdirectory=subnet" ${verifyCommand(roundId, validatorSs58)}`;
 
 /**
  * What the client VerifyHash gets (it crosses into the RSC payload): the exact plan_canonical

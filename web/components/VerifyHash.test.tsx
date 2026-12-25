@@ -96,6 +96,7 @@ describe("VerifyHash", () => {
     const why = document.getElementById(button.getAttribute("aria-describedby")!);
     expect(why?.textContent).toMatch(/no plan hash recorded/i);
     expect(why?.textContent).toMatch(/quantsnare verify --round 1/);
+    expect(why?.textContent).not.toMatch(/public repo/i);
   });
 
   it("labels honestly: the commit block, a testnet explorer link and the verify command", () => {
@@ -104,7 +105,12 @@ describe("VerifyHash", () => {
     expect(screen.getByRole("link", { name: /block 16505 on taostats/i }).getAttribute("href")).toBe(
       "https://test.taostats.io/block/16505",
     );
-    expect(screen.getByText(`quantsnare verify --round 1 --validator ${base.validatorSs58}`)).toBeTruthy();
+    // testnet + public repo: the CLI is runnable, copyable, not STAGED
+    expect(document.querySelector("[data-staged]")).toBeNull();
+    const cli = screen.getByLabelText("Chain check · CLI", { selector: "pre" });
+    expect(cli.textContent).toBe(
+      `QS_NETWORK=${base.network} uvx --from "git+https://github.com/1fakhri/quantsnare#subdirectory=subnet" quantsnare verify --round 1 --validator ${base.validatorSs58}`,
+    );
   });
 
   it("local chain: no explorer link, says there is no public explorer", () => {
@@ -115,12 +121,12 @@ describe("VerifyHash", () => {
     expect(screen.getByText(/local chain has no public explorer/i)).toBeTruthy();
   });
 
-  it("the staged CLI is read-only (no Copy, STAGED, 'Turns on with the public repo'); Copy verify command copies the runnable curl check (M12 + C5)", () => {
-    render(<VerifyHash {...base} committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} hashCheck="curl -s https://x/data/rounds/1.json | python3 -c ..." />);
+  it("the staged CLI is read-only on the local chain (no Copy, STAGED, turns on with testnet); Copy verify command copies the runnable curl check (M12 + C5)", () => {
+    render(<VerifyHash {...base} network="ws://chain:9944" committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} hashCheck="curl -s https://x/data/rounds/1.json | python3 -c ..." />);
     const staged = document.querySelector("[data-staged]")!;
     expect(staged.textContent).toContain("quantsnare verify --round 1");
     expect(staged.textContent).toContain("STAGED");
-    expect(staged.textContent).toContain("Turns on with the public repo");
+    expect(staged.textContent).toContain("Turns on with the testnet deploy");
     expect(staged.querySelector("button")).toBeNull();
     const copy = screen.getByRole("button", { name: "Copy verify command" });
     expect(copy.closest("div.rounded-panel")!.textContent).toContain("curl -s https://x/data/rounds/1.json");

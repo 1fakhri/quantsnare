@@ -4,12 +4,12 @@ import { cn } from "@/lib/cn";
 /**
  * A command that can't run yet (UI gate 1, M12 + C5): read-only, dimmed, no Copy button, with the
  * STAGED mark (Hourglass + mono label in a dashed --text-3 border, never a verdict colour) and the
- * caption "Turns on with the public repo". A judge never copies a command that can't run.
+ * caption saying what it waits for (by default the testnet deploy). A judge never copies a command that can't run.
  */
 export function StagedCommand({
   label,
   value,
-  caption = "Turns on with the public repo",
+  caption = "Turns on with the testnet deploy",
   className,
 }: {
   label: string;

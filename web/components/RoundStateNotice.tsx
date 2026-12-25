@@ -81,6 +81,7 @@ export function RoundStateNotice(props: Props) {
         {kind === "older_than_window" && (
           <StagedCommand
             label="Chain check · CLI, with a mirror"
+            caption="Needs a mirror of the validator's documents; none is published"
             value={`quantsnare verify --round ${roundId} --base-url <mirror of the validator's documents>`}
           />
         )}

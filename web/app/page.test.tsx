@@ -96,8 +96,8 @@ describe("Home: live data path", () => {
     expect(container.textContent).toMatch(/nebius\/fp4 declares fp4.*audited against "BF16".*reference cerebras\/fp16.*not flagged/);
     expect(container.textContent).toContain("Built with Claude Code");
     // the repo is private until submission: the footer shows it STAGED, never a link that 404s
-    expect(document.querySelector('footer a[href*="github.com"]')).toBeNull();
-    expect(document.querySelector("footer")!.textContent).toMatch(/github\.com\/1fakhri\/quantsnare\s*STAGED/);
+    expect(document.querySelector('footer a[href*="github.com/1fakhri/quantsnare"]')).not.toBeNull();
+    expect(document.querySelector("footer")!.textContent).not.toMatch(/STAGED/);
     // M-1: the validator's store origin is never published in a page
     expect(document.documentElement.outerHTML).not.toContain("blob.vercel-storage.com");
   });
