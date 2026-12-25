@@ -57,10 +57,10 @@ describe("/judge", () => {
     expect(screen.getAllByText(roundFixture.plan_hash).length).toBeGreaterThan(0);
     expect(screen.getByText(/Local chain: the explorer link appears after the testnet deploy/)).toBeTruthy();
     expect(screen.queryByRole("link", { name: /taostats/i })).toBeNull(); // no dead explorer link
-    expect(copyValue("Signed API call")).toContain(`--receiver ${verdictsFixture.validator_ss58}`);
+    expect(copyValue("Signed API call")).toContain(`--receiver '${verdictsFixture.validator_ss58}'`);
     // the chain check stays STAGED for its remaining reason (testnet), read-only with no Copy button
     const cli = screen.getByLabelText("quantsnare CLI (staged, not runnable yet)", { selector: "pre" });
-    expect(cli.textContent).toContain(`quantsnare verify --round 1 --validator ${verdictsFixture.validator_ss58}`);
+    expect(cli.textContent).toContain(`quantsnare verify --round '1' --validator '${verdictsFixture.validator_ss58}'`);
     expect(cli.textContent).toContain("git+https://github.com/1fakhri/quantsnare#subdirectory=subnet");
     expect(cli.closest("[data-staged]")!.querySelector("button")).toBeNull();
     expect(cli.closest("[data-staged]")!.textContent).toContain("Turns on with the testnet deploy");

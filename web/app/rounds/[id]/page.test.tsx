@@ -84,7 +84,7 @@ describe("/rounds/[id]: live data path", () => {
     expect(notice.textContent).toContain("Round 1 drew nebius/fp4 (fp4) as a control.");
     expect(within(notice).getByRole("link", { name: "on the scoreboard" }).getAttribute("href")).toBe("/#known-truth");
     // M12 + C5: the CLI is staged and read-only; the one copy action is the runnable curl check
-    expect(document.querySelector("[data-staged]")!.textContent).toContain("quantsnare verify --round 1");
+    expect(document.querySelector("[data-staged]")!.textContent).toContain("quantsnare verify --round '1'");
     const copyVerify = screen.getByRole("button", { name: "Copy verify command" });
     expect(copyVerify.closest("div.rounded-panel")!.textContent).toContain("curl -s https://quantsnare.vercel.app/data/rounds/1.json");
     expect(screen.queryByText("FIXTURE · synthetic data")).toBeNull();

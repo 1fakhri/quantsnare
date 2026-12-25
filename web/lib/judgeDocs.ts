@@ -3,6 +3,7 @@
  * verification snippets. The TS snippet is executed as-is in lib/judgeDocs.test.ts against the list
  * the Python SDK signed; API_ERRORS is checked against the route's codes.
  */
+import { isSs58, shQuote } from "./shell";
 import {
   ALLOWED_SKEW_S,
   API_LIMITS,
@@ -75,8 +76,9 @@ export function callApiExpected(payload: VerdictPayload | null, validatorSs58: s
 }
 
 /** Step 4: fetch the caller script and run it with the demo hotkey (uv installs its pinned deps). */
-export function callApiCommand(validatorSs58: string): string {
-  return `curl -fsSO ${SITE_URL}/call_api.py\nuv run call_api.py --receiver ${validatorSs58}`;
+export function callApiCommand(validatorSs58: string): string | null {
+  if (!isSs58(validatorSs58)) return null;
+  return `curl -fsSO ${SITE_URL}/call_api.py\nuv run call_api.py --receiver ${shQuote(validatorSs58)}`;
 }
 
 export const REQUEST_HEADERS: { name: string; value: string }[] = [

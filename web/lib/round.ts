@@ -3,6 +3,7 @@
  * timeline's time-dependent state, which takes `nowMs` from the caller.
  */
 import { REPO_URL } from "./repo";
+import { isSs58, shQuote } from "./shell";
 import { costPerVerdict, networkVerdicts, REVEAL_GRACE_MS, truthOutcome, weightsReported, type Role } from "./board";
 import { drandRoundTimeMs } from "./drand";
 import type { RevealedRound, SealedEntry, VerdictStatus } from "./schema";
@@ -220,17 +221,32 @@ export function networkLabel(network: string): string {
   return { testnet: "testnet", mainnet: "mainnet", local: "local chain", other: network }[chainOf(network)];
 }
 
-/** The CLI check a judge runs against the chain (it reads the commitment at the commit block). */
-export const verifyCommand = (roundId: number, validatorSs58: string) =>
-  `quantsnare verify --round ${roundId} --validator ${validatorSs58}`;
+/**
+ * The CLI check a judge runs against the chain (it reads the commitment at the commit block). Null
+ * when the validator key isn't SS58: there is then no command to show.
+ */
+export const verifyCommand = (roundId: number, validatorSs58: string): string | null =>
+  isSs58(validatorSs58)
+    ? `quantsnare verify --round ${shQuote(String(roundId))} --validator ${shQuote(validatorSs58)}`
+    : null;
 
 /**
  * The same check, runnable from anywhere: the package isn't on PyPI, so uvx installs it from the
- * public repo. On a local chain only the operator can reach the node, so no network is set there
- * (and the pages show the command STAGED).
+ * public repo. `verify` audits the round document, so the document never picks the chain endpoint:
+ * only "test" and "finney" map to their own hard-coded values, a local chain sets none (only its
+ * operator can reach it, so the pages show the command STAGED), and anything else gets no command.
  */
-export const uvxVerifyCommand = (network: string, roundId: number, validatorSs58: string) =>
-  `${isLocalNetwork(network) ? "" : `QS_NETWORK=${network} `}uvx --from "git+${REPO_URL}#subdirectory=subnet" ${verifyCommand(roundId, validatorSs58)}`;
+export function uvxVerifyCommand(network: string, roundId: number, validatorSs58: string): string | null {
+  const command = verifyCommand(roundId, validatorSs58);
+  const env = isLocalNetwork(network)
+    ? ""
+    : network === "test"
+      ? `QS_NETWORK=${shQuote("test")} `
+      : network === "finney"
+        ? `QS_NETWORK=${shQuote("finney")} `
+        : null;
+  return command === null || env === null ? null : `${env}uvx --from "git+${REPO_URL}#subdirectory=subnet" ${command}`;
+}
 
 /**
  * What the client VerifyHash gets (it crosses into the RSC payload): the exact plan_canonical

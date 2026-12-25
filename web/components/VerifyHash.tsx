@@ -8,7 +8,7 @@ import { explorerBlockUrl, uvxVerifyCommand } from "@/lib/round";
 import { CopyField } from "./CopyField";
 import { useReportVerify } from "./RoundVerify";
 import { isLocalNetwork } from "@/lib/status";
-import { StagedCommand } from "./StagedCommand";
+import { NoCommandNotice, StagedCommand } from "./StagedCommand";
 import { controlClass } from "./styles";
 
 type VerifyHashProps = {
@@ -53,6 +53,7 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
   const sealed = source === null;
   const exact = !!source?.planCanonical;
   const local = isLocalNetwork(network);
+  const cli = validatorSs58 ? uvxVerifyCommand(network, roundId, validatorSs58) : null;
 
   async function verify() {
     if (!source || !committedHash) return;
@@ -188,10 +189,12 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
               </p>
             )}
             {validatorSs58 &&
-              (local ? (
-                <StagedCommand label="Chain check · CLI" value={uvxVerifyCommand(network, roundId, validatorSs58)} />
+              (cli === null ? (
+                <NoCommandNotice />
+              ) : local ? (
+                <StagedCommand label="Chain check · CLI" value={cli} />
               ) : (
-                <CopyField label="Chain check · CLI" buttonLabel="Copy CLI command" value={uvxVerifyCommand(network, roundId, validatorSs58)} />
+                <CopyField label="Chain check · CLI" buttonLabel="Copy CLI command" value={cli} />
               ))}
             {hashCheck && (
               <>

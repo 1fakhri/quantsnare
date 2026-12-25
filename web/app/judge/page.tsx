@@ -6,7 +6,7 @@ import { CopyInline } from "@/components/CopyInline";
 import { ErrorBanner } from "@/components/ErrorBanner";
 import { SiteFooter } from "@/components/SiteFooter";
 import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
-import { StagedCommand } from "@/components/StagedCommand";
+import { NoCommandNotice, StagedCommand } from "@/components/StagedCommand";
 import { API_PATH } from "@/lib/buyerApi";
 import { cn } from "@/lib/cn";
 import { feedSourceFor } from "@/lib/devFixtures";
@@ -83,7 +83,11 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
   const m = judgeModel(sb);
   const nowMs = Date.now();
   const n = m.roundId ?? 1;
-  const validator = m.validator ?? PLACEHOLDER_VALIDATOR;
+  // before the first reveal the commands show a placeholder (never copyable); a bad value shows none
+  const cli = m.validator
+    ? uvxVerifyCommand(m.chainUrl, n, m.validator)
+    : `quantsnare verify --round ${n} --validator ${PLACEHOLDER_VALIDATOR}`;
+  const apiCall = m.validator ? callApiCommand(m.validator) : `uv run call_api.py --receiver ${PLACEHOLDER_VALIDATOR}`;
   // the five steps' states, so the H1 counts what runs today (UI gate 1 minor: honest about STAGED)
   const states: Live[] = [m.local ? "staged" : "live", m.local ? "staged" : "live", "live", "live", "live"];
   const live = states.filter((s) => s === "live").length;
@@ -267,10 +271,12 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               }
             >
               <CopyField label="curl + sha256 (runs now)" value={hashCheckCommand(n)} disabled={off} />
-              {m.local ? (
-                <StagedCommand label="quantsnare CLI" value={uvxVerifyCommand(m.chainUrl, n, validator)} />
+              {cli === null ? (
+                <NoCommandNotice />
+              ) : m.local ? (
+                <StagedCommand label="quantsnare CLI" value={cli} />
               ) : (
-                <CopyField label="quantsnare CLI" value={uvxVerifyCommand(m.chainUrl, n, validator)} disabled={off} />
+                <CopyField label="quantsnare CLI" value={cli} disabled={off} />
               )}
               <Expected label="Expected from curl + sha256">
                 <span className="break-all">{hashCheckExpected(m.round?.plan_hash)}</span>
@@ -292,7 +298,11 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 </>
               }
             >
-              <CopyField label="Signed API call" value={callApiCommand(validator)} disabled={m.validator ? undefined : NO_ROUND} />
+              {apiCall === null ? (
+                <NoCommandNotice />
+              ) : (
+                <CopyField label="Signed API call" value={apiCall} disabled={m.validator ? undefined : NO_ROUND} />
+              )}
               <ExpectedOutput text={callApiExpected(m.list?.payload ?? null, m.list?.validatorSs58 ?? null)} />
             </Step>
 

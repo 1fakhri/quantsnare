@@ -54,7 +54,7 @@ describe("/judge Expected blocks are what the commands print", () => {
 
   it("step 4: call_api.py's output for the live list, line for line", () => {
     const payload = VerdictPayloadSchema.parse(JSON.parse(verdictsFixture.payload_json));
-    expect(callApiCommand(verdictsFixture.validator_ss58)).toContain(`--receiver ${verdictsFixture.validator_ss58}`);
+    expect(callApiCommand(verdictsFixture.validator_ss58)).toContain(`--receiver '${verdictsFixture.validator_ss58}'`);
     expect(callApiExpected(payload, verdictsFixture.validator_ss58)).toBe(recorded("call-api-output.txt"));
   });
 

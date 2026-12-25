@@ -83,7 +83,7 @@ for (const [name, width] of [
       await step4.getByRole("button", { name: "Copy" }).focus();
       await page.keyboard.press("Enter");
       await expect(step4.getByRole("button", { name: "Copied" })).toBeVisible();
-      expect((await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, "\n")).toMatch(/^curl -fsSO https:\/\/quantsnare\.vercel\.app\/call_api\.py\nuv run call_api\.py --receiver 5/);
+      expect((await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, "\n")).toMatch(/^curl -fsSO https:\/\/quantsnare\.vercel\.app\/call_api\.py\nuv run call_api\.py --receiver '5/);
     });
 
     test("empty: no revealed round, placeholders, no crash", async ({ page }) => {

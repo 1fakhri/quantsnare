@@ -184,7 +184,8 @@ describe("chain links and commands", () => {
   });
 
   it("the verify command names the round and the validator", () => {
-    expect(verifyCommand(7, "5Val")).toBe("quantsnare verify --round 7 --validator 5Val");
+    const key = "5DRtzzejJ2YVSa7D4BGjA56WJBSuG2McrRHyMAPJP2chu5Qm";
+    expect(verifyCommand(7, key)).toBe(`quantsnare verify --round '7' --validator '${key}'`);
   });
 });
 

@@ -51,3 +51,12 @@ export function StagedMark({ className }: { className?: string }) {
     </span>
   );
 }
+
+/** Shown in place of a command when a document's values aren't safe to put in a shell. */
+export function NoCommandNotice() {
+  return (
+    <p className="rounded-panel border border-dashed border-line-strong px-4 py-3 text-meta text-fg-2">
+      No CLI command is shown: the validator key or network in this data isn&apos;t a recognised value.
+    </p>
+  );
+}
