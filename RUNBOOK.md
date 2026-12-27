@@ -192,6 +192,12 @@ docker compose --profile testnet logs -f validator-testnet
   `172.29.16.10:8091-8099`, a fixed address on the `qs-testnet` bridge network
   (`172.29.16.0/24`). The validator container is on the same network. Nobody else can reach these
   miners; an external miner serves its own public IP and port.
+- **The validator dials only public axons on testnet** (SSRF guard: anyone can register a hotkey and
+  publish `127.0.0.1`, `169.254.169.254` or a LAN address). Unparseable, private, loopback,
+  link-local, shared, reserved and multicast addresses are skipped (one INFO line per round with the
+  uids, no addresses); IPv4-mapped IPv6 is unwrapped first. `QS_AXON_ALLOW=172.29.16.10:8091-8099`
+  (exact `ip:port` / `ip:lo-hi` pairs, comma-separated) admits our own demo miners. The local chain
+  (`ws://chain:9944`, loopback-only RPC) still allows private addresses.
 - The testnet miners accept validators with a permit and at least `QS_MIN_VALIDATOR_STAKE=10`
   alpha (local default 1000; the testnet validator's stake is ~7,658 alpha).
 - The validator has no restart policy on purpose: every start runs a round at once (OpenRouter

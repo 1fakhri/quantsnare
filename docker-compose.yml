@@ -128,6 +128,8 @@ services:
       - QS_WALLET_NAME=qs-owner
       - QS_HOTKEY=validator
       - QS_MINER_KINDS_PATH=/root/.bittensor/wallets/miner_kinds.json
+      # SSRF guard: on testnet only public axons are dialled; this admits our own demo miners
+      - QS_AXON_ALLOW=172.29.16.10:8091-8099
       - OPENROUTER_API_KEY
       - BLOB_READ_WRITE_TOKEN
       - BLOB_BASE_URL

@@ -72,6 +72,7 @@ from typing import Any
 from bittensor import timelock
 
 from . import auth, scoring
+from .axon_policy import AxonPolicy
 from .config import Settings
 from .openrouter import CreditExhausted, EndpointUnavailable, OpenRouterError, RateLimited
 from .plan import MODEL, RoundPlan, make_plan, plan_hash
@@ -314,6 +315,7 @@ class Validator:
         self.families = families
         self.store = store
         self.http = http
+        self.axon_policy = AxonPolicy.for_settings(settings)
         self.opener = opener
         self.rng = rng or random.SystemRandom()
         self.model = model
@@ -357,10 +359,18 @@ class Validator:
         except (OSError, ValueError, AttributeError):
             return {}
 
-    def _select_miners(self, neurons: list[Neuron]) -> list[Neuron]:
-        """Every neuron serving an axon, except ourselves. Stake does not decide: on a fast local
-        chain miners earn alpha stake quickly."""
-        return [n for n in neurons if has_axon(n) and n.hotkey != self.self_ss58]
+    def _select_miners(self, neurons: list[Neuron], *, log_skipped: bool = False) -> list[Neuron]:
+        """Every neuron serving an axon the policy lets us dial, except ourselves. Stake does not
+        decide: on a fast local chain miners earn alpha stake quickly. On a public network a
+        private, loopback or link-local axon is never dialled (SSRF guard; QS_AXON_ALLOW admits
+        our own demo miners)."""
+        serving = [n for n in neurons if has_axon(n) and n.hotkey != self.self_ss58]
+        picked = [n for n in serving if self.axon_policy.allows(n.ip, n.port)]
+        if log_skipped and len(picked) < len(serving):
+            uids = sorted(n.uid for n in serving if n not in picked)
+            log.info("skipped %d miners with a non-public axon not in QS_AXON_ALLOW (uids %s)",
+                     len(uids), uids)
+        return picked
 
     def _reveal_round(self) -> int:
         seconds = self.miner_timeout_s + self.probe_budget_s + self.miner_timeout_s + self.margin_s
@@ -370,6 +380,8 @@ class Validator:
         return rr
 
     async def _post_miner(self, miner: Neuron, path: str, body: bytes) -> Any:
+        if not self.axon_policy.allows(miner.ip, miner.port):  # defence in depth (SSRF)
+            raise MinerError("axon address not allowed")
         headers = auth.sign_request(self.wallet, "POST", path, body, miner.hotkey)
         headers["content-type"] = "application/json"
         host = f"[{miner.ip}]" if ":" in (miner.ip or "") else miner.ip
@@ -818,7 +830,7 @@ class Validator:
         round_id = plan.round_id
         neurons = await self.chain.miners(netuid)
         self.store.set_registered_hotkeys([n.hotkey for n in neurons])  # web API callers
-        miners = self._select_miners(neurons)
+        miners = self._select_miners(neurons, log_skipped=True)
         kinds = self._kinds()
         meta = {n.hotkey: (n.uid, kinds.get(n.hotkey, EXTERNAL)) for n in miners}
 

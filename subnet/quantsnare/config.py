@@ -77,6 +77,10 @@ class Settings(BaseSettings):
     # v2 report), so as a control it would be a known-clean label the detector rightly flags.
     excluded_clean_providers: str = Field(
         "wafer/fp8", validation_alias=_env("QS_EXCLUDED_CLEAN_PROVIDERS"))
+    # validator: on a public network only globally routable miner axons are dialled (SSRF guard);
+    # these exact `ip:port` / `ip:lo-hi` pairs (comma-separated) are dialled even when private,
+    # e.g. this host's own demo miners. The private local chain allows any address.
+    axon_allow: str = Field("", validation_alias=_env("QS_AXON_ALLOW"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
     # miners: callers need validator_permit and at least this much stake (alpha)
@@ -112,6 +116,9 @@ class Settings(BaseSettings):
             self.copier_source_url = self.blob_base_url
         if self.set_spend_cap_usd > self.round_spend_cap_usd:
             raise ValueError("QS_SET_SPEND_CAP_USD must not exceed QS_ROUND_SPEND_CAP_USD")
+        from .axon_policy import parse_allow
+
+        parse_allow(self.axon_allow)  # refuse a malformed allowlist at start-up
         return self
 
     @property

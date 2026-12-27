@@ -203,7 +203,10 @@ def test_testnet_miners_advertise_the_fixed_ip_the_validator_dials(compose):
     assert env_of(m)["QS_PUBLIC_IP"] == ip
     subnet = compose["networks"]["qs-testnet"]["ipam"]["config"][0]["subnet"]
     assert ip.rsplit(".", 1)[0] == subnet.split("/")[0].rsplit(".", 1)[0]
-    assert "qs-testnet" in _testnet_services(compose)["validator-testnet"]["networks"]
+    v = _testnet_services(compose)["validator-testnet"]
+    assert "qs-testnet" in v["networks"]
+    # the validator dials only public axons on testnet, plus exactly these demo miners
+    assert env_of(v)["QS_AXON_ALLOW"] == f"{ip}:8091-8099"
 
 
 def test_testnet_miners_keep_the_default_validator_stake_bar(compose):

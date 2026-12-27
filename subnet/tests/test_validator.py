@@ -305,11 +305,12 @@ class Env:
         self.chain.neurons.append(Neuron(len(self.chain.neurons) + 1, m.hotkey, "c",
                                          f"10.0.{i // 200 + 1}.{i % 200 + 1}", 8091, True, 3.0))
 
-    def new_validator(self, network="ws://chain:9944", netuid=2):
+    def new_validator(self, network="ws://chain:9944", netuid=2, axon_allow=""):
         store = Store(TOKEN, network=network, netuid=netuid,
                       validator_ss58=self.wallet.hotkey.ss58_address, base_url=BASE,
                       http=self.http)
-        settings = self.settings.model_copy(update={"network": network, "netuid": netuid})
+        settings = self.settings.model_copy(update={"network": network, "netuid": netuid,
+                                                    "axon_allow": axon_allow})
         return vmod.Validator(
             settings, self.chain, self.router, load_families(include_withheld=False),
             store, self.http, opener=self.opener, state_path=self.state_path,
@@ -633,7 +634,7 @@ async def test_moving_to_another_chain_keeps_the_old_rounds_incentive(tmp_path, 
     r2 = await env.validator.run_round()
     local = env.blob.doc("index.json")["incentive"]
     assert local == {"reference": [{"round_id": r1.round_id, "value": 0.1}]}
-    env.validator = env.new_validator(network="test", netuid=781)
+    env.validator = env.new_validator(network="test", netuid=781, axon_allow="10.0.0.1:8091")
     env.chain.head += 500
     r3 = await env.validator.run_round()
     index = env.blob.doc("index.json")
@@ -643,6 +644,35 @@ async def test_moving_to_another_chain_keeps_the_old_rounds_incentive(tmp_path, 
     await env.validator.run_round()
     assert env.blob.doc("index.json")["incentive"]["reference"][-1] == {
         "round_id": r3.round_id, "value": 0.1}
+
+
+async def test_public_network_dials_only_public_or_allowlisted_axons(tmp_path, wallet, caplog):
+    """SSRF (review of 65ba8a6): on testnet anyone can register a hotkey and publish a private or
+    loopback axon. The validator never dials it; QS_AXON_ALLOW admits our own demo miners."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1)), FakeMiner(hk(2))],
+              extra_neurons=[Neuron(9, hk(9), "c", "127.0.0.1", 8091, True, 3.0),
+                             Neuron(10, hk(10), "c", "169.254.169.254", 80, True, 3.0)])
+    env.validator = env.new_validator(network="test", netuid=781, axon_allow="10.0.0.1:8091")
+    caplog.set_level("INFO")
+    out = await env.validator.run_round()
+    contacted = {e[2] for e in env.events if e[0] == "miner"}
+    assert contacted == {hk(1)}  # 10.0.0.2 (not allowlisted), loopback and metadata never dialled
+    assert set(out.scores) == {hk(1)}
+    skipped = [r.getMessage() for r in caplog.records if "non-public axon" in r.getMessage()]
+    assert len(skipped) == 1 and "3 miners" in skipped[0]
+    assert "127.0.0.1" not in skipped[0] and "169.254" not in skipped[0]
+
+
+async def test_post_miner_refuses_a_disallowed_address_without_sending(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1))])
+    env.validator = env.new_validator(network="test", netuid=781)
+    sent = []
+    env.validator.http = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: sent.append(r) or httpx.Response(200, json={})))
+    with pytest.raises(vmod.MinerError, match="not allowed"):
+        await env.validator._post_miner(Neuron(2, hk(1), "c", "10.0.0.1", 8091, True, 3.0),
+                                        "/probes", b"{}")
+    assert sent == []
 
 
 async def verify(env, rid, **kw):
