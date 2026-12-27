@@ -28,6 +28,24 @@ this, and pays them only for catches the validator can check.
 
 Miners never learn which endpoints were plants. A detector that games the score has to catch real degradation.
 
+## For hackathon judges
+
+Quantsnare is live on **Bittensor testnet, netuid 803**:
+[subnet on taostats](https://test.taostats.io/subnets/803) · validator
+`5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG`.
+
+To check it in about a minute, open **[quantsnare.vercel.app/judge](https://quantsnare.vercel.app/judge)**: it gives a
+command that recomputes the latest round's plan hash, a signed API call and the miner quickstart. To check a round
+against the chain itself (Linux, macOS or WSL, with [uv](https://docs.astral.sh/uv/) and git; no account, no keys):
+
+```sh
+QS_NETWORK='test' uvx --from "git+https://github.com/1fakhri/quantsnare#subdirectory=subnet" \
+  quantsnare verify --round <N> --validator 5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG
+```
+
+Use a recent round number from the site. It prints `MATCH`. Testnet rounds start at round 11; rounds 1-10 ran on a
+local chain and can't be checked against a public chain.
+
 ## What is live
 
 - **Bittensor testnet, netuid 803** (since 2026-12-27):

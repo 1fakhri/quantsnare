@@ -62,7 +62,7 @@ describe("Home: live data path", () => {
     vi.stubEnv("NODE_ENV", "production");
     serve({ "index.json": indexFixture, "rounds/1.json": roundFixture, "verdicts/latest.json": verdictsFixture });
     const { container } = await renderHome();
-    expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
+    expect(screen.getByText("LOCAL CHAIN")).toBeTruthy();
     expect(container.textContent).toContain("qwen/qwen3.8-27b · 20 endpoints per round · local chain netuid 2");
     // M3: a fraction for small n, in round 1; $ per verdict at 2 significant digits, exact in the footnote
     expect(screen.getByTestId("hero-fraction").textContent).toBe("9/10");
@@ -124,7 +124,7 @@ describe("Home: live data path", () => {
 describe("Home: every state (dev fixtures)", () => {
   it("revealed (testnet): pooled line, no LOCAL CHAIN badge, ignore list with the flagged endpoint", async () => {
     const { container } = await renderState("revealed");
-    expect(screen.queryByText("LOCAL CHAIN · testnet pending")).toBeNull();
+    expect(screen.queryByText("LOCAL CHAIN")).toBeNull();
     expect(container.textContent).toContain("testnet netuid");
     expect(screen.getByTestId("hero-pooled").textContent).toMatch(/^Over 3 rounds: \d+\/\d+ caught at/);
     expect(container.textContent).toContain('"darkbloom/fp4"');
@@ -156,12 +156,12 @@ describe("Home: every state (dev fixtures)", () => {
     // M14: the pill names the round on screen; the paused one gets its own chip and an inline note
     expect(document.body.textContent).toContain("Round 4 paused before reveal. Showing round 3.");
     expect(document.body.textContent).not.toContain("did not complete");
-    expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
+    expect(screen.getByText("LOCAL CHAIN")).toBeTruthy();
   });
 
   it("local chain: the badge is always shown", async () => {
     await renderState("local");
-    expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
+    expect(screen.getByText("LOCAL CHAIN")).toBeTruthy();
   });
 
   it("sealed in-progress round: sealed tiles and the round clock", async () => {

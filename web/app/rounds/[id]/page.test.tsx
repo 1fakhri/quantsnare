@@ -63,7 +63,7 @@ describe("/rounds/[id]: live data path", () => {
     serve(LIVE);
     const { container } = await renderRound("1");
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Round 1");
-    expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
+    expect(document.querySelector("header")!.textContent).toContain("LOCAL CHAIN");
     expect(screen.getByRole("button", { name: "Verify plan hash" })).toBeTruthy();
     // M1 + C2: round 1's document carries no miner weights, so the last step is an inference, said as one
     const timeline = screen.getByRole("list", { name: /round timeline/i }).textContent;
@@ -83,8 +83,8 @@ describe("/rounds/[id]: live data path", () => {
     const notice = screen.getByTestId("control-notice");
     expect(notice.textContent).toContain("Round 1 drew nebius/fp4 (fp4) as a control.");
     expect(within(notice).getByRole("link", { name: "on the scoreboard" }).getAttribute("href")).toBe("/#known-truth");
-    // M12 + C5: the CLI is staged and read-only; the one copy action is the runnable curl check
-    expect(document.querySelector("[data-staged]")!.textContent).toContain("quantsnare verify --round '1'");
+    // M12 + C5: a local round's CLI is read-only; the one copy action is the runnable curl check
+    expect(document.querySelector("[data-readonly-command]")!.textContent).toContain("quantsnare verify --round '1'");
     const copyVerify = screen.getByRole("button", { name: "Copy verify command" });
     expect(copyVerify.closest("div.rounded-panel")!.textContent).toContain("curl -s https://quantsnare.vercel.app/data/rounds/1.json");
     expect(screen.queryByText("FIXTURE · synthetic data")).toBeNull();
@@ -126,6 +126,32 @@ describe("/rounds/[id]: live data path", () => {
     serve(LIVE);
     await renderRound("4", "sealed");
     expect(screen.getByRole("heading", { level: 1 }).textContent).toMatch(/No round 4/);
+  });
+});
+
+describe("/rounds/[id]: the chain comes from the round document, not the index", () => {
+  const testnetIndex = { ...indexFixture, status: "running", network: "test", netuid: 803 };
+
+  it("a local-chain round read while the subnet is on testnet keeps its local label and netuid", async () => {
+    serve({ ...LIVE, "index.json": testnetIndex });
+    const { container } = await renderRound("1");
+    expect(document.querySelector("header")!.textContent).toContain("LOCAL CHAIN");
+    expect(document.querySelector("[data-readonly-command]")!.textContent).toContain("can't be checked against a public chain");
+    expect(screen.queryByRole("button", { name: "Copy CLI command" })).toBeNull();
+    expect(screen.queryByRole("link", { name: /taostats/i })).toBeNull();
+    expect(container.textContent).toContain("local chain netuid 2");
+    expect(container.textContent).not.toContain("netuid 803");
+  });
+
+  it("a testnet round gets the copyable QS_NETWORK='test' command and the block link", async () => {
+    serve({ ...LIVE, "index.json": testnetIndex, "rounds/1.json": { ...roundFixture, network: "test", netuid: 803 } });
+    const { container } = await renderRound("1");
+    expect(document.querySelector("header")!.textContent).not.toContain("LOCAL CHAIN");
+    expect(document.querySelector("[data-readonly-command]")).toBeNull();
+    expect(screen.getByLabelText("Chain check · CLI", { selector: "pre" }).textContent).toMatch(/^QS_NETWORK='test' uvx /);
+    expect(screen.getByRole("button", { name: "Copy CLI command" })).toBeTruthy();
+    for (const a of screen.getAllByRole("link", { name: /taostats/i })) expect(a.getAttribute("href")).toBe("https://test.taostats.io/block/16505");
+    expect(container.textContent).toContain("testnet netuid 803");
   });
 });
 

@@ -189,7 +189,7 @@ test.describe("/miners", () => {
       await page.setViewportSize({ width: 1440, height: 1000 });
       await page.goto(`/miners?fixture=${fixture}`);
       await expect(page.locator("body")).toContainText(text);
-      if (fixture === "local") await expect(page.getByText("LOCAL CHAIN · testnet pending")).toBeVisible();
+      if (fixture === "local") await expect(page.getByText("LOCAL CHAIN", { exact: true }).first()).toBeVisible();
       await noHorizontalScroll(page);
       await shot(page, `desktop-${name}`, true);
       await page.setViewportSize({ width: 390, height: 844 });

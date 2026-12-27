@@ -55,7 +55,7 @@ describe("VerifyHash", () => {
     const result = await verify();
     expect(result.textContent).not.toContain("MISMATCH");
     expect(result.textContent).toMatch(/curl \+ sha256 check below/i);
-    expect(result.textContent).not.toMatch(/quantsnare verify/); // never point at a staged command
+    expect(result.textContent).not.toMatch(/quantsnare verify/); // never point at a command that may not run
   });
 
   it("sealed: disabled, available after the reveal, committed hash still shown", () => {
@@ -89,6 +89,14 @@ describe("VerifyHash", () => {
     expect(live.nextElementSibling?.textContent).toMatch(/Committed on chain at block 16505/);
   });
 
+  it.each([
+    ["test", ""],
+    ["ws://chain:9944", " This round ran on a local chain, so it can't be checked against a public chain."],
+  ])("no recorded hash on %s: the note says whether the chain check can run", (network, tail) => {
+    render(<VerifyHash {...base} network={network} committedHash={null} source={{ planCanonical: null, plan }} />);
+    expect(document.getElementById("verify-nohash-note")!.textContent!.endsWith(`reads.${tail}`)).toBe(true);
+  });
+
   it("a revealed round with no recorded hash: disabled, and says why", () => {
     render(<VerifyHash {...base} committedHash={null} source={{ planCanonical: null, plan }} />);
     const button = screen.getByRole("button", { name: "Verify plan hash" }) as HTMLButtonElement;
@@ -105,8 +113,10 @@ describe("VerifyHash", () => {
     expect(screen.getByRole("link", { name: /block 16505 on taostats/i }).getAttribute("href")).toBe(
       "https://test.taostats.io/block/16505",
     );
-    // testnet + public repo: the CLI is runnable, copyable, not STAGED
-    expect(document.querySelector("[data-staged]")).toBeNull();
+    // testnet + public repo: the CLI is runnable and copyable
+    expect(document.querySelector("[data-readonly-command]")).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy CLI command" })).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/local chain|staged/i);
     const cli = screen.getByLabelText("Chain check · CLI", { selector: "pre" });
     expect(cli.textContent).toBe(
       `QS_NETWORK='${base.network}' uvx --from "git+https://github.com/1fakhri/quantsnare#subdirectory=subnet" quantsnare verify --round '1' --validator '${base.validatorSs58}'`,
@@ -118,16 +128,18 @@ describe("VerifyHash", () => {
       <VerifyHash {...base} network="ws://chain:9944" committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} />,
     );
     expect(screen.queryByRole("link", { name: /taostats/i })).toBeNull();
-    expect(screen.getByText(/local chain has no public explorer/i)).toBeTruthy();
+    expect(screen.getByText(/ran on a local chain, which has no public explorer/i)).toBeTruthy();
   });
 
-  it("the staged CLI is read-only on the local chain (no Copy, STAGED, turns on with testnet); Copy verify command copies the runnable curl check (M12 + C5)", () => {
+  it("a local-chain round's CLI is read-only (no Copy, labelled LOCAL CHAIN, says it can't be checked); Copy verify command copies the runnable curl check (M12 + C5)", () => {
     render(<VerifyHash {...base} network="ws://chain:9944" committedHash={roundFixture.plan_hash} source={{ planCanonical: null, plan }} hashCheck="curl -s https://x/data/rounds/1.json | python3 -c ..." />);
-    const staged = document.querySelector("[data-staged]")!;
-    expect(staged.textContent).toContain("quantsnare verify --round '1'");
-    expect(staged.textContent).toContain("STAGED");
-    expect(staged.textContent).toContain("Turns on with the testnet deploy");
-    expect(staged.querySelector("button")).toBeNull();
+    const readonly = document.querySelector("[data-readonly-command]")!;
+    expect(readonly.textContent).toContain("quantsnare verify --round '1'");
+    expect(readonly.textContent).not.toContain("QS_NETWORK");
+    expect(readonly.textContent).toContain("LOCAL CHAIN");
+    expect(readonly.textContent).toContain("This round ran on a local chain, so it can't be checked against a public chain.");
+    expect(readonly.querySelector("button")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/staged|testnet deploy/i);
     const copy = screen.getByRole("button", { name: "Copy verify command" });
     expect(copy.closest("div.rounded-panel")!.textContent).toContain("curl -s https://x/data/rounds/1.json");
     expect(screen.getAllByRole("button", { name: /copy/i })).toHaveLength(1);

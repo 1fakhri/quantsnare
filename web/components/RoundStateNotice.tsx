@@ -1,6 +1,6 @@
-import { Archive, ArrowLeft, ArrowRight, FileX, MagnifyingGlass, PauseCircle, XCircle } from "@phosphor-icons/react/dist/ssr";
+import { Archive, ArrowLeft, ArrowRight, FileX, FolderDashed, MagnifyingGlass, PauseCircle, XCircle } from "@phosphor-icons/react/dist/ssr";
 import type { RoundMiss } from "@/lib/data";
-import { StagedCommand } from "./StagedCommand";
+import { ReadOnlyCommand } from "./ReadOnlyCommand";
 import { controlClass } from "./styles";
 
 export type MissKind = Exclude<RoundMiss, "sealed">;
@@ -38,7 +38,7 @@ const COPY: Record<MissKind, { Icon: typeof XCircle; status: string; title: (n: 
     body: (p) =>
       p.newestId === null
         ? "No round has been published yet. The first one appears here once its plan is committed."
-        : `The index has no round ${p.roundId}. The newest round is ${p.newestId}; rounds run about every 2 hours.`,
+        : `The index has no round ${p.roundId}. The newest round is ${p.newestId}; rounds run about every 6 hours.`,
   },
   older_than_window: {
     Icon: Archive,
@@ -79,8 +79,10 @@ export function RoundStateNotice(props: Props) {
         </div>
         <p className="max-w-[58ch] text-pretty text-lead text-fg-2">{c.body(props)}</p>
         {kind === "older_than_window" && (
-          <StagedCommand
+          <ReadOnlyCommand
             label="Chain check · CLI, with a mirror"
+            mark="NEEDS A MIRROR"
+            MarkIcon={FolderDashed}
             caption="Needs a mirror of the validator's documents; none is published"
             value={`quantsnare verify --round ${roundId} --base-url <mirror of the validator's documents>`}
           />

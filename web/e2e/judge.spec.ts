@@ -34,15 +34,18 @@ for (const [name, width] of [
   test.describe(`/judge at ${width} px`, () => {
     test.use({ viewport: { width, height: name === "desktop" ? 1000 : 844 } });
 
-    test("revealed: checklist, LIVE vs STAGED, API docs; the primary copy works", async ({ page, context }) => {
+    test("revealed: testnet checklist, netuid and taostats link, API docs; the primary copy works", async ({ page, context }) => {
       await context.grantPermissions(["clipboard-read", "clipboard-write"]);
       await open(page, "/judge?fixture=revealed");
-      // honest about STAGED steps: on testnet all five run, nothing is STAGED
+      // on testnet all five run; the netuid links to taostats and the CLI command can be copied
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("Verify it yourself: five checks run now");
       await expect(page.locator("ol > li")).toHaveCount(5);
-      // step badges sit above their titles; the public repo leaves nothing STAGED on testnet
-      await expect(page.locator("[data-staged]")).toHaveCount(0);
-      await expect(page.getByText("STAGED", { exact: true })).toHaveCount(0);
+      await expect(page.locator("[data-readonly-command]")).toHaveCount(0);
+      await expect(page.getByText("LOCAL CHAIN", { exact: true })).toHaveCount(0);
+      // the fixture's netuid is synthetic (417): the page shows whatever the documents say
+      await expect(page.getByRole("link", { name: /Open netuid 417 on taostats/ })).toHaveAttribute("href", "https://test.taostats.io/subnets/417");
+      await expect(page.locator('pre[aria-label="quantsnare CLI"]')).toContainText("QS_NETWORK='test' uvx");
+      // step badges sit above their titles
       for (let i = 0; i < 5; i++) {
         const li = page.locator("ol > li").nth(i);
         const tag = (await li.locator("[data-state-tag]").boundingBox())!;
@@ -99,13 +102,13 @@ for (const [name, width] of [
 
     test("local chain: the honest explorer state, never a dead link", async ({ page }) => {
       await open(page, "/judge?fixture=local");
-      await expect(page.getByText(/Local chain: the explorer link appears after the testnet deploy/)).toBeVisible();
+      await expect(page.getByText(/This subnet runs on a local chain, which has no public explorer/)).toBeVisible();
       await expect(page.getByRole("link", { name: /taostats/i })).toHaveCount(0);
-      // still staged on the local chain: the chain check, read-only
-      const staged = page.locator("[data-staged]");
-      await expect(staged).toContainText("Turns on with the testnet deploy");
-      await expect(staged.getByRole("button")).toHaveCount(0);
-      await expect(page.getByText("LOCAL CHAIN · testnet pending")).toBeVisible();
+      // a local-chain round's chain check is read-only and says why
+      const readonly = page.locator("[data-readonly-command]");
+      await expect(readonly).toContainText("can't be checked against a public chain");
+      await expect(readonly.getByRole("button")).toHaveCount(0);
+      await expect(page.getByText("LOCAL CHAIN", { exact: true }).first()).toBeVisible();
       await noHorizontalScroll(page);
       await shot(page, `${name}-local`);
     });

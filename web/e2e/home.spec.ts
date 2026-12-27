@@ -109,6 +109,8 @@ test.describe("scoreboard", () => {
     expect(cos.slice(sealedAt).some((c) => c > -0.95 && c < 0.95)).toBe(true); // mid-flip frames: animated
     expect(cos.at(-1)!).toBeLessThan(-0.99);
 
+    // "seen" is written when the last tile settles: a reload before that replays the flip by design
+    await page.waitForFunction((key) => localStorage.getItem(key) !== null, "qs:reveal-seen");
     await page.reload(); // same browser: the reveal was seen
     cos = await flipSamples(page);
     expect(cos.every((c) => c < -0.99)).toBe(true); // no reset, no flip
@@ -146,7 +148,7 @@ test.describe("every state renders", () => {
   const cases: [string, RegExp][] = [
     ["revealed", /Real-provider verdicts/],
     ["sealed", /Round 4 · verdicts sealed ·.*reveals in \d\d:\d\d/],
-    ["local", /LOCAL CHAIN · testnet pending/],
+    ["local", /LOCAL CHAIN/],
     ["paused", /Rounds are paused: the audit credit ran out\./],
     ["failed", /Round 4 did not complete/],
     ["stale", /Round 4 didn't reveal: the validator may be offline/],

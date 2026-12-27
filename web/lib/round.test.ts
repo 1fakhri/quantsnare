@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import roundFixture from "./fixtures/round-1-revealed.json";
 import type { RevealedRound, SealedEntry } from "./schema";
-import {
+import { explorerSubnetUrl,
   costFigures,
   explorerBlockUrl,
   formatParams,
@@ -249,5 +249,18 @@ describe("verifySource (what the client VerifyHash receives)", () => {
     const r = clone(round);
     delete (r as { plan_canonical?: string }).plan_canonical;
     expect(verifySource(r)).toEqual({ planCanonical: null, plan: r.plan });
+  });
+});
+
+describe("explorerSubnetUrl", () => {
+  it.each([
+    ["test", "https://test.taostats.io/subnets/803"],
+    ["wss://test.finney.opentensor.ai:443", "https://test.taostats.io/subnets/803"],
+    ["finney", null],
+    ["ws://chain:9944", null],
+    ["local", null],
+    ["ws://evil:9944", null],
+  ])("%s -> %s", (network, url) => {
+    expect(explorerSubnetUrl(network, 803)).toBe(url);
   });
 });

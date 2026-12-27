@@ -59,9 +59,7 @@ export function FixtureBadge() {
 export function LocalChainBadge() {
   return (
     <span className="inline-flex h-7 items-center rounded-pill border border-line-strong bg-surface-2 px-3 font-mono text-label tracking-[0.08em] text-fg-1">
-      {/* below sm the pill drops "CHAIN" so the nav link fits on the second header row (UI gate 1 minor) */}
-      <span className="max-sm:sr-only">LOCAL CHAIN · testnet pending</span>
-      <span aria-hidden className="sm:hidden">LOCAL · testnet pending</span>
+      LOCAL CHAIN
     </span>
   );
 }

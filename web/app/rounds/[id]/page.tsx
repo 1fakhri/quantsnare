@@ -90,7 +90,11 @@ export default async function RoundPage({ params, searchParams }: PageProps<"/ro
   const { feed, fixture } = await feedSourceFor(searchParams);
   const { index, lookup } = await feed.getRoundView(n);
   const nowMs = Date.now();
-  const local = !!index && (index.status === "local_chain" || isLocalNetwork(index.network));
+  // a round document names its own chain and netuid (rounds 1-10 ran locally); without one, the index's
+  const local = lookup.round
+    ? isLocalNetwork(lookup.round.network)
+    : !!index && (index.status === "local_chain" || isLocalNetwork(index.network));
+  const netuid = lookup.round?.netuid ?? index?.netuid;
   const latestRevealedId = newestRevealedId(index);
 
   let body: React.ReactNode;
@@ -125,7 +129,7 @@ export default async function RoundPage({ params, searchParams }: PageProps<"/ro
             </>
           ) : undefined
         }
-        meta={index ? `netuid ${index.netuid}` : undefined}
+        meta={netuid !== undefined ? `netuid ${netuid}` : undefined}
         stale={index ? { updatedAt: index.updated_at, renderedAtMs: nowMs } : undefined}
       />
       {/* the designed notices carry their own way back */}
@@ -141,7 +145,7 @@ export default async function RoundPage({ params, searchParams }: PageProps<"/ro
       </nav>
       )}
       <main>{body}</main>
-      <SiteFooter netuid={index?.netuid} validatorSs58={validator} updatedAt={index?.updated_at} nowMs={nowMs} />
+      <SiteFooter netuid={netuid} validatorSs58={validator} updatedAt={index?.updated_at} nowMs={nowMs} />
     </div>
   );
 }

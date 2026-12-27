@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowUpRight, CheckCircle, Hourglass } from "@phosphor-icons/react/dist/ssr";
+import { ArrowLeft, ArrowUpRight, CheckCircle, LinkBreak } from "@phosphor-icons/react/dist/ssr";
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { CopyField } from "@/components/CopyField";
@@ -6,7 +6,7 @@ import { CopyInline } from "@/components/CopyInline";
 import { ErrorBanner } from "@/components/ErrorBanner";
 import { SiteFooter } from "@/components/SiteFooter";
 import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
-import { NoCommandNotice, StagedCommand } from "@/components/StagedCommand";
+import { LOCAL_ROUND_NOTE, NoCommandNotice, ReadOnlyCommand } from "@/components/ReadOnlyCommand";
 import { API_PATH } from "@/lib/buyerApi";
 import { cn } from "@/lib/cn";
 import { feedSourceFor } from "@/lib/devFixtures";
@@ -27,9 +27,10 @@ import {
   hashCheckCommand,
   hashCheckExpected,
 } from "@/lib/judgeDocs";
-import { networkLabel, uvxVerifyCommand } from "@/lib/round";
+import { explorerBlockUrl, explorerSubnetUrl, networkLabel, uvxVerifyCommand } from "@/lib/round";
 import type { Scoreboard } from "@/lib/schema";
 import { REPO_URL } from "@/lib/repo";
+import { TESTNET } from "@/lib/deployment";
 import { isLocalNetwork } from "@/lib/status";
 
 const WORDS = ["no", "one", "two", "three", "four", "five"];
@@ -55,20 +56,29 @@ const MINER_COMMAND = [
   "docker compose run --rm -e QS_WALLET_NAME=qs-miners dev uv run quantsnare miner --kind reference --hotkey miner-1",
 ].join("\n");
 
-type Live = "live" | "staged";
+/** "local": the data behind that item ran on a local chain, so no public chain can confirm it. */
+type Live = "live" | "local";
 
 /** Everything the page shows, from the scoreboard (or placeholders before the first reveal). */
 function judgeModel(sb: Scoreboard | null) {
   const round = sb?.latestRevealed ?? null;
   const list = sb?.verdicts ?? null;
-  const local = sb ? sb.localChain || isLocalNetwork(sb.index.network) : true;
+  // the subnet as it is now (index.json); with no documents yet, the testnet deployment
+  const chainUrl = sb?.index.network ?? TESTNET.network;
+  const local = !!sb && (sb.localChain || isLocalNetwork(chainUrl));
+  const netuid = sb?.index.netuid ?? TESTNET.netuid;
+  // the round under check names its own chain: it can be a local one from before the testnet deploy
+  const roundChain = round?.network ?? chainUrl;
   return {
     round,
     roundId: round?.id ?? null,
-    netuid: sb?.index.netuid ?? null,
-    chainUrl: sb?.index.network ?? "local",
-    network: sb ? (local ? "local chain" : networkLabel(sb.index.network)) : "local chain",
+    netuid,
+    network: local ? "local chain" : networkLabel(chainUrl),
+    subnetUrl: local ? null : explorerSubnetUrl(chainUrl, netuid),
     local,
+    roundChain,
+    roundNetuid: round?.netuid ?? netuid,
+    roundLocal: isLocalNetwork(roundChain),
     validator: list?.validatorSs58 ?? round?.validator_ss58 ?? null,
     model: list?.payload.model ?? round?.plan.model ?? DEFAULT_MODEL,
     list,
@@ -85,11 +95,12 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
   const n = m.roundId ?? 1;
   // before the first reveal the commands show a placeholder (never copyable); a bad value shows none
   const cli = m.validator
-    ? uvxVerifyCommand(m.chainUrl, n, m.validator)
+    ? uvxVerifyCommand(m.roundChain, n, m.validator)
     : `quantsnare verify --round ${n} --validator ${PLACEHOLDER_VALIDATOR}`;
   const apiCall = m.validator ? callApiCommand(m.validator) : `uv run call_api.py --receiver ${PLACEHOLDER_VALIDATOR}`;
-  // the five steps' states, so the H1 counts what runs today (UI gate 1 minor: honest about STAGED)
-  const states: Live[] = [m.local ? "staged" : "live", m.local ? "staged" : "live", "live", "live", "live"];
+  const commitUrl = explorerBlockUrl(m.roundChain, m.round?.plan_commit_block);
+  // the five steps' states, so the H1 counts only what a judge can run (UI gate 1 minor)
+  const states: Live[] = [m.local ? "local" : "live", m.roundLocal ? "local" : "live", "live", "live", "live"];
   const live = states.filter((s) => s === "live").length;
   const checks = `${WORDS[live]} ${live === 1 ? "check runs" : "checks run"} now`;
   const off = m.roundId === null ? NO_ROUND : undefined;
@@ -108,7 +119,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
             {m.local && <LocalChainBadge />}
           </>
         }
-        meta={m.netuid !== null ? `netuid ${m.netuid}` : undefined}
+        meta={`netuid ${m.netuid}`}
         stale={sb ? { updatedAt: sb.index.updated_at, renderedAtMs: nowMs } : undefined}
       />
       <nav aria-label="Breadcrumb" className="pt-6">
@@ -143,15 +154,14 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
         <section className="grid grid-cols-1 gap-10 pt-8 pb-14 md:pb-20 xl:grid-cols-12 xl:gap-10">
           <div className="flex min-w-0 flex-col xl:col-span-7">
             <p className="eyebrow">
-              For hackathon judges · {m.model} · {m.network}
-              {m.netuid !== null ? ` netuid ${m.netuid}` : ""}
+              For hackathon judges · {m.model} · {m.network} netuid {m.netuid}
             </p>
             <h1 className="mt-4 text-h2 font-semibold tracking-tight text-balance text-fg-1 sm:text-h1">
               Verify it yourself: {checks}
             </h1>
             <p data-testid="judge-lede" className="mt-5 max-w-[60ch] text-pretty text-lead text-fg-2">
               The plan-hash check below takes under a minute.{" "}
-              {live === 5 ? "" : `${cap(WORDS[5 - live])} more ${5 - live === 1 ? "turns" : "turn"} on with the testnet deploy. `}
+              {live === 5 ? "" : `${cap(WORDS[5 - live])} ${5 - live === 1 ? "needs" : "need"} a public chain, and this data ran on a local one. `}
               Each round&apos;s plan is hashed and committed before any probe runs, miners&apos; verdicts stay sealed
               until it reveals, and the buyer list is signed by the validator. Nothing here needs an account.
             </p>
@@ -176,8 +186,8 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
             </div>
           </div>
 
-          <aside aria-labelledby="live-staged" className="min-w-0 self-start rounded-panel border border-line bg-surface-1 xl:col-span-5">
-            <h2 id="live-staged" className="eyebrow border-b border-line px-5 py-3">
+          <aside aria-labelledby="live-now" className="min-w-0 self-start rounded-panel border border-line bg-surface-1 xl:col-span-5">
+            <h2 id="live-now" className="eyebrow border-b border-line px-5 py-3">
               What is live now
             </h2>
             <ul className="flex flex-col divide-y divide-line">
@@ -185,10 +195,25 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               <ScopeRow state="live" what="Plan commit before probing, sealed verdicts, reveal" />
               <ScopeRow state="live" what="Signed buyer API (btauth/1) and signed verdict list" />
               <ScopeRow
-                state={m.local ? "staged" : "live"}
-                what={m.local ? "Chain: a local subtensor now; Bittensor testnet next" : `Chain: ${m.network}`}
+                state={m.local ? "local" : "live"}
+                what={
+                  m.local ? (
+                    "Chain: a local subtensor"
+                  ) : (
+                    <>
+                      Chain: Bittensor {m.network}, netuid {m.netuid}
+                      {m.subnetUrl && (
+                        <>
+                          {" · "}
+                          <a href={m.subnetUrl} className={inlineLink}>
+                            subnet on taostats
+                          </a>
+                        </>
+                      )}
+                    </>
+                  )
+                }
               />
-              <ScopeRow state={m.local ? "staged" : "live"} what="Explorer links (taostats) for the netuid and commits" />
               <ScopeRow state="live" what="Public repo: the subnet code, the quantsnare CLI and the miner quickstart" />
             </ul>
           </aside>
@@ -200,7 +225,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
             Five checks
           </h2>
           <p className="mt-3 max-w-[60ch] text-meta text-fg-2">
-            Each comes with the output to expect.{m.local ? " Steps marked staged turn on with the testnet deploy." : ""}
+            Each comes with the output to expect.{live < 5 ? " Steps marked local chain can't be checked against a public chain." : ""}
           </p>
           <ol className="mt-10 flex flex-col">
             <Step
@@ -209,35 +234,33 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               title="Find the subnet on the chain"
               body={
                 m.local
-                  ? "Local chain: the explorer link appears after the testnet deploy. Until then, these are the identities every document below is tied to."
-                  : "Open the netuid on taostats and note the validator hotkey."
+                  ? "This subnet runs on a local chain, which has no public explorer. These are the identities every document below is tied to."
+                  : `Bittensor ${m.network}, netuid ${m.netuid}. Open it on taostats and find the validator hotkey.`
               }
             >
-              {m.local ? (
-                <div className="rounded-panel border border-dashed border-line-strong px-4 py-3 text-meta text-fg-2">
-                  <p>
-                    <span className="eyebrow">netuid</span>{" "}
-                    <span className="font-mono text-fg-1">{m.netuid ?? "—"}</span>
-                    <span className="mx-2 text-fg-3">·</span>
-                    <span className="eyebrow">network</span> <span className="font-mono text-fg-1">local chain</span>
-                  </p>
-                  <p className="mt-1 flex flex-wrap items-center gap-x-2">
-                    <span className="eyebrow">validator</span>
-                    {m.validator ? (
-                      <CopyInline value={m.validator} display={shortKey(m.validator)} label="validator hotkey" />
-                    ) : (
-                      <span className="font-mono">—</span>
-                    )}
-                  </p>
-                </div>
-              ) : (
-                <a href={`https://test.taostats.io/subnets/netuid-${m.netuid}/`} className={linkButton}>
+              {m.subnetUrl && (
+                <a href={m.subnetUrl} className={linkButton}>
                   Open netuid {m.netuid} on taostats
                   <ArrowUpRight aria-hidden weight="regular" className="size-4" />
                 </a>
               )}
+              <div className={cn("rounded-panel border border-line-strong px-4 py-3 text-meta text-fg-2", m.local && "border-dashed")}>
+                <p>
+                  <span className="eyebrow">netuid</span> <span className="font-mono text-fg-1">{m.netuid}</span>
+                  <span className="mx-2 text-fg-3">·</span>
+                  <span className="eyebrow">network</span> <span className="font-mono text-fg-1">{m.network}</span>
+                </p>
+                <p className="mt-1 flex flex-wrap items-center gap-x-2">
+                  <span className="eyebrow">validator</span>
+                  {m.validator ? (
+                    <CopyInline value={m.validator} display={shortKey(m.validator)} label="validator hotkey" />
+                  ) : (
+                    <span className="font-mono">—</span>
+                  )}
+                </p>
+              </div>
               <Expected>
-                {`netuid ${m.netuid ?? "N"}, validator ${m.validator ? shortKey(m.validator) : "hotkey"} with a validator permit`}
+                {`netuid ${m.netuid}, validator ${m.validator ? shortKey(m.validator) : "hotkey"} with a validator permit`}
               </Expected>
             </Step>
 
@@ -248,14 +271,20 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               body={
                 <>
                   Before probing, the validator commits sha256(plan) to the chain (channel 0
-                  {m.round?.plan_commit_block != null ? `, block ${m.round.plan_commit_block}` : ""}). Its latest
-                  commitment must equal this hash.
-                  {m.local ? " On the local chain only the operator's node can show it; on testnet it is the commit extrinsic on taostats." : ""}
+                  {m.round?.plan_commit_block != null ? `, block ${m.round.plan_commit_block}` : ""}). The commitment
+                  stored at that block must equal this hash; step 3&apos;s CLI reads it for you.
+                  {m.roundLocal ? ` ${LOCAL_ROUND_NOTE}` : ""}
                 </>
               }
             >
               <CopyField label={`Round ${m.roundId ?? "N"} · committed plan hash`} value={m.round?.plan_hash ?? "<plan_hash of round N>"} disabled={off} />
-              <Expected>{`commitment on netuid ${m.netuid ?? "N"} by ${m.validator ? shortKey(m.validator) : "the validator"} = the same 64 hex chars`}</Expected>
+              {commitUrl && (
+                <a href={commitUrl} className={linkButton}>
+                  Open block {m.round?.plan_commit_block} on taostats
+                  <ArrowUpRight aria-hidden weight="regular" className="size-4" />
+                </a>
+              )}
+              <Expected>{`commitment on netuid ${m.roundNetuid} by ${m.validator ? shortKey(m.validator) : "the validator"} = the same 64 hex chars`}</Expected>
             </Step>
 
             <Step
@@ -265,7 +294,10 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               body={
                 <>
                   The revealed plan is public; its sha256 must be the committed hash. <code className="font-mono text-fg-1">uvx quantsnare verify</code> also
-                  reads the chain{m.local ? " (staged: only the operator can reach the local chain, so it turns on with testnet)" : " (it needs Linux, macOS or WSL)"}. The curl + sha256 check runs today.
+                  reads the chain
+                  {m.roundLocal
+                    ? ". This round ran on a local chain that only the operator can reach, so use the curl + sha256 check."
+                    : " (it needs Linux, macOS or WSL). A public node prunes old state, so check a recent round: for an older one it prints UNVERIFIABLE, never MISMATCH."}
                   Documents are served from the site&apos;s cache of the validator&apos;s public store.
                 </>
               }
@@ -273,8 +305,8 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               <CopyField label="curl + sha256 (runs now)" value={hashCheckCommand(n)} disabled={off} />
               {cli === null ? (
                 <NoCommandNotice />
-              ) : m.local ? (
-                <StagedCommand label="quantsnare CLI" value={cli} />
+              ) : m.roundLocal ? (
+                <ReadOnlyCommand label="quantsnare CLI" value={cli} />
               ) : (
                 <CopyField label="quantsnare CLI" value={cli} disabled={off} />
               )}
@@ -348,13 +380,15 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
           </dl>
         </section>
       </main>
-      <SiteFooter netuid={m.netuid ?? undefined} validatorSs58={m.validator} updatedAt={sb?.index.updated_at} nowMs={nowMs} />
+      <SiteFooter netuid={m.netuid} validatorSs58={m.validator} updatedAt={sb?.index.updated_at} nowMs={nowMs} />
     </div>
   );
 }
 
 const linkButton =
   "-mx-2 inline-flex min-h-11 w-fit items-center gap-2 rounded-control px-2 text-meta text-fg-1 underline decoration-line-strong underline-offset-4 hover:bg-surface-2 hover:decoration-fg-2";
+
+const inlineLink = "text-fg-1 underline decoration-line-strong underline-offset-4 hover:decoration-fg-2";
 
 const KNOWN_LIMITS: { term: string; body: string }[] = [
   {
@@ -378,14 +412,18 @@ const KNOWN_LIMITS: { term: string; body: string }[] = [
     body: "One mutation family stays out of the repo; its name and parameters are disclosed in each reveal. The mitigation is rotation.",
   },
   {
-    term: "Local chain",
-    body: "The subnet runs on a local subtensor until the testnet deploy. Taostats links appear only on testnet.",
+    term: "Demo miners",
+    body: "All 9 demo miners run on one host, at a private address only that host's validator can reach. They are a demo cast, not independent operators.",
+  },
+  {
+    term: "Earlier rounds",
+    body: "Rounds 1 to 10 ran on a local chain, before the subnet moved to testnet. Their documents are still checkable with curl + sha256, but not against a public chain.",
   },
 ];
 
 /* ------------------------------------------------------------------ pieces */
 
-function ScopeRow({ state, what }: { state: Live; what: string }) {
+function ScopeRow({ state, what }: { state: Live; what: ReactNode }) {
   return (
     <li className="flex items-start justify-between gap-4 px-5 py-3">
       <span className="text-meta text-fg-2">{what}</span>
@@ -394,7 +432,7 @@ function ScopeRow({ state, what }: { state: Live; what: string }) {
   );
 }
 
-/** LIVE / STAGED: icon + label (never colour alone); no status colours (those are for verdicts). */
+/** LIVE / LOCAL CHAIN: icon + label (never colour alone); no status colours (those are for verdicts). */
 function StateTag({ state }: { state: Live }) {
   return state === "live" ? (
     <span data-state-tag className="inline-flex h-6 w-fit shrink-0 items-center gap-1.5 rounded-control bg-surface-2 pr-2 pl-1.5 font-mono text-label tracking-[0.08em] text-fg-1">
@@ -403,8 +441,8 @@ function StateTag({ state }: { state: Live }) {
     </span>
   ) : (
     <span data-state-tag className="inline-flex h-6 w-fit shrink-0 items-center gap-1.5 rounded-control border border-dashed border-fg-3 pr-2 pl-1.5 font-mono text-label tracking-[0.08em] text-fg-2">
-      <Hourglass aria-hidden weight="regular" className="size-3.5" />
-      STAGED
+      <LinkBreak aria-hidden weight="regular" className="size-3.5" />
+      LOCAL CHAIN
     </span>
   );
 }

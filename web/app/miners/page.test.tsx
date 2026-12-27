@@ -53,7 +53,7 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     serve(LIVE);
     const { container } = await renderMiners();
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Incentive by miner kind");
-    expect(screen.getByText("LOCAL CHAIN · testnet pending")).toBeTruthy();
+    expect(screen.getByText("LOCAL CHAIN")).toBeTruthy();
     expect(screen.getByTestId("incentive-headline").textContent).toBe(
       "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then.",
     );

@@ -32,14 +32,14 @@ describe("RoundStateNotice (UI gate 1, round minors)", () => {
     expect(container.textContent).not.toMatch(/paused_credit/i);
   });
 
-  it("older than the window: the CLI is a staged, read-only command, not runnable prose", () => {
+  it("older than the window: the CLI is a read-only command, not runnable prose", () => {
     const { container } = render(<RoundStateNotice {...base} roundId={12} kind="older_than_window" />);
-    const staged = container.querySelector("[data-staged]")!;
-    expect(staged.textContent).toContain("quantsnare verify --round 12");
-    expect(staged.textContent).toContain("STAGED");
-    expect(staged.textContent).toContain("Needs a mirror of the validator's documents; none is published");
-    expect(staged.textContent).not.toMatch(/public repo/i);
-    expect(staged.querySelector("button")).toBeNull();
+    const readonly = container.querySelector("[data-readonly-command]")!;
+    expect(readonly.textContent).toContain("quantsnare verify --round 12");
+    expect(readonly.textContent).toContain("NEEDS A MIRROR");
+    expect(readonly.textContent).toContain("Needs a mirror of the validator's documents; none is published");
+    expect(readonly.textContent).not.toMatch(/public repo/i);
+    expect(readonly.querySelector("button")).toBeNull();
     expect(screen.getByText(/keeps the last 50 rounds/).textContent).not.toContain("quantsnare verify");
   });
 
@@ -49,7 +49,7 @@ describe("RoundStateNotice (UI gate 1, round minors)", () => {
     // the CLI no longer reads the store directly: never promise it can fetch this round
     expect(body).not.toMatch(/reads it directly/);
     expect(body).toMatch(/The CLI reads documents through this site too, so it can't fetch round 12 either/);
-    const staged = document.querySelector("[data-staged]")!;
-    expect(staged.textContent).toContain("quantsnare verify --round 12 --base-url <mirror of the validator's documents>");
+    const readonly = document.querySelector("[data-readonly-command]")!;
+    expect(readonly.textContent).toContain("quantsnare verify --round 12 --base-url <mirror of the validator's documents>");
   });
 });

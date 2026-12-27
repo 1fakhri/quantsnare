@@ -217,6 +217,11 @@ export function explorerBlockUrl(network: string, block: number | null | undefin
   return null;
 }
 
+/** The subnet's taostats page (the README's link format), on testnet only. */
+export function explorerSubnetUrl(network: string, netuid: number): string | null {
+  return chainOf(network) === "testnet" ? `https://test.taostats.io/subnets/${netuid}` : null;
+}
+
 export function networkLabel(network: string): string {
   return { testnet: "testnet", mainnet: "mainnet", local: "local chain", other: network }[chainOf(network)];
 }
@@ -234,7 +239,7 @@ export const verifyCommand = (roundId: number, validatorSs58: string): string | 
  * The same check, runnable from anywhere: the package isn't on PyPI, so uvx installs it from the
  * public repo. `verify` audits the round document, so the document never picks the chain endpoint:
  * only "test" and "finney" map to their own hard-coded values, a local chain sets none (only its
- * operator can reach it, so the pages show the command STAGED), and anything else gets no command.
+ * operator can reach it, so the pages show the command read-only), and anything else gets no command.
  */
 export function uvxVerifyCommand(network: string, roundId: number, validatorSs58: string): string | null {
   const command = verifyCommand(roundId, validatorSs58);

@@ -8,7 +8,7 @@ import { explorerBlockUrl, uvxVerifyCommand } from "@/lib/round";
 import { CopyField } from "./CopyField";
 import { useReportVerify } from "./RoundVerify";
 import { isLocalNetwork } from "@/lib/status";
-import { NoCommandNotice, StagedCommand } from "./StagedCommand";
+import { LOCAL_ROUND_NOTE, NoCommandNotice, ReadOnlyCommand } from "./ReadOnlyCommand";
 import { controlClass } from "./styles";
 
 type VerifyHashProps = {
@@ -44,8 +44,8 @@ const groups = (hex: string) => hex.match(/.{1,4}/g) ?? [];
  *
  * The outcome is shared with the page (RoundVerify): a MISMATCH strikes the header's figures, marks
  * Revealed ✕ and dims the matrix (UI gate 1, M11). After a run the button turns ghost and says what
- * it found and when. On a local chain the chain CLI is staged, so it is read-only (M12 + C5); on a
- * public chain it installs from the repo and can be copied.
+ * it found and when. A local-chain round can't be checked against a public chain, so its CLI command is
+ * read-only (M12 + C5); on a public chain it installs from the repo and can be copied.
  */
 export function VerifyHash({ roundId, committedHash, commitBlock, network, validatorSs58, source, hashCheck = null, missed = false }: VerifyHashProps) {
   const [outcome, setOutcome] = useState<Outcome>({ kind: "idle" });
@@ -126,7 +126,7 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
             <p id="verify-nohash-note" className="text-meta text-fg-2">
               This round&apos;s document has no plan hash recorded, so there is nothing to compare in the browser. Its
               on-chain commitment is what <code className="font-mono text-fg-3">quantsnare verify --round {roundId}</code>{" "}
-              reads{local ? " (staged: turns on with the testnet deploy)" : ""}.
+              reads.{local ? ` ${LOCAL_ROUND_NOTE}` : ""}
             </p>
           ) : (
             <p className="text-meta text-fg-3">
@@ -183,16 +183,17 @@ export function VerifyHash({ roundId, committedHash, commitBlock, network, valid
                 <ArrowSquareOut aria-hidden weight="regular" className="size-4" />
               </a>
             ) : (
-              <p className="text-meta text-fg-3">
-                The local chain has no public explorer: only its operator can reach the node, so the CLI check below turns on
-                with the testnet deploy.
-              </p>
+              local && (
+                <p className="text-meta text-fg-3">
+                  This round ran on a local chain, which has no public explorer: only its operator can reach that node.
+                </p>
+              )
             )}
             {validatorSs58 &&
               (cli === null ? (
                 <NoCommandNotice />
               ) : local ? (
-                <StagedCommand label="Chain check · CLI" value={cli} />
+                <ReadOnlyCommand label="Chain check · CLI" value={cli} />
               ) : (
                 <CopyField label="Chain check · CLI" buttonLabel="Copy CLI command" value={cli} />
               ))}
