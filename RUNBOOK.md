@@ -144,10 +144,17 @@ docker compose run --rm -T testnet-deploy uv run --no-sync python scripts/testne
 - The dry run prints every planned extrinsic at its worst-case price, the reserve, the next
   registration window and the tips recent windows were won with. The real run re-checks the chain
   before every step and refuses any step that would take this deploy past **2.0 TAO spent** in total
-  (the sum of the extrinsic costs `testnet.json` records: every fee, plus the lock, burn or stake of
-  each successful one; never a balance difference, so a faucet top-up cannot raise the cap), or the
-  coldkey below the
-  0.2 TAO reserve.
+  across runs, or the coldkey below the 0.2 TAO reserve. Spent is the larger of two measures:
+  - the costs in `testnet.json`: every recorded fee, plus the lock, burn or stake of each successful
+    extrinsic; a `pending` entry written **before** each submit, charged at its worst case until it
+    settles (it stays charged if the process dies or the RPC call raises after the submit; a re-run
+    waits out its mortal era, then keeps it as `assumed` if the chain shows its effect, else drops
+    it); and `adopted` entries for anything the chain shows done with no entry at all;
+  - the drop from `baseline_balance_tao`, recorded once and never overwritten (it also counts the
+    validator's commitment fees since then, ~0.0004 TAO a round).
+  A top-up only lowers the second measure, so it cannot raise the cap; a spend the file never saw
+  still shows in the second. The stake counts as done when a successful `add_stake` is on record or
+  the coldkey's stake on the validator is worth at least half the planned stake.
 - It is idempotent: a subnet the coldkey already owns (from `testnet.json`, else found on chain via
   the validator hotkey) is reused, never registered again. Re-running finishes whatever is missing.
 - **Subnet registration is a race.** `NetworkRateLimit` is 720 blocks chain-wide, and on

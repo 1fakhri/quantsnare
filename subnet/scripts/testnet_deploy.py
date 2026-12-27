@@ -75,6 +75,7 @@ class Observed:
     burn_half_life: int
     lock_cost: float
     validator_registered: bool = True  # the owner hotkey is uid 0 of the new subnet
+    chain_stake_tao: float = 0.0       # TAO value of the coldkey's stake on (validator, netuid)
 
 
 @dataclass(frozen=True)
@@ -123,9 +124,15 @@ def plan_steps(obs: Observed, cfg: Config, miner_hotkeys: list[str]) -> list[Ste
     for m in regs:
         steps.append(Step(f"register {m}", cfg.max_burn_per_reg_tao,
                           f"burn <= {cfg.max_burn_per_reg_tao}"))
-    if not obs.staked:
+    if not (obs.staked or stake_on_chain(obs, cfg)):
         steps.append(Step("add_stake", cfg.stake_tao, "on the validator hotkey"))
     return steps
+
+
+def stake_on_chain(obs: Observed, cfg: Config) -> bool:
+    """The coldkey's stake on the validator is worth at least half the planned stake. (The
+    owner cut also lands there, but only as dust in the minutes a resume usually takes.)"""
+    return obs.chain_stake_tao >= 0.5 * cfg.stake_tao
 
 
 def total_cost(steps: list[Step], cfg: Config) -> float:
@@ -161,8 +168,18 @@ def _log(msg: str) -> None:
 
 
 def entry_cost(entry: dict) -> float:
-    """TAO one recorded extrinsic took from the coldkey: its fee (tip included) always, plus the
-    lock, burn or stake when it succeeded. An entry seen only on chain has no fee: lock + tip."""
+    """TAO one state entry stands for.
+    - `pending` (persisted before its submit; may or may not have landed) and `assumed` (a pending
+      entry whose effect the chain later showed): the worst case `worst_tao`.
+    - `adopted` (found on chain with no record): the estimate `est_tao`.
+    - recorded: its fee (tip included) always, plus the lock, burn or stake when it succeeded; an
+      inclusion seen only on chain has no fee: lock + tip.
+    """
+    status = entry.get("status")
+    if status in ("pending", "assumed"):
+        return float(entry.get("worst_tao") or 0.0)
+    if status == "adopted":
+        return float(entry.get("est_tao") or 0.0)
     fee = entry.get("fee_tao")
     cost = float(fee) if fee is not None else 0.0
     if entry.get("success"):
@@ -172,20 +189,102 @@ def entry_cost(entry: dict) -> float:
     return cost
 
 
-def spent_so_far(state: dict) -> float:
-    """TAO this deploy has spent across runs: the sum of the extrinsic costs testnet.json records.
-    Never a balance difference, so a faucet top-up or a gift cannot raise the spend cap."""
-    return sum(entry_cost(e) for e in state.get("extrinsics", []))
+def spent_so_far(state: dict, balance: float | None = None) -> float:
+    """TAO this deploy has spent across runs, never less than either measure:
+    the costs testnet.json records (recorded + pending + adopted), and, given the balance, the
+    drop from `baseline_balance_tao` (recorded once, never overwritten). A top-up lowers only the
+    second, so it cannot raise the cap; a spend the file never saw still shows in the second.
+    The second also counts the validator's own fees since the baseline (~0.0004 TAO a round)."""
+    recorded = sum(entry_cost(e) for e in state.get("extrinsics", []))
+    if balance is None or "baseline_balance_tao" not in state:
+        return recorded
+    return max(recorded, float(state["baseline_balance_tao"]) - balance)
 
 
-def remaining_cap(state: dict, cfg: Config) -> Config:
-    return replace(cfg, budget_tao=cfg.budget_tao - spent_so_far(state))
+def remaining_cap(state: dict, cfg: Config, balance: float | None = None) -> Config:
+    return replace(cfg, budget_tao=cfg.budget_tao - spent_so_far(state, balance))
+
+
+def ensure_baseline(state: dict, balance: float) -> None:
+    """Record the starting balance once. A legacy file without one gets balance + recorded."""
+    if "baseline_balance_tao" not in state:
+        state["baseline_balance_tao"] = balance + spent_so_far(state)
 
 
 def stake_done(state: dict) -> bool:
-    """Only a successful add_stake counts: a failed one is recorded, and a re-run retries it."""
-    return any(x.get("step") == "add_stake" and x.get("success")
+    """A successful add_stake on record (or one the chain showed after a crash)."""
+    return any(x.get("step") == "add_stake" and (x.get("success") or x.get("status") == "assumed")
                for x in state.get("extrinsics", []))
+
+
+def add_pending(state: dict, step: str, worst_tao: float, *, valid_until: int) -> dict:
+    """Persisted (by the caller) before the submit: counted at `worst_tao` until settled."""
+    entry = {"step": step, "status": "pending", "worst_tao": worst_tao,
+             "valid_until": valid_until, "since": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                                time.gmtime())}
+    state.setdefault("extrinsics", []).append(entry)
+    return entry
+
+
+def _effect_seen(step: str, obs: Observed, cfg: Config) -> bool:
+    if step == "register_subnet":
+        return obs.netuid is not None
+    if step == "start_call":
+        return obs.started
+    if step == "set burn_half_life":
+        return obs.burn_half_life <= cfg.burn_half_life
+    if step == "register validator":
+        return obs.netuid is not None and obs.validator_registered
+    if step.startswith("register "):
+        return step.split(" ", 1)[1] in obs.registered
+    if step == "add_stake":
+        return stake_on_chain(obs, cfg)
+    return True  # unknown step: keep charging it
+
+
+def resolve_pending(state: dict, obs: Observed, *, head: int, cfg: Config) -> None:
+    """Pending entries past their mortal era (`valid_until`) can no longer land: if the chain shows
+    their effect they become `assumed` (still charged at the worst case), else they are dropped.
+    Entries still inside their era stay pending."""
+    kept = []
+    for e in state.get("extrinsics", []):
+        if e.get("status") == "pending" and head > int(e.get("valid_until") or 0):
+            if not _effect_seen(e["step"], obs, cfg):
+                continue
+            e["status"] = "assumed"
+        kept.append(e)
+    state["extrinsics"] = kept
+
+
+def unresolved_pending(state: dict, *, head: int) -> list[str]:
+    return [e["step"] for e in state.get("extrinsics", [])
+            if e.get("status") == "pending" and head <= int(e.get("valid_until") or 0)]
+
+
+def adopt_unrecorded(state: dict, obs: Observed, cfg: Config, miners: list[str]) -> list[dict]:
+    """Charge what the chain shows done but testnet.json has no entry for (a crash before the
+    pending entry existed, or a subnet registered by hand): an `adopted` entry at a conservative
+    estimate. Idempotent."""
+    have = {e.get("step") for e in state.get("extrinsics", [])
+            if e.get("success") or e.get("status") in ("pending", "assumed", "adopted")}
+    found: list[tuple[str, float]] = []
+    if obs.netuid is not None:
+        found.append(("register_subnet", cfg.max_lock_tao + cfg.max_tip_tao + cfg.fee_tao))
+        if obs.started:
+            found.append(("start_call", cfg.fee_tao))
+        if obs.burn_half_life <= cfg.burn_half_life:
+            found.append(("set burn_half_life", cfg.fee_tao))
+        found += [(f"register {m}", cfg.max_burn_per_reg_tao + cfg.fee_tao)
+                  for m in miners if m in obs.registered]
+        if stake_on_chain(obs, cfg):
+            found.append(("add_stake", cfg.stake_tao + cfg.fee_tao))
+    added = []
+    for step, est in found:
+        if step not in have:
+            entry = {"step": step, "status": "adopted", "est_tao": est}
+            state.setdefault("extrinsics", []).append(entry)
+            added.append(entry)
+    return added
 
 
 def _state_path() -> Path:
@@ -254,8 +353,15 @@ async def observe(client, owner, miners: dict, state: dict) -> Observed:
     registered = {name for name, ss58 in miners.items() if ss58 and ss58 in on}
     staked = stake_done(state)
     burn = float((await client.read("burn", netuid=netuid)).tao)
+    alpha = sum(float(p.stake.alpha) for p in await client.read("stake_for_coldkey",
+                                                                  coldkey_ss58=cold) or []
+                if p.hotkey == vhot and p.netuid == netuid)
+    price = 0.0
+    if alpha:  # {"netuid", "tao_per_alpha", "price_rao"}
+        price = float((await client.read("alpha_price", netuid=netuid))["tao_per_alpha"])
     return Observed(balance, netuid, first is not None, registered, staked, burn,
-                    int(hp.get("burn_half_life") or 360), lock, validator_registered=vhot in on)
+                    int(hp.get("burn_half_life") or 360), lock, validator_registered=vhot in on,
+                    chain_stake_tao=alpha * price)
 
 
 async def _last_registered(client) -> int:
@@ -284,6 +390,23 @@ async def _recent_winning_tips(client, n: int = 6) -> list[dict]:
             if (x.get("call") or {}).get("call_function") == "register_network":
                 out.append({"block": b, "tip_tao": int(x.get("tip") or 0) / RAO})
     return out
+
+
+async def _tracked(client, state: dict, step: str, worst_tao: float, head: int, send,
+                   *, era: int = 256, **extra):
+    """Persist a pending entry (worst case) before `send()`, then settle it: included → the
+    recorded real cost; never included → dropped; `send()` raised → left pending (it may have
+    landed; a re-run resolves it from the chain once its era is over)."""
+    pending = add_pending(state, step, worst_tao, valid_until=head + era)
+    _save_state(state)
+    res = await send()
+    state["extrinsics"].remove(pending)
+    if res.extrinsic_id:
+        await _record(client, state, step, res, **extra)
+    else:
+        _save_state(state)
+        _log(f"not included: {step} {res.message or ''}")
+    return res
 
 
 async def _record(client, state: dict, step: str, res, **extra) -> dict:
@@ -342,17 +465,26 @@ async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> 
                 unsigned = await client.prepare_call(call, address=cold.ss58_address,
                                                       tip=int(tip * RAO), period=32)
                 sig = cold.sign(unsigned.payload)
+                signed_at = head
                 _log(f"signed at head {head}")
             if head >= open_at - 1 and unsigned is not None:
                 break
             await asyncio.sleep(2.0 if head >= open_at - 5 else 30.0)
         _log(f"head {head}: sending")
+        # an earlier window's attempt that was never confirmed: past its era it can't land
+        for e in [x for x in state.get("extrinsics", []) if x.get("step") == "register_subnet"
+                  and x.get("status") == "pending" and head > int(x.get("valid_until") or 0)]:
+            state["extrinsics"].remove(e)
         lock = float((await client.read("subnet_registration_cost")).tao)
         if lock > cfg.max_lock_tao + 1e-12:
             _log(f"lock rose to {lock} TAO (someone registered first); waiting for the next window")
             continue
         bal = await balance()
-        _guard(bal, spent_so_far(state), Step("register_subnet", lock + tip), cfg)
+        _guard(bal, spent_so_far(state, bal), Step("register_subnet", lock + tip), cfg)
+        # persisted before the submit: if we die or the RPC call raises, it is charged in full
+        pending = add_pending(state, "register_subnet", lock + tip + cfg.fee_tao,
+                              valid_until=signed_at + 32)
+        _save_state(state)
         try:
             res = await asyncio.wait_for(client.submit_signature(
                 unsigned, sig, wait_for_inclusion=True, wait_for_finalization=False), 120)
@@ -362,13 +494,15 @@ async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> 
             found = await _find_subnet(client, cold.ss58_address, owner.hotkeypub.ss58_address,
                                        state)
             if found is not None:  # it landed after all (the mortal era ends 32 blocks on)
+                state["extrinsics"].remove(pending)
                 state["netuid"] = found
-                state.setdefault("extrinsics", []).append(
+                state["extrinsics"].append(
                     {"step": "register_subnet", "success": True, "netuid": found, "tip_tao": tip,
                      "lock_tao": lock, "note": "inclusion seen on chain, not by the client"})
                 _save_state(state)
                 return found
-            continue
+            continue  # stays pending (charged) until its era is over
+        state["extrinsics"].remove(pending)
         entry = await _record(client, state, "register_subnet", res, tip_tao=tip, lock_tao=lock)
         if not res.success:
             raise RuntimeError(f"register_network failed on chain: {res.message}")
@@ -394,16 +528,16 @@ async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> 
     raise RuntimeError(f"no subnet registration window won in {cfg.windows} tries")
 
 
-async def _retry(client, intent, wallet, what: str, state: dict, tries: int = 40):
+async def _retry(client, intent, wallet, what: str, state: dict, cfg: Config, tries: int = 40):
     res = None
     for _ in range(tries):
-        res = await client.execute(intent, wallet)
+        head = await client.block()
+        res = await _tracked(client, state, what, cfg.fee_tao, head,
+                             lambda: client.execute(intent, wallet))
         if res.success:
-            await _record(client, state, what, res)
             return res
         _log(f"retry {what}: {res.message}")
         await asyncio.sleep(12.0)
-    await _record(client, state, what, res)
     raise RuntimeError(f"{what} never succeeded: {res.message}")
 
 
@@ -435,9 +569,25 @@ async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dic
             plan["next_registration_window_block"] = next_window(last, NETWORK_RATE_LIMIT, head)
             plan["recent_winning_tips"] = await _recent_winning_tips(client)
             plan["tips_by_window_tao"] = [tip_for_attempt(i, cfg) for i in range(cfg.windows)]
+        plan["spent_so_far_tao"] = round(spent_so_far(state, obs.balance), 6)
         if dry_run:
             return plan
-        check_budget(steps, obs.balance, remaining_cap(state, cfg))
+        # Before planning any spend: the baseline (once), pending entries from a run that died
+        # (wait out their era, then charge or drop them from what the chain shows), and anything
+        # the chain shows done that the file has no entry for (charged as `adopted`).
+        ensure_baseline(state, obs.balance)
+        head = await client.block()
+        while unresolved_pending(state, head=head):
+            _log(f"waiting for pending {unresolved_pending(state, head=head)} to land or expire")
+            await asyncio.sleep(12.0)
+            head = await client.block()
+        obs = await observe(client, owner, miners, state)
+        resolve_pending(state, obs, head=head, cfg=cfg)
+        for e in adopt_unrecorded(state, obs, cfg, list(miners)):
+            _log(f"adopted: {e['step']} (no record; charged {e['est_tao']} TAO)")
+        _save_state(state)
+        steps = plan_steps(obs, cfg, list(miners))
+        check_budget(steps, obs.balance, remaining_cap(state, cfg, obs.balance))
         start = obs.balance
         netuid = obs.netuid
         # One step at a time, re-observing the chain after each: a step that turned out not to
@@ -450,16 +600,16 @@ async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dic
             netuid = obs.netuid if obs.netuid is not None else netuid
             step = steps[0]
             b = obs.balance
-            _guard(b, spent_so_far(state), step, cfg)
+            _guard(b, spent_so_far(state, b), step, cfg)
             _log(f"step: {step.name} ({step.note or 'no spend'}); balance {b:.6f}")
             if step.name == "register_subnet":
                 netuid = await _register_subnet(client, owner, cfg, state, balance)
             elif step.name == "start_call":
-                await _retry(client, bt.StartCall(netuid=netuid), owner, "start_call", state)
+                await _retry(client, bt.StartCall(netuid=netuid), owner, "start_call", state, cfg)
             elif step.name == "set burn_half_life":
                 await _retry(client, bt.SetHyperparameter(netuid=netuid, name="burn_half_life",
                                                           value=cfg.burn_half_life),
-                             owner, "set burn_half_life", state)
+                             owner, "set burn_half_life", state, cfg)
             elif step.name.startswith("register "):
                 name = step.name.split(" ", 1)[1]
                 hotkey = owner.hotkeypub.ss58_address if name == "validator" else miners[name]
@@ -471,14 +621,18 @@ async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dic
                 else:
                     raise BudgetError(f"burn stayed at {burn} TAO, above the cap")
                 call = bt.calls.SubtensorModule.burned_register(netuid=netuid, hotkey=hotkey)
-                res = await client.submit_call(call, owner, shielded=False)
-                await _record(client, state, step.name, res, burn_tao=burn)
+                res = await _tracked(client, state, step.name, cfg.max_burn_per_reg_tao
+                                     + cfg.fee_tao, await client.block(),
+                                     lambda c=call: client.submit_call(c, owner, shielded=False),
+                                     burn_tao=burn)
                 res.raise_for_failure()
             elif step.name == "add_stake":
-                res = await client.execute(bt.AddStake(
-                    hotkey_ss58=owner.hotkeypub.ss58_address, netuid=netuid,
-                    amount_tao=cfg.stake_tao, slippage_protection=False), owner)
-                await _record(client, state, "add_stake", res, amount_tao=cfg.stake_tao)
+                intent = bt.AddStake(hotkey_ss58=owner.hotkeypub.ss58_address, netuid=netuid,
+                                     amount_tao=cfg.stake_tao, slippage_protection=False)
+                res = await _tracked(client, state, "add_stake", cfg.stake_tao + cfg.fee_tao,
+                                     await client.block(),
+                                     lambda i=intent: client.execute(i, owner),
+                                     amount_tao=cfg.stake_tao)
                 res.raise_for_failure()
         else:
             raise RuntimeError("deploy did not converge in 60 steps; see testnet.json")
@@ -493,7 +647,7 @@ async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dic
     (Path(WALLET_PATH) / "miner_kinds.json").write_text(json.dumps(miner_kinds(miner_ss58),
                                                                    indent=1))
     return {"netuid": netuid, "validator_hotkey": owner.hotkeypub.ss58_address,
-            "miner_hotkeys": miner_ss58, "spent_tao": round(spent_so_far(state), 9),
+            "miner_hotkeys": miner_ss58, "spent_tao": round(spent_so_far(state, end), 9),
             "balance_change_tao": round(end - start, 9),
             "balance_tao": end}
 

@@ -149,8 +149,9 @@ class _FakeClient:
     """Just enough of bt.Client for observe(): one owned, started subnet with everything
     registered."""
 
-    def __init__(self, cold, vhot, miners):
+    def __init__(self, cold, vhot, miners, *, stake_alpha=0.0, price=0.0003, balance=20.77):
         self.cold, self.vhot, self.miners = cold, vhot, miners
+        self.stake_alpha, self.price, self.balance = stake_alpha, price, balance
 
         class _Subnets:
             async def metagraph(_s, netuid, commitments=False):
@@ -161,9 +162,13 @@ class _FakeClient:
         self.subnets = _Subnets()
 
     async def read(self, name, **kw):
-        return {"balance": _Bal(20.77), "subnet_registration_cost": _Bal(1.0),
+        stake = type("Alpha", (), {"alpha": self.stake_alpha})()  # .tao raises on alpha
+        pos = type("Pos", (), {"hotkey": self.vhot, "netuid": 803, "stake": stake})()
+        return {"balance": _Bal(self.balance), "subnet_registration_cost": _Bal(1.0),
                 "netuids_for_hotkey": [803], "subnet_hyperparameters": {"burn_half_life": 1},
-                "burn": _Bal(0.0005)}[name]
+                "burn": _Bal(0.0005), "stake_for_coldkey": [pos] if self.stake_alpha else [],
+                "alpha_price": {"netuid": 803, "tao_per_alpha": self.price,
+                                "price_rao": int(self.price * 1e9)}}[name]
 
     async def query(self, item, args):
         return {"SubnetOwner": self.cold, "FirstEmissionBlockNumber": 8754236}[item.name]
@@ -180,6 +185,7 @@ async def test_observe_plans_the_stake_again_after_a_failed_stake(td):
     miners = {f"miner-{i}": f"5M{i}" for i in range(1, 10)}
     client = _FakeClient("5Cold", "5Val", miners)
     failed = {"netuid": 803, "extrinsics": [*DEPLOYED[:-1], _ext("add_stake", success=False)]}
+    # (a failed stake leaves no stake on chain: the fake client's coldkey stake is 0)
     obs = await td.observe(client, _Owner(), miners, failed)
     assert obs.netuid == 803 and obs.started and obs.registered == set(miners)
     assert names(td.plan_steps(obs, td.Config(), list(miners))) == ["add_stake"]
@@ -325,3 +331,166 @@ def test_testnet_miners_keep_the_default_validator_stake_bar(compose):
     m = _testnet_services(compose)["miners-testnet"]
     assert "QS_MIN_VALIDATOR_STAKE" not in env_of(m)
     assert env_of(m)["QS_NETUID"] == "${QS_TESTNET_NETUID:-803}"
+
+
+# ---- fix round 2: the cap cannot fail open (pending, baseline, adoption, chain stake) ------
+
+class _Owner:
+    class _K:
+        def __init__(self, a):
+            self.ss58_address = a
+
+    coldkeypub, hotkeypub = _K("5Cold"), _K("5Val")
+
+
+MINER_SS58 = {f"miner-{i}": f"5M{i}" for i in range(1, 10)}
+
+
+def test_a_pending_entry_counts_at_its_worst_case(td):
+    state = {"extrinsics": [*DEPLOYED[:-1]]}
+    before = td.spent_so_far(state)
+    p = td.add_pending(state, "add_stake", 0.202, valid_until=8754400)
+    assert p["status"] == "pending"
+    assert td.spent_so_far(state) == pytest.approx(before + 0.202)
+
+
+class _Res:
+    def __init__(self, success, extrinsic_id=None, fee=None):
+        self.success, self.extrinsic_id, self.fee = success, extrinsic_id, fee
+        self.block_hash = self.explorer_url = None
+        self.message = "" if success else "boom"
+
+
+class _InfoClient:
+    async def block_info(self, blk):
+        return type("I", (), {"extrinsics": [{"extrinsic_hash": "0xabc"}] * 8})()
+
+
+async def test_crash_between_submit_and_record_keeps_the_worst_case(td, tmp_path, monkeypatch):
+    """The extrinsic may have landed but the RPC call raised (or the process died): the pending
+    entry stays, so a re-run counts it at its worst case instead of nothing."""
+    monkeypatch.setattr(td, "WALLET_PATH", str(tmp_path))
+    state = {"extrinsics": []}
+
+    async def send():
+        raise ConnectionError("socket closed after submit")
+
+    with pytest.raises(ConnectionError):
+        await td._tracked(_InfoClient(), state, "add_stake", 0.202, 100, send, amount_tao=0.2)
+    saved = __import__("json").loads((tmp_path / "testnet.json").read_text())
+    assert [e["status"] for e in saved["extrinsics"]] == ["pending"]
+    assert td.spent_so_far(saved) == pytest.approx(0.202)
+
+
+async def test_tracked_settles_or_drops_the_pending_entry(td, tmp_path, monkeypatch):
+    monkeypatch.setattr(td, "WALLET_PATH", str(tmp_path))
+    state = {"extrinsics": []}
+
+    async def landed():
+        return _Res(True, "8754275-6", fee=_Bal(0.0008))
+
+    await td._tracked(_InfoClient(), state, "add_stake", 0.202, 100, landed, amount_tao=0.2)
+    assert td.spent_so_far(state) == pytest.approx(0.2008)
+
+    async def refused():  # never included (pool rejection): it cost nothing
+        return _Res(False)
+
+    await td._tracked(_InfoClient(), state, "register miner-1", 0.007, 100, refused)
+    assert td.spent_so_far(state) == pytest.approx(0.2008)
+
+    async def failed_on_chain():  # included but failed: the fee was paid
+        return _Res(False, "8754280-6", fee=_Bal(0.001))
+
+    await td._tracked(_InfoClient(), state, "register miner-1", 0.007, 100, failed_on_chain,
+                      burn_tao=0.005)
+    assert td.spent_so_far(state) == pytest.approx(0.2018)
+    assert not any(e.get("status") == "pending" for e in state["extrinsics"])
+
+
+def test_expired_pending_entries_resolve_from_the_chain(td):
+    cfg = td.Config()
+    obs = fresh(td, netuid=803, started=True, registered={"miner-1"}, staked=False,
+                burn=0.0005, burn_half_life=1)
+    obs.chain_stake_tao = 0.19
+    state = {"extrinsics": []}
+    td.add_pending(state, "add_stake", 0.202, valid_until=100)        # landed (chain shows it)
+    td.add_pending(state, "register miner-1", 0.007, valid_until=100)  # landed
+    td.add_pending(state, "register miner-2", 0.007, valid_until=100)  # never landed
+    td.add_pending(state, "register miner-3", 0.007, valid_until=500)  # may still land
+    td.resolve_pending(state, obs, head=200, cfg=cfg)
+    st = {e["step"]: e["status"] for e in state["extrinsics"]}
+    assert st == {"add_stake": "assumed", "register miner-1": "assumed",
+                  "register miner-3": "pending"}
+    assert td.spent_so_far(state) == pytest.approx(0.202 + 0.007 + 0.007)
+    assert td.unresolved_pending(state, head=200) == ["register miner-3"]
+
+
+def test_a_top_up_or_an_unrecorded_spend_against_the_baseline(td):
+    """spent = max(recorded + pending, baseline - balance): a top-up cannot lower it, and a spend
+    the state file never saw still counts."""
+    state = {"baseline_balance_tao": 22.0, "extrinsics": DEPLOYED}
+    recorded = td.spent_so_far(state)
+    assert td.spent_so_far(state, 22.77) == pytest.approx(recorded)       # top-up
+    assert td.spent_so_far(state, 120.0) == pytest.approx(recorded)       # large gift
+    assert td.spent_so_far({"baseline_balance_tao": 22.0, "extrinsics": []},
+                           20.77) == pytest.approx(1.23)                  # unrecorded
+    assert td.spent_so_far(state, 20.0) == pytest.approx(2.0)             # more left than recorded
+
+
+def test_baseline_is_recorded_once_and_never_overwritten(td):
+    state = {"extrinsics": DEPLOYED}
+    td.ensure_baseline(state, 20.771348)  # legacy file: reconstructed as balance + recorded
+    assert state["baseline_balance_tao"] == pytest.approx(20.771348 + td.spent_so_far(
+        {"extrinsics": DEPLOYED}))
+    first = state["baseline_balance_tao"]
+    td.ensure_baseline(state, 50.0)
+    assert state["baseline_balance_tao"] == first
+
+
+async def test_an_adopted_subnet_is_charged_and_never_registered_again(td):
+    """A subnet the coldkey owns with no recorded extrinsic (e.g. the process died before
+    _record): observe() finds it, its cost is charged as `adopted`, nothing is re-registered."""
+    cfg = td.Config()
+    client = _FakeClient("5Cold", "5Val", MINER_SS58, stake_alpha=700.0, price=0.0003)
+    state = {"extrinsics": []}
+    obs = await td.observe(client, _Owner(), MINER_SS58, state)
+    added = td.adopt_unrecorded(state, obs, cfg, list(MINER_SS58))
+    steps = {e["step"] for e in added}
+    assert {"register_subnet", "start_call", "add_stake"} <= steps
+    assert {f"register miner-{i}" for i in range(1, 10)} <= steps
+    assert all(e["status"] == "adopted" for e in added)
+    by = {e["step"]: e["est_tao"] for e in added}
+    assert by["register_subnet"] == pytest.approx(cfg.max_lock_tao + cfg.max_tip_tao + cfg.fee_tao)
+    assert by["add_stake"] == pytest.approx(cfg.stake_tao + cfg.fee_tao)
+    assert td.plan_steps(obs, cfg, list(MINER_SS58)) == []
+    assert td.adopt_unrecorded(state, obs, cfg, list(MINER_SS58)) == []  # idempotent
+
+
+async def test_staked_is_derived_from_the_chain_too(td):
+    cfg = td.Config()
+    no_record = {"netuid": 803, "extrinsics": [*DEPLOYED[:-1]]}
+    on_chain = await td.observe(_FakeClient("5Cold", "5Val", MINER_SS58, stake_alpha=684.0,
+                                            price=0.0003), _Owner(), MINER_SS58, no_record)
+    assert on_chain.chain_stake_tao == pytest.approx(684.0 * 0.0003)
+    assert td.plan_steps(on_chain, cfg, list(MINER_SS58)) == []
+    dust = await td.observe(_FakeClient("5Cold", "5Val", MINER_SS58, stake_alpha=10.0,
+                                        price=0.0003), _Owner(), MINER_SS58, no_record)
+    assert names(td.plan_steps(dust, cfg, list(MINER_SS58))) == ["add_stake"]  # owner-cut dust
+
+
+async def test_the_real_testnet_json_migrates_without_re_registering(td):
+    """testnet.json as the 2026-12-27 deploy wrote it (no status fields, baseline 22.0): it still
+    reports ~1.23 TAO spent, adopts nothing and plans nothing."""
+    cfg = td.Config()
+    legacy = {"baseline_balance_tao": 22.0, "netuid": 803, "network": "test",
+              "extrinsics": [dict(e) for e in DEPLOYED]}
+    client = _FakeClient("5Cold", "5Val", MINER_SS58, stake_alpha=684.0, price=0.0003,
+                         balance=20.770121)
+    obs = await td.observe(client, _Owner(), MINER_SS58, legacy)
+    td.resolve_pending(legacy, obs, head=8755000, cfg=cfg)
+    assert td.adopt_unrecorded(legacy, obs, cfg, list(MINER_SS58)) == []
+    td.ensure_baseline(legacy, obs.balance)
+    assert legacy["baseline_balance_tao"] == 22.0
+    assert td.spent_so_far(legacy, obs.balance) == pytest.approx(1.230700669, abs=1e-6)
+    assert td.plan_steps(obs, cfg, list(MINER_SS58)) == []
+    assert obs.netuid == 803  # found from testnet.json: no register_subnet step

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Literal
-from urllib.parse import urlparse
+from typing import Annotated, Literal
+from urllib.parse import urlparse, urlsplit
 
-from pydantic import AliasChoices, Field, model_validator
+from pydantic import AliasChoices, BeforeValidator, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Role = Literal["validator", "miner"]
@@ -38,6 +38,13 @@ class ConfigError(RuntimeError):
 
 def _env(name: str) -> AliasChoices:
     return AliasChoices(name)
+
+
+def _empty_is_false(value):
+    """An empty env value (`QS_ALLOW_PRIVATE_AXONS=` copied from .env.example) means off."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return False
+    return value
 
 
 class Settings(BaseSettings):
@@ -83,7 +90,8 @@ class Settings(BaseSettings):
     axon_allow: str = Field("", validation_alias=_env("QS_AXON_ALLOW"))
     # validator: dial private axons too. Explicit opt-in for the private local chain only (its RPC
     # is loopback-only); refused on test and finney (and their public endpoints).
-    allow_private_axons: bool = Field(False, validation_alias=_env("QS_ALLOW_PRIVATE_AXONS"))
+    allow_private_axons: Annotated[bool, BeforeValidator(_empty_is_false)] = Field(
+        False, validation_alias=_env("QS_ALLOW_PRIVATE_AXONS"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
     # miners: callers need validator_permit and at least this much stake (alpha)
@@ -122,9 +130,10 @@ class Settings(BaseSettings):
         from .axon_policy import parse_allow
 
         parse_allow(self.axon_allow)  # refuse a malformed allowlist at start-up
-        if self.allow_private_axons and _is_public_network(self.network):
-            raise ValueError("QS_ALLOW_PRIVATE_AXONS is for the private local chain only; it is "
-                             f"refused on {self.network!r} (use QS_AXON_ALLOW for own miners)")
+        if self.allow_private_axons and not is_local_chain_endpoint(self.network):
+            raise ValueError("QS_ALLOW_PRIVATE_AXONS is for the private local chain only "
+                             "(ws://chain:9944, or ws:// on loopback); it is refused on "
+                             f"{self.network!r} (use QS_AXON_ALLOW for own miners)")
         return self
 
     @property
@@ -137,15 +146,24 @@ class Settings(BaseSettings):
         return math.floor(self.round_spend_cap_usd / self.set_spend_cap_usd + 1e-9)
 
 
-_PUBLIC_NETWORKS = {"test", "finney", "archive"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-def _is_public_network(network: str) -> bool:
-    """test / finney by name, or any opentensor.ai endpoint (the public testnet and mainnet)."""
-    if network.strip().lower() in _PUBLIC_NETWORKS:
+def is_local_chain_endpoint(network: str) -> bool:
+    """Allowlist, not a denylist: only the compose chain service `ws://chain:9944`, a plain ws://
+    endpoint on loopback (any port), or the SDK name `local` (ws://127.0.0.1:9944). Everything else,
+    including test / finney, any other host, a scheme-less host:port or a trailing-dot host, is not
+    the private local chain."""
+    if network == "local":
         return True
-    host = (urlparse(network.strip()).hostname or "").lower()
-    return host == "opentensor.ai" or host.endswith(".opentensor.ai")
+    try:
+        u = urlsplit(network)
+        host, port = u.hostname, u.port
+    except ValueError:
+        return False
+    if u.scheme != "ws" or u.username or u.password or u.path not in ("", "/") or u.query:
+        return False
+    return (host == "chain" and port == 9944) or host in _LOOPBACK_HOSTS
 
 
 def _example_values() -> set[str]:

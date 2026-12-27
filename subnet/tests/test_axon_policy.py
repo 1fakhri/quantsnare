@@ -82,11 +82,34 @@ def test_a_local_looking_endpoint_alone_never_allows_private_axons(network):
     assert policy.allows("8.8.8.8", 8091)
 
 
-@pytest.mark.parametrize("network", ["test", "finney", "Test", "wss://test.finney.opentensor.ai:443",
-                                     "wss://entrypoint-finney.opentensor.ai:443"])
+@pytest.mark.parametrize("network", [
+    "test", "finney", "Test", "archive", "wss://test.finney.opentensor.ai:443",
+    "wss://entrypoint-finney.opentensor.ai:443", "wss://lite.sub.latent.to:443",
+    "test.chain.opentensor.ai:443", "chain:9944", "ws://chain.:9944", "ws://chain:9945",
+    "wss://chain:9944", "ws://10.0.0.5:9944", "ws://127.0.0.1.attacker.example:9944",
+    "ws://user:pw@chain:9944", "ws://localhost.:9944", "",
+])
 def test_private_axon_flag_is_refused_on_public_networks(network):
+    """Re-review: an allowlist of the local endpoints, not a denylist of public ones."""
     with pytest.raises(ValueError, match="QS_ALLOW_PRIVATE_AXONS"):
         Settings(network=network, allow_private_axons=True)
+
+
+@pytest.mark.parametrize("network", ["ws://chain:9944", "ws://127.0.0.1:9944", "ws://localhost:9945",
+                                     "ws://[::1]:9944", "local"])
+def test_private_axon_flag_is_accepted_on_the_local_chain(network):
+    assert Settings(network=network, allow_private_axons=True).allow_private_axons is True
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_empty_private_axon_flag_is_off_and_starts_on_testnet(monkeypatch, value):
+    """Re-review: `.env.example` shipped `QS_ALLOW_PRIVATE_AXONS=`; an empty value is false, so a
+    copied .env never crashes validator-testnet."""
+    monkeypatch.setenv("QS_NETWORK", "test")
+    monkeypatch.setenv("QS_ALLOW_PRIVATE_AXONS", value)
+    settings = Settings()
+    assert settings.allow_private_axons is False
+    assert not AxonPolicy.for_settings(settings).allows("10.0.0.1", 8091)
 
 
 def test_private_axon_flag_reads_from_the_environment(monkeypatch):
