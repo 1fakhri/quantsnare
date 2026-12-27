@@ -44,8 +44,8 @@ export type HeroFigures = { entry: RevealedEntry & { headline: Headline }; fallb
  * The latest revealed round with a valid headline. A newer revealed round with `headline: null`
  * (no_valid_verdicts) is never shown as 0%: the hero falls back and names it in `fallbackFrom`.
  */
-export function heroFigures(index: PublicIndex): HeroFigures | null {
-  const revealed = revealedEntries(index);
+export function heroFigures(index: PublicIndex, ids: ReadonlySet<number>): HeroFigures | null {
+  const revealed = revealedEntries(index).filter((r) => ids.has(r.id));
   const valid = revealed.find((r): r is RevealedEntry & { headline: Headline } => !!r.headline);
   if (!valid) return null;
   const newest = revealed[0];
@@ -66,9 +66,12 @@ export type Pooled = {
   plants: number;
 };
 
-/** caught = Σ(caught·n_plants)/Σn_plants; false = Σ(false·n_controls)/Σn_controls, valid rounds only. */
-export function pooledHeadline(index: PublicIndex): Pooled | null {
-  const valid = revealedEntries(index).flatMap((r) => (r.headline ? [r.headline] : []));
+/**
+ * caught = Σ(caught·n_plants)/Σn_plants; false = Σ(false·n_controls)/Σn_controls, over the valid
+ * rounds among `ids` (lib/scope.ts decides which chain's).
+ */
+export function pooledHeadline(index: PublicIndex, ids: ReadonlySet<number>): Pooled | null {
+  const valid = revealedEntries(index).flatMap((r) => (r.headline && ids.has(r.id) ? [r.headline] : []));
   if (!valid.length) return null;
   let caught = 0, plants = 0, accused = 0, controls = 0, caughtN = 0;
   for (const h of valid) {
@@ -369,12 +372,12 @@ export function closestCall(rows: VerdictRow[]): { slug: string; p: number; stat
 
 export type IncentiveShares = { roundId: number; rows: { kind: string; label: string; share: number }[] };
 
-/** Each kind's share of the last recorded round's incentive (lagged one round); null if all zero. */
-export function incentiveShares(index: PublicIndex): IncentiveShares | null {
-  const entries = Object.entries(index.incentive);
-  const ids = entries.flatMap(([, pts]) => pts.map((p) => p.round_id));
-  if (!ids.length) return null;
-  const roundId = Math.max(...ids);
+/** Each kind's share of the incentive at the last recorded round among `ids` (lagged one round); null if all zero. */
+export function incentiveShares(index: PublicIndex, ids: ReadonlySet<number>): IncentiveShares | null {
+  const entries = Object.entries(index.incentive).map(([kind, pts]) => [kind, pts.filter((p) => ids.has(p.round_id))] as const);
+  const recorded = entries.flatMap(([, pts]) => pts.map((p) => p.round_id));
+  if (!recorded.length) return null;
+  const roundId = Math.max(...recorded);
   const values = entries
     .map(([kind, pts]) => ({ kind, value: pts.find((p) => p.round_id === roundId)?.value ?? 0 }))
     .sort((a, b) => kindRank(a.kind) - kindRank(b.kind) || a.kind.localeCompare(b.kind));

@@ -445,14 +445,15 @@ describe("getMinersView (the /miners page: series + a 10-round lookback)", () =>
   }
   const roundReads = () => urls().filter((u) => u.startsWith("rounds/"));
 
-  it("reads index.json once, the newest 10 revealed round documents, and any older round the series plots", async () => {
+  it("reads index.json once and every listed revealed round; the table takes the newest 10", async () => {
     expect(MINERS_LOOKBACK_ROUNDS).toBe(10);
     serve(history(15, [{ id: 17, status: "sealed", started_at: "2026-12-11T09:13:31Z" }, { id: 16, status: "failed", started_at: "x" }]));
     const view = await getMinersView();
     expect(urls().filter((u) => u === "index.json")).toHaveLength(1);
-    // round 1 is outside the lookback but on the chart: read for its chain only, not for the table
-    expect(roundReads()).toEqual([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 1].map((id) => `rounds/${id}.json`));
-    expect(Object.keys(view.chains).map(Number)).toEqual([1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    // only a document says which chain a round ran on; sealed and failed entries are never read
+    const all = Array.from({ length: 15 }, (_, i) => 15 - i);
+    expect(roundReads()).toEqual(all.map((id) => `rounds/${id}.json`));
+    expect(Object.keys(view.chains)).toHaveLength(15);
     expect(view.chains[1]).toEqual({ network: roundFixture.network, netuid: roundFixture.netuid });
     expect(view.rounds.map((r) => r.id)).toEqual([15, 14, 13, 12, 11, 10, 9, 8, 7, 6]);
     expect(view.series.map((s) => s.kind)).toEqual(["reference", "always_clean", "copier", "sybil", "lookup"]);
@@ -470,9 +471,23 @@ describe("getMinersView (the /miners page: series + a 10-round lookback)", () =>
     expect(view.rounds.map((r) => r.id)).toEqual([3, 1]);
   });
 
+  it("a round that fails to load is left out and logged, not fatal", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    serve(history(3));
+    const real = fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith("rounds/1.json")) throw new TypeError("down");
+      return real(url, init);
+    }));
+    const view = await getMinersView();
+    expect(view.rounds.map((r) => r.id)).toEqual([3, 2]);
+    expect(view.chains[1]).toBeUndefined();
+    expect(warn.mock.calls.join(" ")).toContain("round 1 left out");
+  });
+
   it("no index: nothing else is read", async () => {
     serve({});
-    expect(await getMinersView()).toEqual({ index: null, series: [], rounds: [], chains: {} });
+    expect(await getMinersView()).toEqual({ index: null, series: [], rounds: [], chains: {}, scope: null });
     expect(urls()).toEqual(["index.json"]);
   });
 });

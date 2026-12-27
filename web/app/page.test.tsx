@@ -126,7 +126,7 @@ describe("Home: every state (dev fixtures)", () => {
     const { container } = await renderState("revealed");
     expect(screen.queryByText("LOCAL CHAIN")).toBeNull();
     expect(container.textContent).toContain("testnet netuid");
-    expect(screen.getByTestId("hero-pooled").textContent).toMatch(/^Over 3 rounds: \d+\/\d+ caught at/);
+    expect(screen.getByTestId("hero-pooled").textContent).toMatch(/^Over 3 testnet rounds: \d+\/\d+ caught at/);
     expect(container.textContent).toContain('"darkbloom/fp4"');
     // a non-empty list: Copy is the one primary, Verify a ghost
     expect(screen.getByRole("button", { name: "Copy OpenRouter ignore list" }).className).toContain("bg-accent");
@@ -259,5 +259,51 @@ describe("error and loading boundaries", () => {
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Which endpoints are really serving Qwen3.8-27B?");
     expect(container.querySelectorAll("[data-skeleton='tile']")).toHaveLength(20);
     expect(container.querySelectorAll("[data-skeleton='row']").length).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe("Home: figures count the current chain's rounds only", () => {
+  const ids = [4, 3, 2, 1];
+  const headline = { caught_pct: 90, false_accusation_pct: 0, n_plants: 10, n_controls: 4 };
+  const serveRounds = (network: string, netuid: number, chainOf: (id: number) => [string, number]) =>
+    serve({
+      "index.json": {
+        ...indexFixture,
+        status: "running",
+        network,
+        netuid,
+        rounds: ids.map((id) => ({ ...indexFixture.rounds[0], id, headline })),
+      },
+      ...Object.fromEntries(
+        ids.map((id) => {
+          const [n, uid] = chainOf(id);
+          return [`rounds/${id}.json`, { ...roundFixture, id, network: n, netuid: uid, plan: { ...roundFixture.plan, round_id: id } }];
+        }),
+      ),
+    });
+  const renderLive = async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    return renderHome();
+  };
+
+  it("mixed: testnet pooled, local history on a second line", async () => {
+    serveRounds("test", 803, (id) => (id < 4 ? ["ws://chain:9944", 2] : ["test", 803]));
+    await renderLive();
+    expect(screen.getByTestId("hero-pooled").textContent).toMatch(/^Over 1 testnet round: 9\/10 caught/);
+    expect(screen.getByTestId("hero-history").textContent).toMatch(/^Plus 3 scored local-chain rounds: 27\/30 caught/);
+  });
+
+  it("testnet only: one pooled line, no history", async () => {
+    serveRounds("test", 803, () => ["test", 803]);
+    await renderLive();
+    expect(screen.getByTestId("hero-pooled").textContent).toMatch(/^Over 4 testnet rounds: 36\/40 caught/);
+    expect(screen.queryByTestId("hero-history")).toBeNull();
+  });
+
+  it("local only: called local-chain rounds, no history line", async () => {
+    serveRounds("ws://chain:9944", 2, () => ["ws://chain:9944", 2]);
+    await renderLive();
+    expect(screen.getByTestId("hero-pooled").textContent).toMatch(/^Over 4 local-chain rounds: 36\/40 caught/);
+    expect(screen.queryByTestId("hero-history")).toBeNull();
   });
 });

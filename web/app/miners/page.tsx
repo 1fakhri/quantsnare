@@ -8,7 +8,8 @@ import { SiteFooter } from "@/components/SiteFooter";
 import { LocalChainBadge, SiteHeader } from "@/components/SiteHeader";
 import { controlClass } from "@/components/styles";
 import { feedSourceFor } from "@/lib/devFixtures";
-import { chartNotice, incentiveHeadline, lastWeightSetRound, minerStats, sybilRule } from "@/lib/miners";
+import { chartNotice, incentiveHeadline, lastWeightSetRound, minerStats, seriesOn, sybilRule } from "@/lib/miners";
+import { chainAdjective, roundRange } from "@/lib/scope";
 import { REPO_PUBLIC, RUN_A_MINER_URL } from "@/lib/repo";
 import { networkLabel } from "@/lib/round";
 import { isLocalNetwork } from "@/lib/status";
@@ -28,15 +29,20 @@ const DEFAULT_MODEL = "qwen/qwen3.8-27b";
 export default async function MinersPage({ searchParams }: PageProps<"/miners">) {
   // dev-only ?fixture=; in production searchParams is never read, so the route stays static
   const { feed, fixture } = await feedSourceFor(searchParams);
-  const { index, series, rounds, chains } = await feed.getMinersView();
+  const { index, series, rounds, chains, scope } = await feed.getMinersView();
   const nowMs = Date.now();
   const local = !!index && (index.status === "local_chain" || isLocalNetwork(index.network));
   const stats = minerStats(rounds);
   // incentive is read one round late: name the table's "Last weight set" round when it is newer
   const weightRound = lastWeightSetRound(stats);
-  const headline = incentiveHeadline(series, weightRound);
+  // sentences speak for the current chain only; the chart keeps the history, marked
+  const own = scope ? seriesOn(series, scope.current) : [];
+  const chain = scope?.chain ?? "";
+  const headline = incentiveHeadline(own, weightRound);
   // M7: with < 2 rounds or every value 0 a notice replaces the plot and the table leads
-  const notice = chartNotice(series, weightRound);
+  const notice = chartNotice(series, weightRound) && {
+    text: chartNotice(own, weightRound)?.text ?? `No incentive from ${chainAdjective(chain)} rounds is recorded yet.`,
+  };
   const model = rounds[0]?.plan.model ?? DEFAULT_MODEL;
   const latestId = rounds[0]?.id ?? null;
   const validator = rounds[0]?.validator_ss58 ?? null;
@@ -45,9 +51,15 @@ export default async function MinersPage({ searchParams }: PageProps<"/miners">)
     <Section
       id="miners"
       title="Miners"
-      lede="Every hotkey over the newest revealed rounds. Plant accuracy is the share of planted faults it flagged (P ≥ 0.6); false accusations, the share of known-clean controls it flagged. A missing answer counts as not flagged; a round that didn't probe a miner counts nowhere for it."
+      lede={`Every hotkey over the newest revealed ${chainAdjective(chain)} rounds. Plant accuracy is the share of planted faults it flagged (P ≥ 0.6); false accusations, the share of known-clean controls it flagged. A missing answer counts as not flagged; a round that didn't probe a miner counts nowhere for it.`}
     >
-      <MinerTable stats={stats} rounds={rounds.length} />
+      <MinerTable stats={stats} rounds={rounds.length} chain={chain} />
+      {scope && scope.local.length > 0 && (
+        <p data-testid="local-rounds-note" className="mt-3 text-meta text-fg-3">
+          {roundRange(scope.local, scope.current)} ran on a local chain and {scope.local.length === 1 ? "is" : "are"} not
+          counted here.
+        </p>
+      )}
     </Section>
   );
 
@@ -128,7 +140,7 @@ export default async function MinersPage({ searchParams }: PageProps<"/miners">)
           <>
             {minersSection}
             <Section id="chart" title="Incentive by round" lede="Each miner kind's on-chain incentive, set by the validator's weights. The chart starts once there is something to draw.">
-              <IncentiveNotice text={notice.text} series={series} />
+              <IncentiveNotice text={notice.text} series={own} />
             </Section>
           </>
         ) : (

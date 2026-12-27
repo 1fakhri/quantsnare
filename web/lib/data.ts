@@ -55,11 +55,11 @@
  * sealed, failed, paused or out-of-window ids cost 0 round reads; non-integer ids 404 before any
  * read. So the page adds nothing beyond the lines above.
  *
- * Incentive page (Task 14, /miners, revalidate 300): the cached index.json (the incentive series
- * costs nothing more) plus the newest MINERS_LOOKBACK_ROUNDS = 10 revealed round documents for the
- * per-miner table, each cached 24 h. They are a subset of the "old rounds" line above (at most the
- * 50 indexed revealed rounds a day), so the page adds at most ~10 reads a day and nothing beyond
- * the total. Failed, sealed and paused entries are never read.
+ * History (getHistory: /, /judge and /miners): every revealed round the index lists (at most 50),
+ * each cached 24 h, because only a round's document says which chain it ran on. These are the "old
+ * rounds" line above, in one shared cache entry per round: the three pages together add at most 50
+ * reads a day. A cold cache reads them in parallel once. Failed, sealed and paused entries are never
+ * read. The /miners table uses the newest MINERS_LOOKBACK_ROUNDS = 10 of the current chain's.
  *
  * Buyer API (Task 15, GET /api/v1/verdicts, dynamic per request): index.json (registered_hotkeys)
  * and verdicts/latest.json through getApiView, both the shared "latest" data-cache entries above.
@@ -99,7 +99,8 @@ import {
 } from "./schema";
 import { knownTruthRows, type KnownTruthRow } from "./board";
 import { canonicalJson } from "./canonical";
-import { incentiveSeries } from "./miners";
+import { chartSeries, incentiveSeries } from "./miners";
+import { chainScope, sameChain, type ChainScope } from "./scope";
 import { isLocalNetwork } from "./status";
 
 export const LATEST_TAG = "latest";
@@ -237,13 +238,18 @@ export type KnownTruth =
   | { roundId: null; rows: []; scanned: number };
 export const KNOWN_TRUTH_MAX_ROUNDS = 5;
 
-/** The /miners page: the incentive series and the newest revealed rounds for the per-miner table. */
+/** Every revealed round the index lists whose document reads, newest first, and what counts. */
+export type History = { rounds: RevealedRound[]; chains: Record<number, RoundChain>; scope: ChainScope };
+
+/** The /miners page: the incentive series and the newest current-chain rounds for the per-miner table. */
 export type MinersView = {
   index: PublicIndex | null;
   series: Series[];
   rounds: RevealedRound[];
-  /** By round id, for the series' rounds whose document could be read. */
+  /** By round id, for the rounds whose document could be read. */
   chains: Record<number, RoundChain>;
+  /** null with no index. */
+  scope: ChainScope | null;
 };
 export const MINERS_LOOKBACK_ROUNDS = 10;
 
@@ -399,29 +405,42 @@ export function makeFeed(read: DocReader) {
   }
 
   /**
-   * The /miners page's data: one index read (the series comes with it) and the newest
-   * MINERS_LOOKBACK_ROUNDS revealed round documents, newest first. An unreadable one is skipped.
-   * The series reaches further back than the lookback, and only a round document says which chain
-   * it ran on, so older series rounds are read too (at most the 50 indexed, each cached 24 h).
+   * The index's revealed rounds (at most 50, each cached 24 h): only a round's own document says
+   * which chain it ran on. A round that fails to load is left out of every figure.
+   */
+  async function getHistory(index: PublicIndex): Promise<History> {
+    const ids = byIdDesc(index)
+      .filter((r) => r.status === "revealed")
+      .map((r) => r.id);
+    const looked = await Promise.all(
+      ids.map((id) =>
+        readRound(id, index).catch((err: unknown) => {
+          console.warn(`[data] round ${id} left out: ${(err as Error).message}`);
+          return null;
+        }),
+      ),
+    );
+    const rounds = looked.flatMap((l) => (l?.round ? [l.round] : []));
+    const chains: Record<number, RoundChain> = {};
+    for (const r of rounds) chains[r.id] = { network: r.network, netuid: r.netuid };
+    return { rounds, chains, scope: chainScope(index, chains) };
+  }
+
+  /**
+   * The /miners page's data: one index read (the series comes with it) and the history above. The
+   * table's rounds are the newest MINERS_LOOKBACK_ROUNDS on the current chain, newest first.
    */
   async function getMinersView(): Promise<MinersView> {
     const index = await getIndex();
-    if (!index) return { index: null, series: [], rounds: [], chains: {} };
-    const ids = byIdDesc(index)
-      .filter((r) => r.status === "revealed")
-      .slice(0, MINERS_LOOKBACK_ROUNDS)
-      .map((r) => r.id);
-    const looked = await Promise.all(ids.map((id) => readRound(id, index)));
-    const rounds = looked.flatMap((l) => (l.round ? [l.round] : []));
-    const series = incentiveSeries(index);
-    const older = [...new Set(series.flatMap((s) => s.points.map((p) => p.round_id)))].filter((id) => !ids.includes(id));
-    // these only feed the chart's chain marker: a failed read leaves that round's chain unsaid
-    const extra = await Promise.all(older.map((id) => readRound(id, index).catch(() => null)));
-    const chains: Record<number, RoundChain> = {};
-    for (const r of [...rounds, ...extra.flatMap((l) => (l?.round ? [l.round] : []))]) {
-      chains[r.id] = { network: r.network, netuid: r.netuid };
-    }
-    return { index, series, rounds, chains };
+    if (!index) return { index: null, series: [], rounds: [], chains: {}, scope: null };
+    const { rounds, chains, scope } = await getHistory(index);
+    return {
+      index,
+      series: chartSeries(incentiveSeries(index), index, chains),
+      rounds: rounds.filter((r) => scope.current.has(r.id)).slice(0, MINERS_LOOKBACK_ROUNDS),
+      chains,
+      scope,
+    };
   }
 
   /** A revealed round listed in `index`, or null (no read unless the index lists it as revealed). */
@@ -442,6 +461,8 @@ export function makeFeed(read: DocReader) {
     for (const entry of candidates) {
       const round =
         sb.latestRevealed?.id === entry.id ? sb.latestRevealed : (await readRound(entry.id, sb.index)).round;
+      // a local-chain round is never shown as the current subnet's finding
+      if (round && !sameChain(round, sb.index)) continue;
       scanned += 1;
       if (!round) continue;
       const rows = knownTruthRows(round);
@@ -461,7 +482,8 @@ export function makeFeed(read: DocReader) {
     getRoundView,
     getLatestRound,
     getIncentiveSeries,
-    getMinersView,
+    getHistory,
+  getMinersView,
     getRevealedRound,
     findKnownTruth,
     getApiView,
@@ -480,6 +502,7 @@ export const {
   getRoundView,
   getLatestRound,
   getIncentiveSeries,
+  getHistory,
   getMinersView,
   getRevealedRound,
   findKnownTruth,

@@ -70,7 +70,7 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     expect(order.indexOf("Miners")).toBeLessThan(order.indexOf("Incentive by round"));
     // per-miner table over the lookback; EMA and weight aren't in this older document: "—"
     const table = screen.getByRole("table", { name: /per-miner/i });
-    expect(within(table).getByText(/over 1 round/i)).toBeTruthy();
+    expect(within(table).getByText(/over 1 local-chain round/i)).toBeTruthy();
     const rows = within(table).getAllByRole("row").slice(1);
     // the 5 Sybil hotkeys share one grouped row (M6)
     expect(rows).toHaveLength(roundFixture.miners.length - 4);
@@ -151,7 +151,7 @@ describe("/miners: every state (dev fixtures)", () => {
     const order = [...container.querySelectorAll("main h2")].map((h) => h.textContent);
     expect(order.indexOf("Incentive by round")).toBeLessThan(order.indexOf("Miners"));
     const table = screen.getByRole("table", { name: /per-miner/i });
-    expect(within(table).getByText(/over 10 rounds/i)).toBeTruthy();
+    expect(within(table).getByText(/over 10 testnet rounds/i)).toBeTruthy();
     const first = within(table).getAllByRole("row")[1];
     expect(first.textContent).toMatch(/Reference detector/);
     expect(within(first).queryAllByText("—")).toHaveLength(0);
@@ -224,6 +224,7 @@ describe("/miners: loading and error boundaries", () => {
 });
 
 describe("/miners: rounds from two chains", () => {
+  const uidsShown = () => within(screen.getByRole("table", { name: /per-miner/i })).getAllByRole("row").length;
   const ids = Array.from({ length: 12 }, (_, i) => i + 1);
   const doc = (id: number, network: string, netuid: number) => ({
     ...roundFixture,
@@ -254,12 +255,33 @@ describe("/miners: rounds from two chains", () => {
     expect(mark.textContent).toContain("testnet (netuid 803) →");
     expect(mark.textContent).toContain("local chain");
     expect(urls()).toContain("rounds/1.json");
+    // the table, its caption and the note under it count testnet rounds only
+    expect(screen.getByRole("table", { name: /per-miner/i }).textContent).toContain("over 10 testnet rounds");
+    expect(screen.getByTestId("local-rounds-note").textContent).toBe("Rounds 1–2 ran on a local chain and are not counted here.");
   });
 
-  it("all on testnet: no marker", async () => {
+  it("mixed, mostly local (the live shape): each miner once, over the testnet rounds only", async () => {
+    serveRounds((id) => (id < 11 ? ["ws://chain:9944", 2] : ["test", 803]));
+    await renderMiners();
+    expect(screen.getByRole("table", { name: /per-miner/i }).textContent).toContain("over 2 testnet rounds");
+    expect(uidsShown()).toBe(roundFixture.miners.length - 4 + 1); // header + one row per miner, Sybils folded
+    expect(screen.getByTestId("local-rounds-note").textContent).toBe("Rounds 1–10 ran on a local chain and are not counted here.");
+    expect(screen.getByTestId("incentive-headline").textContent).toMatch(/^After round 12, /);
+  });
+
+  it("local only: counted as local-chain rounds, no note", async () => {
+    serve(LIVE);
+    await renderMiners();
+    expect(screen.getByRole("table", { name: /per-miner/i }).textContent).toContain("over 1 local-chain round");
+    expect(screen.queryByTestId("local-rounds-note")).toBeNull();
+  });
+
+  it("all on testnet: no marker, no note", async () => {
     serveRounds(() => ["test", 803]);
     const { container } = await renderMiners();
     expect(screen.getByRole("group", { name: /incentive by round chart/i })).toBeTruthy();
     expect(container.querySelector("[data-chain-switch]")).toBeNull();
+    expect(screen.queryByTestId("local-rounds-note")).toBeNull();
+    expect(screen.getByRole("table", { name: /per-miner/i }).textContent).toContain("over 10 testnet rounds");
   });
 });

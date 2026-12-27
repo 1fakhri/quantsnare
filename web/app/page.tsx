@@ -32,6 +32,7 @@ import {
 } from "@/lib/board";
 import { feedSourceFor } from "@/lib/devFixtures";
 import { drandRoundTimeMs } from "@/lib/drand";
+import type { ChainScope } from "@/lib/scope";
 import { formatP, modelDisplayName } from "@/lib/format";
 import type { RevealedRound, Scoreboard } from "@/lib/schema";
 import { FLAG_P, ignoreListSnippet, ignoreSlugs } from "@/lib/status";
@@ -54,7 +55,8 @@ export default async function Home({ searchParams }: PageProps<"/">) {
   const nowMs = Date.now();
   if (!sb) return <NoRoundsYet nowMs={nowMs} fixture={fixture !== null} />;
 
-  const hero = heroFigures(sb.index);
+  const { scope } = await feed.getHistory(sb.index);
+  const hero = heroFigures(sb.index, scope.current);
   const heroRound = hero
     ? hero.entry.id === sb.latestRevealed?.id
       ? sb.latestRevealed
@@ -77,6 +79,7 @@ export default async function Home({ searchParams }: PageProps<"/">) {
   return (
     <Board
       sb={sb}
+      scope={scope}
       nowMs={nowMs}
       fixture={fixture !== null}
       hero={
@@ -214,6 +217,8 @@ function NoRoundsYet({ nowMs, fixture }: { nowMs: number; fixture: boolean }) {
 type HeroProps = React.ComponentProps<typeof HeroNumber>;
 type BoardProps = {
   sb: Scoreboard;
+  /** Which rounds count as the current chain's (lib/scope.ts). */
+  scope: ChainScope;
   nowMs: number;
   /** Rendered from a dev fixture: the header says so. */
   fixture: boolean;
@@ -229,7 +234,7 @@ type BoardProps = {
   heroRevealedAtMs: number | null;
 };
 
-function Board({ sb, nowMs, fixture, hero, fallbackFrom, cost, buyerList, signedRound, offGrade, knownTruth, heroRevealedAtMs }: BoardProps) {
+function Board({ sb, scope, nowMs, fixture, hero, fallbackFrom, cost, buyerList, signedRound, offGrade, knownTruth, heroRevealedAtMs }: BoardProps) {
   const { index, latestRevealed, verdicts } = sb;
   const model = latestRevealed?.plan.model ?? verdicts?.payload.model ?? DEFAULT_MODEL;
   const clock = roundClock(sb, nowMs);
@@ -286,7 +291,9 @@ function Board({ sb, nowMs, fixture, hero, fallbackFrom, cost, buyerList, signed
               <HeroNumber
                 hero={hero}
                 cost={cost}
-                pooled={pooledHeadline(index)}
+                pooled={pooledHeadline(index, scope.current)}
+                chain={scope.chain}
+                history={pooledHeadline(index, new Set(scope.local))}
                 fallbackFrom={fallbackFrom}
                 buyerList={buyerList}
                 revealedAtMs={heroRevealedAtMs}
@@ -386,7 +393,7 @@ function Board({ sb, nowMs, fixture, hero, fallbackFrom, cost, buyerList, signed
           title="Incentive"
           lede="Who earns: each miner kind's share of the subnet's incentive. Honest detection should take the most; copying and always-clean should take nothing."
         >
-          <IncentivePreview shares={incentiveShares(index)} />
+          <IncentivePreview shares={incentiveShares(index, scope.current)} />
         </Section>
       </main>
       <SiteFooter netuid={index.netuid} validatorSs58={validator} updatedAt={index.updated_at} nowMs={nowMs} />

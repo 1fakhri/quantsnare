@@ -5,6 +5,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 import { shortKey } from "@/lib/format";
 import { incentivePct, lastWeightSetRound, minerRows, type MinerStat, type SybilSum } from "@/lib/miners";
+import { chainAdjective, roundsPhrase } from "@/lib/scope";
 import { KIND_LABEL } from "@/lib/status";
 import { CopyInline } from "./CopyInline";
 import { EmptyState } from "./EmptyState";
@@ -50,12 +51,12 @@ const weightTitle = (m: Pick<MinerStat, "weightRound">) =>
  * answer's score, so the summed row is what that one answer earns. Below md the table gives way
  * to compact cards (M17): hotkey + kind, three metrics, a "More" disclosure, one Sybil card.
  */
-export function MinerTable({ stats, rounds }: { stats: MinerStat[]; rounds: number }) {
+export function MinerTable({ stats, rounds, chain }: { stats: MinerStat[]; rounds: number; chain: string }) {
   const [open, setOpen] = useState(false);
   if (!stats.length) {
     return (
       <EmptyState
-        title="No revealed rounds yet"
+        title={chain ? `No ${chainAdjective(chain)} rounds revealed yet` : "No revealed rounds yet"}
         body="Per-miner results publish with each reveal: every hotkey's answers, its round score, EMA and weight."
       />
     );
@@ -63,7 +64,7 @@ export function MinerTable({ stats, rounds }: { stats: MinerStat[]; rounds: numb
   const rows = minerRows(stats);
   // the round most rows' weight comes from: named once, in the header
   const setRound = lastWeightSetRound(stats);
-  const caption = `Per-miner results · over ${rounds} round${rounds === 1 ? "" : "s"}`;
+  const caption = `Per-miner results · over ${roundsPhrase(rounds, chain)}`;
 
   return (
     <div className="overflow-hidden rounded-panel border border-line bg-surface-1">

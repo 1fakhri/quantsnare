@@ -38,7 +38,7 @@ const cells = (r: HTMLElement) => within(r).getAllByRole("cell");
 
 describe("MinerTable (md and up)", () => {
   it("'Last weight set' names its round; a row from an older set names its own; none reads —", () => {
-    render(<MinerTable stats={STATS} rounds={10} />);
+    render(<MinerTable chain="testnet" stats={STATS} rounds={10} />);
     const head = within(table()).getByRole("columnheader", { name: /last weight set/i });
     expect(head.textContent).toMatch(/Last weight set\s*round 19/);
     const [ref, cop, fresh] = bodyRows();
@@ -51,14 +51,14 @@ describe("MinerTable (md and up)", () => {
   });
 
   it("M10: one precision in the panel: every percentage has 1 decimal", () => {
-    render(<MinerTable stats={STATS} rounds={10} />);
+    render(<MinerTable chain="testnet" stats={STATS} rounds={10} />);
     const [ref] = bodyRows();
     expect(cells(ref).map((c) => c.textContent)).toContain("80.0%");
     expect(cells(ref).map((c) => c.textContent)).toContain("10.0%");
   });
 
   it("a row over fewer rounds than the window shows n/N beside its mean", () => {
-    render(<MinerTable stats={STATS} rounds={10} />);
+    render(<MinerTable chain="testnet" stats={STATS} rounds={10} />);
     const [ref, cop, fresh] = bodyRows();
     const mean = (r: HTMLElement) => cells(r).find((c) => c.hasAttribute("data-mean"))!;
     expect(within(mean(ref)).queryByTitle(/rounds/)).toBeNull();
@@ -67,7 +67,7 @@ describe("MinerTable (md and up)", () => {
   });
 
   it("unprobed rounds: n/N says why, and an unprobed newest round reads — (not probed), never 0.000", () => {
-    render(<MinerTable stats={[row({ rounds: 9, unprobed: 1, lastScore: null, lastRound: 20 })]} rounds={10} />);
+    render(<MinerTable chain="testnet" stats={[row({ rounds: 9, unprobed: 1, lastScore: null, lastRound: 20 })]} rounds={10} />);
     const [r] = bodyRows();
     expect(within(r).getByTitle("Mean over 9 of 10 rounds (1 not probed)").textContent).toBe("9/10");
     const last = cells(r).find((c) => c.hasAttribute("data-last"))!;
@@ -77,7 +77,7 @@ describe("MinerTable (md and up)", () => {
 
   it("M6: the Sybil hotkeys group under one expandable row with the summed score and weight", async () => {
     const user = userEvent.setup();
-    render(<MinerTable stats={WITH_SYBILS} rounds={10} />);
+    render(<MinerTable chain="testnet" stats={WITH_SYBILS} rounds={10} />);
     expect(bodyRows()).toHaveLength(3); // reference, Sybil ×5, external
     const group = bodyRows()[1];
     const toggle = within(group).getByRole("button", { name: /Sybil ×5/ });
@@ -94,7 +94,7 @@ describe("MinerTable (md and up)", () => {
 
 describe("MinerTable below md: compact cards (M17)", () => {
   it("a header (hotkey + kind), three metrics and a More disclosure; the Sybils share one card", () => {
-    render(<MinerTable stats={WITH_SYBILS} rounds={10} />);
+    render(<MinerTable chain="testnet" stats={WITH_SYBILS} rounds={10} />);
     const list = screen.getByRole("list", { name: /per-miner results/i });
     const cards = within(list).getAllByRole("listitem");
     expect(cards).toHaveLength(3);

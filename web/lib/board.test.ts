@@ -65,30 +65,31 @@ function board(over: Partial<Scoreboard> = {}): Scoreboard {
   };
 }
 
+/** Every round counts: the chain filter itself is lib/scope.test.ts. */
+const ALL: ReadonlySet<number> = new Set(Array.from({ length: 100 }, (_, i) => i));
+
 describe("hero numbers", () => {
   it("uses the latest revealed round with a valid headline", () => {
-    const hero = heroFigures(index([revealed(3, H(80, 25)), revealed(2, H(90, 0)), revealed(1, H(70, 0))]));
+    const hero = heroFigures(index([revealed(3, H(80, 25)), revealed(2, H(90, 0)), revealed(1, H(70, 0))]), ALL);
     expect(hero?.entry.id).toBe(3);
     expect(hero?.fallbackFrom).toBeNull();
   });
 
   it("a no_valid_verdicts round never shows as 0%: the hero falls back and says so", () => {
     const hero = heroFigures(
-      index([{ id: 5, status: "failed", started_at: "x" }, revealed(4, null), revealed(3, H(80, 25))]),
-    );
+      index([{ id: 5, status: "failed", started_at: "x" }, revealed(4, null), revealed(3, H(80, 25))]), ALL);
     expect(hero?.entry.id).toBe(3);
     expect(hero?.fallbackFrom).toBe(4);
   });
 
   it("is null before any valid headline", () => {
-    expect(heroFigures(index([revealed(1, null)]))).toBeNull();
-    expect(heroFigures(index([]))).toBeNull();
+    expect(heroFigures(index([revealed(1, null)]), ALL)).toBeNull();
+    expect(heroFigures(index([]), ALL)).toBeNull();
   });
 
   it("pools caught over plants and false accusations over controls, valid rounds only", () => {
     const pooled = pooledHeadline(
-      index([revealed(3, H(80, 25, 10, 4)), revealed(2, null), revealed(1, H(100, 0, 5, 2))]),
-    );
+      index([revealed(3, H(80, 25, 10, 4)), revealed(2, null), revealed(1, H(100, 0, 5, 2))]), ALL);
     // caught = (80*10 + 100*5) / 15 = 86.67; false = (25*4 + 0*2) / 6 = 16.67
     expect(pooled?.rounds).toBe(2);
     expect(pooled?.caughtPct).toBeCloseTo(86.6667, 3);
@@ -96,8 +97,8 @@ describe("hero numbers", () => {
   });
 
   it("pooled is null without valid rounds and guards zero denominators", () => {
-    expect(pooledHeadline(index([revealed(1, null)]))).toBeNull();
-    const p = pooledHeadline(index([revealed(1, H(0, 0, 0, 0))]));
+    expect(pooledHeadline(index([revealed(1, null)]), ALL)).toBeNull();
+    const p = pooledHeadline(index([revealed(1, H(0, 0, 0, 0))]), ALL);
     expect(p).toEqual({ caughtPct: 0, falseAccusationPct: 0, caught: 0, plants: 0, rounds: 1 });
   });
 
@@ -269,7 +270,7 @@ describe("tables", () => {
   });
 
   it("incentive shares: the last recorded round per kind; null when nothing is recorded", () => {
-    expect(incentiveShares(index([]))).toBeNull(); // the live index: all zeros
+    expect(incentiveShares(index([]), ALL)).toBeNull(); // the live index: all zeros
     const shares = incentiveShares(
       index([], {
         incentive: {
@@ -277,8 +278,7 @@ describe("tables", () => {
           reference: [{ round_id: 1, value: 0.5 }, { round_id: 2, value: 0.6 }],
           lookup: [{ round_id: 2, value: 0.1 }],
         },
-      }),
-    );
+      }), ALL);
     expect(shares?.roundId).toBe(2);
     expect(shares?.rows.map((r) => [r.kind, r.share.toFixed(3)])).toEqual([
       ["reference", "0.600"],
@@ -354,7 +354,7 @@ describe("UI gate 1 (pass A)", () => {
   });
 
   it("pooled headline also carries the pooled plant counts", () => {
-    const p = pooledHeadline(index([revealed(3, H(80, 25, 10, 4)), revealed(2, H(100, 0, 5, 2))]));
+    const p = pooledHeadline(index([revealed(3, H(80, 25, 10, 4)), revealed(2, H(100, 0, 5, 2))]), ALL);
     expect(p).toMatchObject({ caught: 13, plants: 15, rounds: 2 });
   });
 

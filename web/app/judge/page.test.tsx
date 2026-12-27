@@ -128,7 +128,8 @@ describe("/judge", () => {
     expect(copyValue("quantsnare CLI")).toMatch(/^QS_NETWORK='test' uvx /);
     expect(document.querySelector("[data-readonly-command]")).toBeNull();
     expect(document.body.textContent).not.toMatch(/staged|testnet deploy|LOCAL CHAIN/);
-    expect(document.body.textContent).toContain("Rounds 1 to 10 ran on a local chain");
+    // numbered from the documents: this data is all testnet, so no earlier-rounds limit
+    expect(screen.queryByText("Earlier rounds")).toBeNull();
   });
 
   it("testnet subnet, latest reveal still a local round: the subnet is live, that round's chain check is not", async () => {
@@ -140,6 +141,7 @@ describe("/judge", () => {
     const cli = screen.getByLabelText("quantsnare CLI (read-only)", { selector: "pre" });
     expect(cli.textContent).not.toContain("QS_NETWORK");
     expect(document.body.textContent).toContain("commitment on netuid 2 by");
+    expect(document.body.textContent).toContain("Round 1 ran on a local chain, before the subnet moved to testnet.");
   });
 
   it("zero revealed rounds: placeholders and an honest notice, no crash", async () => {

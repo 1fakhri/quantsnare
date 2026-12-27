@@ -31,6 +31,7 @@ import { explorerBlockUrl, explorerSubnetUrl, networkLabel, uvxVerifyCommand } f
 import type { Scoreboard } from "@/lib/schema";
 import { REPO_URL } from "@/lib/repo";
 import { TESTNET } from "@/lib/deployment";
+import { roundRange } from "@/lib/scope";
 import { isLocalNetwork } from "@/lib/status";
 
 const WORDS = ["no", "one", "two", "three", "four", "five"];
@@ -91,6 +92,8 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
   const { feed, fixture } = await feedSourceFor(searchParams);
   const sb = await feed.getScoreboard();
   const m = judgeModel(sb);
+  const scope = sb ? (await feed.getHistory(sb.index)).scope : null;
+  const limits = scope?.local.length ? [...KNOWN_LIMITS, earlierRounds(roundRange(scope.local, scope.current))] : KNOWN_LIMITS;
   const nowMs = Date.now();
   const n = m.roundId ?? 1;
   // before the first reveal the commands show a placeholder (never copyable); a bad value shows none
@@ -272,8 +275,8 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                 <>
                   Before probing, the validator commits sha256(plan) to the chain (channel 0
                   {m.round?.plan_commit_block != null ? `, block ${m.round.plan_commit_block}` : ""}). The commitment
-                  stored at that block must equal this hash; step 3&apos;s CLI reads it for you.
-                  {m.roundLocal ? ` ${LOCAL_ROUND_NOTE}` : ""}
+                  stored at that block must equal this hash
+                  {m.roundLocal ? `. ${LOCAL_ROUND_NOTE}` : "; step 3's CLI reads it for you."}
                 </>
               }
             >
@@ -297,7 +300,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                   reads the chain
                   {m.roundLocal
                     ? ". This round ran on a local chain that only the operator can reach, so use the curl + sha256 check."
-                    : " (it needs Linux, macOS or WSL). A public node prunes old state, so check a recent round: for an older one it prints UNVERIFIABLE, never MISMATCH."}
+                    : " (it needs Linux, macOS or WSL). A public node prunes old state, so check a recent round: for an older one it may print UNVERIFIABLE (never MISMATCH)."}
                   Documents are served from the site&apos;s cache of the validator&apos;s public store.
                 </>
               }
@@ -371,7 +374,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
             <p className="mt-3 max-w-[42ch] text-meta text-fg-2">What this build does not claim.</p>
           </div>
           <dl className="flex flex-col divide-y divide-line rounded-panel border border-line bg-surface-1 lg:col-span-8">
-            {KNOWN_LIMITS.map((l) => (
+            {limits.map((l) => (
               <div key={l.term} className="px-5 py-3.5">
                 <dt className="text-meta font-medium text-fg-1">{l.term}</dt>
                 <dd className="mt-1 text-meta text-fg-2">{l.body}</dd>
@@ -415,11 +418,13 @@ const KNOWN_LIMITS: { term: string; body: string }[] = [
     term: "Demo miners",
     body: "All 9 demo miners run on one host, at a private address only that host's validator can reach. They are a demo cast, not independent operators.",
   },
-  {
-    term: "Earlier rounds",
-    body: "Rounds 1 to 10 ran on a local chain, before the subnet moved to testnet. Their documents are still checkable with curl + sha256, but not against a public chain.",
-  },
 ];
+
+/** Shown only when the index still lists local-chain rounds, numbered from their documents. */
+const earlierRounds = (range: string) => ({
+  term: "Earlier rounds",
+  body: `${range} ran on a local chain, before the subnet moved to testnet. While the 50-round index lists them they can be checked with curl + sha256, but not against a public chain.`,
+});
 
 /* ------------------------------------------------------------------ pieces */
 

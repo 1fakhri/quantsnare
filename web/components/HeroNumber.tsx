@@ -1,5 +1,6 @@
 import type { Pooled } from "@/lib/board";
 import { pct, usd, usdCompact } from "@/lib/format";
+import { chainAdjective, roundsPhrase } from "@/lib/scope";
 import { CountUp } from "./CountUp";
 
 type HeroNumberProps = {
@@ -16,8 +17,11 @@ type HeroNumberProps = {
   } | null;
   /** That round's API cost over its real-provider verdicts. */
   cost: { perVerdict: number; usd: number; verdicts: number; targetsUnavailable: number } | null;
-  /** Every revealed round with a valid headline, weighted by plants / controls. */
+  /** The current chain's rounds with a valid headline, weighted by plants / controls. */
   pooled: Pooled | null;
+  /** The current chain in words, and the same figures for the local-chain rounds that don't count. */
+  chain: string;
+  history?: Pooled | null;
   /** A newer revealed round that opened no valid verdicts (the hero fell back from it). */
   fallbackFrom: number | null;
   /** What the signed buyer list holds (its round, the flagged slugs, real providers checked). */
@@ -34,7 +38,7 @@ const unavailable = (n: number) => (n > 0 ? ` (${n} unavailable)` : "");
  * pooled figure on its own lead-size line, and what this round's buyer list actually contains, so the
  * test-harness number is never read as the buyer output.
  */
-export function HeroNumber({ hero, cost, pooled, fallbackFrom, buyerList, revealedAtMs = null }: HeroNumberProps) {
+export function HeroNumber({ hero, cost, pooled, chain, history = null, fallbackFrom, buyerList, revealedAtMs = null }: HeroNumberProps) {
   if (!hero) {
     return (
       <div>
@@ -43,9 +47,10 @@ export function HeroNumber({ hero, cost, pooled, fallbackFrom, buyerList, reveal
           <span className="sr-only">No headline yet</span>
         </p>
         <p className="mt-4 text-lead text-fg-2">
-          No round has produced valid verdicts yet
+          No {history ? `${chainAdjective(chain)} round` : "round"} has produced valid verdicts yet
           {fallbackFrom !== null ? `: round ${fallbackFrom} opened none.` : "."}
         </p>
+        {history && <HistoryLine history={history} lead="On a local chain before that" />}
       </div>
     );
   }
@@ -78,9 +83,9 @@ export function HeroNumber({ hero, cost, pooled, fallbackFrom, buyerList, reveal
           </>
         )}
       </p>
-      {pooled && pooled.rounds > 1 && (
+      {pooled && (pooled.rounds > 1 || history) && (
         <p data-testid="hero-pooled" className="mt-1 text-pretty text-lead text-fg-2">
-          Over {pooled.rounds} rounds:{" "}
+          Over {roundsPhrase(pooled.rounds, chain)}:{" "}
           <span className="font-mono tabular-nums text-fg-1">
             {pooled.caught}/{pooled.plants}
           </span>{" "}
@@ -88,6 +93,7 @@ export function HeroNumber({ hero, cost, pooled, fallbackFrom, buyerList, reveal
           accusations.
         </p>
       )}
+      {history && <HistoryLine history={history} lead={pooled ? "Plus" : "Earlier"} />}
       <p className="mt-3 font-mono text-label text-fg-3">
         {hero.nPlants} planted faults · {hero.nControls} known-clean controls{unavailable(hero.controlsUnavailable)}
       </p>
@@ -108,6 +114,19 @@ export function HeroNumber({ hero, cost, pooled, fallbackFrom, buyerList, reveal
         </p>
       )}
     </div>
+  );
+}
+
+/** The local-chain history, secondary to the current chain's figure and never pooled with it. */
+function HistoryLine({ history, lead }: { history: Pooled; lead: string }) {
+  return (
+    <p data-testid="hero-history" className="mt-1 text-pretty text-meta text-fg-3">
+      {lead} {roundsPhrase(history.rounds, "local chain", "scored")}:{" "}
+      <span className="font-mono tabular-nums">
+        {history.caught}/{history.plants}
+      </span>{" "}
+      caught at <span className="font-mono tabular-nums">{pct(history.falseAccusationPct)}</span> false accusations.
+    </p>
   );
 }
 

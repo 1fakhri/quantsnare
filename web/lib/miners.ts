@@ -4,6 +4,7 @@
  * per-miner table over the lookback, and the y-axis ticks.
  */
 import { networkLabel } from "./round";
+import { sameChain } from "./scope";
 import type { PublicIndex, RevealedRound, RoundChain, Series } from "./schema";
 import { FLAG_P, KIND_LABEL, KIND_ORDER } from "./status";
 
@@ -84,6 +85,28 @@ export function chainSwitch(rounds: number[], chains: Record<number, RoundChain>
     from = to;
   }
   return null;
+}
+
+/**
+ * The series as charted. A point with no readable document is dropped when it could sit on the wrong
+ * side of a switch unmarked: older than the index window, or between two chains' known rounds.
+ */
+export function chartSeries(series: Series[], index: PublicIndex, chains: Record<number, RoundChain>): Series[] {
+  const oldest = index.rounds.length ? Math.min(...index.rounds.map((r) => r.id)) : 0;
+  const known = Object.keys(chains).map(Number).sort((a, b) => a - b);
+  const keep = (id: number) => {
+    if (chains[id]) return true;
+    if (id < oldest) return false;
+    const before = known.findLast((k) => k < id);
+    const after = known.find((k) => k > id);
+    return before === undefined || after === undefined || sameChain(chains[before], chains[after]);
+  };
+  return series.map((s) => ({ kind: s.kind, points: s.points.filter((p) => keep(p.round_id)) })).filter((s) => s.points.length);
+}
+
+/** Only the points of the given rounds (the current chain's): what sentences and bars are computed from. */
+export function seriesOn(series: Series[], ids: ReadonlySet<number>): Series[] {
+  return series.map((s) => ({ kind: s.kind, points: s.points.filter((p) => ids.has(p.round_id)) })).filter((s) => s.points.length);
 }
 
 /* ------------------------------------------------------------------ headline */

@@ -103,7 +103,7 @@ test.describe("/miners", () => {
 
     // per-miner table over 10 rounds
     const miners = page.getByRole("table", { name: /per-miner/i });
-    await expect(miners).toContainText("over 10 rounds");
+    await expect(miners).toContainText("over 10 testnet rounds");
     await miners.scrollIntoViewIfNeeded();
     // M6: the 5 Sybil hotkeys are one summed row, expandable
     const group = miners.getByRole("button", { name: /5 hotkeys/ });
