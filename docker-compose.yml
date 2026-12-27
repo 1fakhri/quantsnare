@@ -43,6 +43,10 @@ services:
   dev:
     <<: *subnet
     profiles: ["dev"]
+    volumes:
+      - ./subnet:/app/subnet
+      - ./.wallets:/root/.bittensor/wallets
+      - ./docker-compose.yml:/app/docker-compose.yml:ro  # tests check the testnet profile
     environment:
       QS_NETWORK: ws://chain:9944
     depends_on: [chain]
@@ -88,8 +92,86 @@ services:
     command: ["uv", "run", "--no-sync", "quantsnare", "miners"]
     depends_on: [chain]
 
+  # ---- Bittensor testnet (RUNBOOK.md §8) ---------------------------------------------------
+  # The qs-owner coldkey (it pays the commitments) is mounted read-only from ht/.secrets, into
+  # the deploy tool and the validator only. Hotkeys and state live in .wallets/testnet:
+  # qs-owner/hotkeys/validator comes with the coldkey; qs-tn-miners holds the 9 miner hotkeys
+  # (no coldkey file). The demo miners all run on this one host and advertise a fixed address on
+  # the qs-testnet bridge network (172.29.16.10:8091-8099): only this host's validator can reach
+  # them. Run the deploy tool first:
+  #   docker compose run --rm -T testnet-deploy uv run python scripts/testnet_deploy.py --dry-run
+  #   docker compose --profile testnet up -d --build miners-testnet   # then wait >= 2 min
+  #   docker compose --profile testnet up -d validator-testnet
+  testnet-deploy:
+    <<: *subnet
+    profiles: ["testnet-deploy"]
+    volumes:
+      - ./subnet:/app/subnet
+      - ./.wallets/testnet:/root/.bittensor/wallets
+      - ${QS_TESTNET_COLDKEY_DIR:-../../.secrets/bittensor-wallets/qs-owner}:/root/.bittensor/wallets/qs-owner:ro
+    environment:
+      - QS_NETWORK=test
+    networks: [qs-testnet]
+    command: ["uv", "run", "python", "scripts/testnet_deploy.py", "--dry-run"]
+
+  validator-testnet:
+    <<: *subnet
+    profiles: ["testnet"]
+    env_file: [{ path: ./.env, required: false }]
+    volumes:
+      - ./subnet:/app/subnet
+      - ./.wallets/testnet:/root/.bittensor/wallets
+      - ${QS_TESTNET_COLDKEY_DIR:-../../.secrets/bittensor-wallets/qs-owner}:/root/.bittensor/wallets/qs-owner:ro
+    environment:
+      - QS_NETWORK=test
+      - QS_NETUID=${QS_TESTNET_NETUID:-803}
+      - QS_WALLET_NAME=qs-owner
+      - QS_HOTKEY=validator
+      - QS_MINER_KINDS_PATH=/root/.bittensor/wallets/miner_kinds.json
+      - OPENROUTER_API_KEY
+      - BLOB_READ_WRITE_TOKEN
+      - BLOB_BASE_URL
+    networks: [qs-testnet]
+    command: ["uv", "run", "quantsnare", "validator"]
+
+  miners-testnet:
+    build:
+      context: ./subnet
+      args:
+        BASE_IMAGE: ${QS_BASE_IMAGE:-python:3.12-slim}
+    image: quantsnare-subnet:dev
+    working_dir: /app/subnet
+    profiles: ["testnet"]
+    # the public testnet RPC drops connections now and then; a miner restart costs nothing
+    # (the validator has no restart policy: every validator start runs a round at once)
+    restart: unless-stopped
+    volumes:
+      - qs-miner-state-testnet:/root/.bittensor/wallets
+      - ./.wallets/testnet/qs-tn-miners:/root/.bittensor/wallets/qs-tn-miners:ro
+      - ./.wallets/testnet/miner_kinds.json:/run/qs/miner_kinds.json:ro
+      - ./.wallets/miner-secrets:/run/qs/secrets
+    environment:
+      - QS_NETWORK=test
+      - QS_NETUID=${QS_TESTNET_NETUID:-803}
+      - QS_WALLET_NAME=qs-tn-miners
+      - QS_PORT=8091
+      - QS_PUBLIC_IP=172.29.16.10
+      - QS_MINER_KINDS_PATH=/run/qs/miner_kinds.json
+      - QS_REFERENCE_SECRET_PATH=/run/qs/secrets/reference.secret
+      - QS_SYBIL_SECRET_PATH=/run/qs/secrets/sybil.secret
+      - QS_COPIER_SOURCE_URL=${BLOB_BASE_URL:-}
+    networks:
+      qs-testnet:
+        ipv4_address: 172.29.16.10
+    command: ["uv", "run", "--no-sync", "quantsnare", "miners"]
+
 networks:
   qs: {}
+  qs-testnet:
+    ipam:
+      config:
+        - subnet: 172.29.16.0/24
 
 volumes:
   qs-miner-state: {}
+  qs-miner-state-testnet: {}

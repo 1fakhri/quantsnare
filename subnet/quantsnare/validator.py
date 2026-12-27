@@ -739,7 +739,7 @@ class Validator:
             await self.store.load()
             self._store_loaded = True
         previous = max(self.state.last_round_id, self.store.last_round_id)
-        if previous:
+        if previous and previous > self.store.foreign_last_round_id:
             await self._record_incentive(previous)
         registry = [p for p in await self.router.fetch_registry(self.model) if p.supports_logprobs]
         round_id = previous + 1

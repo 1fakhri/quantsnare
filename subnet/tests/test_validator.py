@@ -305,12 +305,13 @@ class Env:
         self.chain.neurons.append(Neuron(len(self.chain.neurons) + 1, m.hotkey, "c",
                                          f"10.0.{i // 200 + 1}.{i % 200 + 1}", 8091, True, 3.0))
 
-    def new_validator(self):
-        store = Store(TOKEN, network="ws://chain:9944", netuid=2,
+    def new_validator(self, network="ws://chain:9944", netuid=2):
+        store = Store(TOKEN, network=network, netuid=netuid,
                       validator_ss58=self.wallet.hotkey.ss58_address, base_url=BASE,
                       http=self.http)
+        settings = self.settings.model_copy(update={"network": network, "netuid": netuid})
         return vmod.Validator(
-            self.settings, self.chain, self.router, load_families(include_withheld=False),
+            settings, self.chain, self.router, load_families(include_withheld=False),
             store, self.http, opener=self.opener, state_path=self.state_path,
             rng=random.Random(self.seed), miner_timeout_s=0.5, probe_budget_s=5, margin_s=1,
             weights_retry_s=0,
@@ -621,6 +622,27 @@ async def test_blob_write_counter_survives_restart(tmp_path, wallet):
     env.chain.head += 500
     await env.validator.run_round()
     assert env.validator.budget.used() == 8
+
+
+async def test_moving_to_another_chain_keeps_the_old_rounds_incentive(tmp_path, wallet):
+    """Task 16: the first testnet round continues the public round ids, but the chain incentive
+    it reads lagged belongs to the new subnet, so it is not recorded for the last local round."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")], kinds={hk(1): "reference"})
+    r1 = await env.validator.run_round()
+    env.chain.head += 500
+    r2 = await env.validator.run_round()
+    local = env.blob.doc("index.json")["incentive"]
+    assert local == {"reference": [{"round_id": r1.round_id, "value": 0.1}]}
+    env.validator = env.new_validator(network="test", netuid=781)
+    env.chain.head += 500
+    r3 = await env.validator.run_round()
+    index = env.blob.doc("index.json")
+    assert r3.round_id == r2.round_id + 1 and index["network"] == "test"
+    assert index["incentive"] == local  # round r2 (local) not overwritten by testnet incentive
+    env.chain.head += 500
+    await env.validator.run_round()
+    assert env.blob.doc("index.json")["incentive"]["reference"][-1] == {
+        "round_id": r3.round_id, "value": 0.1}
 
 
 async def verify(env, rid, **kw):

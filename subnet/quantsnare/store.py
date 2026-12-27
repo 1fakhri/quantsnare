@@ -272,6 +272,9 @@ class Store:
         self._incentive: dict[str, list[dict]] = {}
         self._registered: list[str] | None = None
         self._doc: dict | None = None
+        # newest round id loaded from an index another chain (network or netuid) wrote: its
+        # rounds stay public, but this chain's incentive is never recorded for them
+        self.foreign_last_round_id = 0
 
     def attach_budget(self, budget: WriteBudget) -> None:
         self._blob.budget = budget
@@ -302,6 +305,8 @@ class Store:
             self._incentive = {k: list(v) for k, v in (index.get("incentive") or {}).items()
                                if isinstance(v, list)}
             self._headline = index.get("headline")
+            if (index.get("network"), index.get("netuid")) != (self._network, self._netuid):
+                self.foreign_last_round_id = self.last_round_id
             registered = index.get("registered_hotkeys")
             if isinstance(registered, list):
                 self._registered = sorted({h for h in registered if isinstance(h, str) and h})

@@ -1,6 +1,6 @@
 # Quantsnare operator runbook
 
-A short guide to running the local subnet. Python runs only in Docker, from `app/`. In a
+A short guide to running the subnet: the local chain (§1-7) and Bittensor testnet (§8). Python runs only in Docker, from `app/`. In a
 non-interactive shell, add `-T` and `</dev/null` to `docker compose run`.
 
 ## 1. Bootstrap (once per fresh chain)
@@ -116,3 +116,113 @@ not per store, so a retired store stays a quota risk until it is deleted. Last r
 
 Never print the token or the full origin. Deleting the old store (`DELETE /storage/stores/blob/<id>`)
 is free and is the only way to end its quota exposure; it needs the owner's approval.
+
+## 8. Bittensor testnet
+
+Live since 2026-12-27: **netuid 803** on testnet (`QS_NETWORK=test`,
+`wss://test.finney.opentensor.ai:443`). The local-chain stack (`--profile run`) is stopped; only the
+testnet validator publishes rounds. Round ids continue the local ones (the store index is shared); the first
+testnet round does not record the new subnet's incentive against the last local round.
+
+### Accounts and files
+
+| What | Where |
+|---|---|
+| Coldkey `qs-owner` `5GVsE7JZiLTJ6adJ6mJoTi8offSzQrE4HRuMdkLsFUKJK6Tc` | `ht/.secrets/bittensor-wallets/qs-owner` (outside the repo), mounted **read-only** into `testnet-deploy` and `validator-testnet` only. It pays the lock, the burns, the stake and every plan commitment. |
+| Validator hotkey `qs-owner/validator` `5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG` | next to the coldkey. It is also the subnet-owner hotkey, so it is uid 0 with no registration burn. |
+| 9 miner hotkeys `qs-tn-miners/miner-1..9` | `.wallets/testnet/qs-tn-miners` (gitignored; hotkeys only, no coldkey file). The `qs-owner` coldkey registered them. |
+| Deploy state | `.wallets/testnet/testnet.json` (netuid, hotkeys, every extrinsic), `testnet-deploy.log`, `miner_kinds.json` |
+| Validator state | `.wallets/testnet/qs-owner-state.json` (EMA, rotation, Blob write log; seeded from `qs-validator-state.json` at the switch so the 30-day write counter carried over) |
+
+### Deploy (once)
+
+```sh
+docker compose run --rm -T testnet-deploy uv run --no-sync python scripts/testnet_deploy.py --dry-run
+docker compose run --rm -T testnet-deploy uv run --no-sync python scripts/testnet_deploy.py --tip-tao 0.01 --max-tip-tao 0.15
+```
+
+- The dry run prints every planned extrinsic at its worst-case price, the reserve, the next
+  registration window and the tips recent windows were won with. The real run re-checks the chain
+  before every step and refuses any step that would take this deploy past **2.0 TAO spent** in total
+  (counted from `baseline_balance_tao` in `testnet.json`, across runs), or the coldkey below the
+  0.2 TAO reserve.
+- It is idempotent: a subnet the coldkey already owns (from `testnet.json`, else found on chain via
+  the validator hotkey) is reused, never registered again. Re-running finishes whatever is missing.
+- **Subnet registration is a race.** `NetworkRateLimit` is 720 blocks chain-wide, and on
+  2026-12-25 every window was taken in its first block, ordered by tip (0.001-0.12 TAO). The script
+  signs ahead and sends when the head is the block before the window opens (the pool validates
+  against the next block). A lost window costs nothing (the pool drops the loser); the tip rises per
+  window up to `--max-tip-tao`.
+- A new subnet's registration burn starts at 0.1 TAO and rises ×1.26 per registration, decaying
+  with `burn_half_life` (360 blocks by default). The script sets the owner hyperparameter
+  `burn_half_life` to 1 block, then registers each hotkey only once the burn is ≤ 0.005 TAO.
+- No sudo and no //Alice: the bootstrap's activity-cutoff and freeze-window steps are local only.
+  Every other hyperparameter stays at the testnet default.
+
+Extrinsics (also in `testnet.json`; explorer: `https://test.taostats.io/extrinsic/<block>-<index>`):
+
+| Step | Extrinsic (block-index) | Hash | Paid (TAO) |
+|---|---|---|---|
+| register_subnet | [`8754235-0006`](https://test.taostats.io/extrinsic/8754235-0006) | `0x0846234f662ec12631338e8b2a94e083e16756ff452ac25aa6c5032cc470fc5a` | 1.011732 (lock 1.0 + fee 0.011732, which includes the 0.01 tip) |
+| start_call | [`8754236-0007`](https://test.taostats.io/extrinsic/8754236-0007) | `0xe4b999b1d855f0c318069bfab14cefa969b0342c37119ef01aab8f745f08089e` | 0.000172 (fee) |
+| set burn_half_life | [`8754239-0006`](https://test.taostats.io/extrinsic/8754239-0006) | `0x48de77b6d4cee4d7e6a6b02d466aa788e2097e6a993d657769d705333089d3c3` | 0.000172 (fee) |
+| register miner-1 | [`8754248-0006`](https://test.taostats.io/extrinsic/8754248-0006) | `0x03c608933e4127d914dedc4f2a17e0c1465ca363e4f32804211deed39e24c382` | 0.004966 (burn + fee) |
+| register miner-2 | [`8754251-0007`](https://test.taostats.io/extrinsic/8754251-0007) | `0x6816349bef0e1d7830d01330f31a789928f1be01798f432df64659e5cb9bb3bb` | 0.001700 (burn + fee) |
+| register miner-3 | [`8754254-0006`](https://test.taostats.io/extrinsic/8754254-0006) | `0xc01b9a0f027970cc16cc5839ed32e9f6778a7d44954f1242a599932b7f553e51` | 0.001590 (burn + fee) |
+| register miner-4 | [`8754257-0007`](https://test.taostats.io/extrinsic/8754257-0007) | `0xb1454c0eb09761a68a937234b1f0845933945e5ec2c9efa27218c8aafad78bdf` | 0.001590 (burn + fee) |
+| register miner-5 | [`8754260-0006`](https://test.taostats.io/extrinsic/8754260-0006) | `0x2c79f331cdd87219cba2ad726cf8b31d4854ca351b88dff2d7c4d14a56263b10` | 0.001590 (burn + fee) |
+| register miner-6 | [`8754263-0006`](https://test.taostats.io/extrinsic/8754263-0006) | `0x535e88fb6279af7bc30b58edc163b638f46822ab6755115fc62b6edd2a28970a` | 0.001590 (burn + fee) |
+| register miner-7 | [`8754266-0008`](https://test.taostats.io/extrinsic/8754266-0008) | `0xc6306f19fc1908f69014f93281047386b79ff5dbcb4017eb07192c97e6d9c152` | 0.001590 (burn + fee) |
+| register miner-8 | [`8754269-0006`](https://test.taostats.io/extrinsic/8754269-0006) | `0x9954e00814a0342f3b5a641530d2a50197a86dab18f893f290a5f78fbed5d42c` | 0.001590 (burn + fee) |
+| register miner-9 | [`8754272-0006`](https://test.taostats.io/extrinsic/8754272-0006) | `0xf55b81a45d3c78116f30c11ea23b47497542cdb84b07fd2924c2aeebcc67a1b9` | 0.001590 (burn + fee) |
+| add_stake | [`8754275-0006`](https://test.taostats.io/extrinsic/8754275-0006) | `0x18eec0b73c5a9024a1b4552b0f80d849ff070321de2c2666275323c5cecd9aa4` | 0.200831 (stake 0.2 + fee) |
+
+Total spent: **1.228652 TAO** (balance 22.000000 → 20.771348; the deploy cap is 2.0 TAO).
+
+### Run
+
+```sh
+docker compose --profile testnet up -d --build miners-testnet   # 9 demo miners
+# wait at least 2 minutes: the miners must serve their axons on chain before a round starts
+docker compose --profile testnet up -d validator-testnet
+docker compose --profile testnet logs -f validator-testnet
+```
+
+- Axons: all 9 demo miners run in one container on this host and advertise
+  `172.29.16.10:8091-8099`, a fixed address on the `qs-testnet` bridge network
+  (`172.29.16.0/24`). The validator container is on the same network. Nobody else can reach these
+  miners; an external miner serves its own public IP and port.
+- The testnet miners accept validators with a permit and at least `QS_MIN_VALIDATOR_STAKE=10`
+  alpha (local default 1000; the testnet validator's stake is ~7,658 alpha).
+- The validator has no restart policy on purpose: every start runs a round at once (OpenRouter
+  spend, 4 Blob writes). The miners restart unless stopped.
+- Back to the local chain: stop `validator-testnet` and `miners-testnet` first, then
+  `docker compose --profile run up -d miners validator`. Never run both validators at once: they
+  share the Blob store and its write budget.
+
+### Verify a testnet round
+
+```sh
+docker compose run --rm --no-deps -T -e QS_NETWORK=test dev uv run --no-sync quantsnare verify --round <N> --validator 5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG
+```
+
+First testnet rounds: 11 (plan committed at block 8754538) and 12 (block 8754675), both `MATCH`; round 11
+still verifies from the node's state at its commit block after round 12 replaced the commitment. Round 12 was
+started by a validator restart, so the 6 h cadence counts from 2026-12-27 19:38 UTC.
+
+Weights: `subnet_hyperparameters` gives `commit_reveal_weights_enabled` true and
+`commit_reveal_period` 1, so the validator commits timelocked weights and the chain reveals them a
+tempo (360 blocks, ~72 min) later.
+
+### Cadence and the chain's limits
+
+| Limit (testnet default) | Value | Against the 6 h cadence (1,800 blocks) |
+|---|---|---|
+| `weights_rate_limit` | 100 blocks | one set per round plus keep-alives every max(105, cutoff/2) blocks: never near it |
+| activity cutoff | 5,000 blocks (~16.7 h; factor 13,889 × tempo 360) | weights are set at least every 1,800 blocks (each round), keep-alive every 2,500: the validator never goes inactive |
+| tempo | 360 blocks (~72 min) | weights reach incentive within ~2 tempos of a round |
+| `serving_rate_limit` | 50 blocks | miners re-serve only when their address changes |
+| `immunity_period` | 5,000 blocks | the demo miners can be pruned only if the subnet fills its 256 uids |
+
+Risk: if the validator is down for more than ~16.7 h it is marked inactive and its weights stop
+counting until it sets them again; a restart fixes it.

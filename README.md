@@ -30,12 +30,22 @@ Miners never learn which endpoints were plants. A detector that games the score 
 
 ## What is live
 
-- The validator, 9 demo miners and a local subtensor chain run in Docker. Each round's plan, verdicts and scores are
-  published to the site and can be verified independently.
-- **Network status:** the subnet currently runs on a **local subtensor chain** (`subtensor-localnet`). The testnet
-  deployment is waiting on test TAO for the subnet lock. Its NetUID will be added here.
-- Rounds 1–8 (Dec 11–13, 2026): caught 30–100% of planted faults, with **0% false accusations** on controls in every
-  round, at about $0.03 of inference per round.
+- **Bittensor testnet, netuid 803** (since 2026-12-27):
+  [subnet on taostats](https://test.taostats.io/subnets/803). The validator (uid 0, also the subnet-owner
+  hotkey `5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG`) and 9 demo miners (uids 1-9) run in Docker. Each
+  round's plan hash is committed on chain before the round, and the plan, verdicts and scores are published to the
+  site, so anyone can verify a round against testnet (below).
+- **The 9 demo miners all run on one host**, in one container, and advertise a private address
+  (`172.29.16.10:8091-8099`) that only that host's validator can reach. They are the demo cast (reference
+  detector, always-clean, copier, lookup, 5 Sybils), not independent operators. An external miner serves its own
+  public axon.
+- First testnet rounds (2026-12-27): round 11 caught 100% of planted faults and round 12 caught 66.7%, both with
+  **0% false accusations**, at $0.038 and $0.036 of inference. `verify` prints `MATCH` for both against the
+  on-chain commitments (blocks 8754538 and 8754675). The validator's weights go on chain as timelocked
+  commit-reveal commits (extrinsics `8754565-0006` and `8754702-0006`) that the chain reveals one tempo later.
+- Before testnet, rounds 1-10 (Dec 11-25, 2026) ran on a local subtensor chain (`subtensor-localnet`, netuid 2):
+  caught 30-100% of planted faults, with **0% false accusations** on controls in every round, at about $0.03 of
+  inference per round. Round ids continue across the move.
 
 ## Repository layout
 
@@ -43,22 +53,24 @@ Miners never learn which endpoints were plants. A detector that games the score 
 |---|---|
 | `subnet/quantsnare/` | validator, miners, scoring, plan commit and reveal, drand sealing, Blob publishing, `verify` CLI |
 | `subnet/quantsnare/miner/` | the reference miner (detector v2) and the demo adversaries: always-clean, copier, Sybil ×5, lookup |
-| `subnet/scripts/` | local chain bootstrap, detector calibration, lookup-table builder |
+| `subnet/scripts/` | testnet deploy, local chain bootstrap, detector calibration, lookup-table builder |
 | `subnet/tests/` | pytest suite |
 | `web/` | Next.js scoreboard: rounds, miners, the incentive chart, and `/judge` (verify a round, signed buyer API) |
-| `RUNBOOK.md` | operating the stack: bootstrap, start, cadence, env settings, Blob rotation |
+| `RUNBOOK.md` | operating the stack: bootstrap, start, cadence, env settings, Blob rotation, testnet (§8) |
 
 ## Verify a round yourself
 
 ```sh
-docker compose run --rm --no-deps dev uv run quantsnare verify --round 5
+docker compose run --rm --no-deps -e QS_NETWORK=test dev uv run quantsnare verify --round <N> \
+  --validator 5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG
 ```
 
 `verify` reads the published round, recomputes the plan hash, checks it against the commitment, and re-scores the
 miners. It prints `MATCH` or the first mismatch.
 
-The commitment is read from the chain. While the subnet runs on a local chain only the operator can reach it,
-so anyone else can check the plan hash with the command on [/judge](https://quantsnare.vercel.app/judge).
+The commitment is read from testnet's public node, so anyone can run this (rounds 1-10 were on the local chain;
+their commitments are only on the operator's node). Verify a recent round: a public node can prune old state, and
+`verify` then prints UNVERIFIABLE, never MISMATCH.
 
 ## Run a miner
 
