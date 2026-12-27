@@ -288,7 +288,7 @@ class Env:
             miner_kinds_path=str(kinds_path), min_validator_stake=1000,
             blob_max_writes_30d=blob_cap, round_spend_cap_usd=round_cap,
             set_spend_cap_usd=set_cap, fallback_price_per_1k_usd=fallback_per_1k,
-            health_timeout_s=health_timeout,
+            health_timeout_s=health_timeout, allow_private_axons=True,  # local-chain test miners
         )
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self.route))
         self.state_path = tmp_path / "state.json"
@@ -309,8 +309,9 @@ class Env:
         store = Store(TOKEN, network=network, netuid=netuid,
                       validator_ss58=self.wallet.hotkey.ss58_address, base_url=BASE,
                       http=self.http)
-        settings = self.settings.model_copy(update={"network": network, "netuid": netuid,
-                                                    "axon_allow": axon_allow})
+        settings = self.settings.model_copy(update={
+            "network": network, "netuid": netuid, "axon_allow": axon_allow,
+            "allow_private_axons": network.startswith("ws://")})
         return vmod.Validator(
             settings, self.chain, self.router, load_families(include_withheld=False),
             store, self.http, opener=self.opener, state_path=self.state_path,
@@ -673,6 +674,26 @@ async def test_post_miner_refuses_a_disallowed_address_without_sending(tmp_path,
         await env.validator._post_miner(Neuron(2, hk(1), "c", "10.0.0.1", 8091, True, 3.0),
                                         "/probes", b"{}")
     assert sent == []
+
+
+async def test_post_miner_dials_the_normalized_address_and_never_follows_redirects(tmp_path,
+                                                                                    wallet):
+    """L-3/L-4: the URL is built from the address the policy checked (IPv4-mapped IPv6 unwrapped),
+    and a 3xx from a public miner is an error, never followed inward."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1))])
+    env.validator = env.new_validator(network="test", netuid=781)
+    seen = []
+
+    def handler(req):
+        seen.append(str(req.url))
+        return httpx.Response(307, headers={"location": "http://169.254.169.254/latest/"})
+
+    env.validator.http = httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                           follow_redirects=True)
+    with pytest.raises(vmod.MinerError, match="HTTP 307"):
+        await env.validator._post_miner(Neuron(2, hk(1), "c", "::ffff:8.8.8.8", 8091, True, 3.0),
+                                        "/probes", b"{}")
+    assert seen == ["http://8.8.8.8:8091/probes"]
 
 
 async def verify(env, rid, **kw):

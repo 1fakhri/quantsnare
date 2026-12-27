@@ -64,11 +64,53 @@ def test_bad_allowlist_entries_are_refused(spec):
         parse_allow(spec)
 
 
-def test_local_chain_still_accepts_docker_network_miners():
-    policy = AxonPolicy.for_settings(Settings(network="ws://chain:9944"))
+def test_local_chain_accepts_docker_network_miners_with_the_explicit_flag():
+    policy = AxonPolicy.for_settings(Settings(network="ws://chain:9944", allow_private_axons=True))
     assert policy.allows("172.19.0.5", 8091)
     assert policy.allows("10.0.0.1", 8091)
     assert not policy.allows("0.0.0.0", 8091)  # still "no axon"
+
+
+@pytest.mark.parametrize("network", ["ws://chain:9944", "ws://127.0.0.1:9944", "ws://localhost:9944",
+                                     "local"])
+def test_a_local_looking_endpoint_alone_never_allows_private_axons(network):
+    """L-1: a testnet validator pointed at a local node (or a host called `chain`) stays
+    public-only unless QS_ALLOW_PRIVATE_AXONS is set."""
+    policy = AxonPolicy.for_settings(Settings(network=network))
+    assert not policy.allows("172.19.0.5", 8091)
+    assert not policy.allows("127.0.0.1", 8091)
+    assert policy.allows("8.8.8.8", 8091)
+
+
+@pytest.mark.parametrize("network", ["test", "finney", "Test", "wss://test.finney.opentensor.ai:443",
+                                     "wss://entrypoint-finney.opentensor.ai:443"])
+def test_private_axon_flag_is_refused_on_public_networks(network):
+    with pytest.raises(ValueError, match="QS_ALLOW_PRIVATE_AXONS"):
+        Settings(network=network, allow_private_axons=True)
+
+
+def test_private_axon_flag_reads_from_the_environment(monkeypatch):
+    monkeypatch.setenv("QS_NETWORK", "ws://chain:9944")
+    monkeypatch.setenv("QS_ALLOW_PRIVATE_AXONS", "1")
+    assert Settings().allow_private_axons is True
+    monkeypatch.setenv("QS_NETWORK", "test")
+    with pytest.raises(ValueError):
+        Settings()
+
+
+@pytest.mark.parametrize("ip", ["fec0::1", "fec0:1234::5", "2002:808:808::1", "2002:7f00:1::",
+                                "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001::1",
+                                "64:ff9b::808:808", "64:ff9b::7f00:1", "64:ff9b:1::a00:5"])
+def test_site_local_and_ipv4_embedding_ipv6_are_refused_explicitly(ip):
+    """L-2: refused whatever this Python's is_global says (6to4/NAT64 of even a public IPv4)."""
+    assert not AxonPolicy(allow_private=False).allows(ip, 8091)
+
+
+def test_checked_returns_the_normalized_address():
+    policy = AxonPolicy(allow_private=False)
+    assert str(policy.checked("::ffff:8.8.8.8", 8091)) == "8.8.8.8"
+    assert str(policy.checked(" 2606:4700:4700::1111 ", 8091)) == "2606:4700:4700::1111"
+    assert policy.checked("127.0.0.1", 8091) is None
 
 
 @pytest.mark.parametrize("network", ["test", "finney", "wss://test.finney.opentensor.ai:443",

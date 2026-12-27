@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     # these exact `ip:port` / `ip:lo-hi` pairs (comma-separated) are dialled even when private,
     # e.g. this host's own demo miners. The private local chain allows any address.
     axon_allow: str = Field("", validation_alias=_env("QS_AXON_ALLOW"))
+    # validator: dial private axons too. Explicit opt-in for the private local chain only (its RPC
+    # is loopback-only); refused on test and finney (and their public endpoints).
+    allow_private_axons: bool = Field(False, validation_alias=_env("QS_ALLOW_PRIVATE_AXONS"))
     public_ip: str | None = Field(None, validation_alias=_env("QS_PUBLIC_IP"))
     port: int = Field(8091, validation_alias=_env("QS_PORT"))
     # miners: callers need validator_permit and at least this much stake (alpha)
@@ -119,6 +122,9 @@ class Settings(BaseSettings):
         from .axon_policy import parse_allow
 
         parse_allow(self.axon_allow)  # refuse a malformed allowlist at start-up
+        if self.allow_private_axons and _is_public_network(self.network):
+            raise ValueError("QS_ALLOW_PRIVATE_AXONS is for the private local chain only; it is "
+                             f"refused on {self.network!r} (use QS_AXON_ALLOW for own miners)")
         return self
 
     @property
@@ -129,6 +135,17 @@ class Settings(BaseSettings):
     def max_probed_sets(self) -> int:
         """floor(round cap / set cap), with a tolerance so 0.06 / 0.03 is 2, not 1."""
         return math.floor(self.round_spend_cap_usd / self.set_spend_cap_usd + 1e-9)
+
+
+_PUBLIC_NETWORKS = {"test", "finney", "archive"}
+
+
+def _is_public_network(network: str) -> bool:
+    """test / finney by name, or any opentensor.ai endpoint (the public testnet and mainnet)."""
+    if network.strip().lower() in _PUBLIC_NETWORKS:
+        return True
+    host = (urlparse(network.strip()).hostname or "").lower()
+    return host == "opentensor.ai" or host.endswith(".opentensor.ai")
 
 
 def _example_values() -> set[str]:

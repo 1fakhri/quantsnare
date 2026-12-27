@@ -7,8 +7,11 @@ would then send signed HTTP POSTs from the operator's machine into that network.
 - public networks (`test`, `finney`, any non-local endpoint): only globally routable unicast
   addresses (IPv4-mapped IPv6 is unwrapped first), plus an explicit `QS_AXON_ALLOW` list of exact
   `ip:port` / `ip:lo-hi` pairs for the operator's own demo miners;
-- the private local chain (its RPC is loopback-only, so only our own miners register there):
-  any parseable address except unspecified (0.0.0.0 / ::), which means "no axon".
+- `QS_ALLOW_PRIVATE_AXONS=1`, an explicit opt-in set only on the local-chain compose services (that
+  chain's RPC is loopback-only, so only our own miners register there): any parseable address
+  except unspecified (0.0.0.0 / ::), which means "no axon". Settings refuse the flag on test and
+  finney. The RPC endpoint's name never decides this: a testnet validator pointed at a local node
+  stays public-only.
 
 Anything that does not parse as an IP address is refused everywhere.
 """
@@ -49,9 +52,18 @@ def _port(value) -> int | None:
     return value
 
 
+# IPv6 ranges refused explicitly, whatever this Python's `is_global` says about them: site-local
+# (deprecated), and the transition prefixes that embed an IPv4 address (6to4, Teredo, NAT64), which
+# can route to a private IPv4 host.
+_REFUSED_V6 = tuple(ipaddress.ip_network(n) for n in (
+    "fec0::/10", "2002::/16", "2001::/32", "64:ff9b::/96", "64:ff9b:1::/48"))
+
+
 def is_public(ip: IP) -> bool:
     """Globally routable unicast: not private, loopback, link-local, shared (100.64/10),
-    reserved, unspecified or multicast."""
+    reserved, unspecified, multicast, site-local or an IPv4-embedding transition address."""
+    if isinstance(ip, ipaddress.IPv6Address) and any(ip in n for n in _REFUSED_V6):
+        return False
     return (ip.is_global and not ip.is_multicast and not ip.is_unspecified
             and not ip.is_reserved and not ip.is_loopback and not ip.is_link_local)
 
@@ -101,15 +113,18 @@ class AxonPolicy:
 
     @classmethod
     def for_settings(cls, settings) -> AxonPolicy:
-        from .store import is_local_network
-
-        return cls(allow_private=is_local_network(settings.network),
+        return cls(allow_private=bool(settings.allow_private_axons),
                    allow=parse_allow(settings.axon_allow))
 
-    def allows(self, ip_text, port) -> bool:
+    def checked(self, ip_text, port) -> IP | None:
+        """The normalized address (IPv4-mapped IPv6 unwrapped) when the policy lets us dial it,
+        else None. Callers build the URL from this, never from the raw string."""
         ip, p = _ip(ip_text), _port(port)
         if ip is None or p is None or ip.is_unspecified:
-            return False
+            return None
         if any(rule.matches(ip, p) for rule in self.allow):
-            return True
-        return self.allow_private or is_public(ip)
+            return ip
+        return ip if self.allow_private or is_public(ip) else None
+
+    def allows(self, ip_text, port) -> bool:
+        return self.checked(ip_text, port) is not None

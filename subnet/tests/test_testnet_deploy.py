@@ -73,16 +73,118 @@ def test_budget_never_exceeds_the_hard_cap_even_with_more_balance(td):
         td.check_budget(steps, 50.0, cfg)
 
 
-def test_spend_cap_counts_every_run_from_the_first_baseline(td):
-    """The cap is on what this deploy spends, not on the balance: extra TAO on the coldkey
-    never raises it, and a resumed run counts what earlier runs spent."""
-    state = {"baseline_balance_tao": 22.0}
-    assert td.spent_so_far(state, 20.6) == pytest.approx(1.4)
-    assert td.spent_so_far({}, 22.0) == 0.0
+# ---- fix round 1: the spend cap survives top-ups; a failed stake is retried ---------------
+
+def _ext(step, success=True, **kw):
+    return {"step": step, "success": success, **kw}
+
+
+DEPLOYED = [  # the 2026-12-27 deploy, as testnet.json recorded it
+    _ext("register_subnet", fee_tao=0.01173178, tip_tao=0.01, lock_tao=1.0),
+    _ext("start_call", fee_tao=0.000172344),
+    _ext("set burn_half_life", fee_tao=0.000171508),
+    *[_ext(f"register miner-{i}", fee_tao=0.001089641, burn_tao=b)
+      for i, b in enumerate([0.003876281, 0.000610514] + [0.0005] * 7, 1)],
+    _ext("add_stake", fee_tao=0.000831473, amount_tao=0.2),
+]
+
+
+def test_spent_is_the_sum_of_recorded_extrinsic_costs(td):
+    """The deploy spent 1.228652 TAO (balance 22.0 -> 20.771348). The recorded costs come to
+    1.230701: each burn is read just before its registration and decays a little more (half-life
+    1 block) by inclusion, so the count errs high, on the safe side of the cap, by < 0.003."""
+    spent = td.spent_so_far({"extrinsics": DEPLOYED})
+    assert spent == pytest.approx(1.230700669, abs=1e-9)
+    assert 1.228652 <= spent <= 1.228652 + 0.003
+    assert td.spent_so_far({}) == 0.0
+
+
+def test_a_failed_extrinsic_counts_its_fee_only(td):
+    state = {"extrinsics": [_ext("add_stake", success=False, fee_tao=0.0008, amount_tao=0.2),
+                            _ext("register miner-1", success=False, fee_tao=0.001, burn_tao=0.004)]}
+    assert td.spent_so_far(state) == pytest.approx(0.0018)
+
+
+def test_registration_seen_only_on_chain_counts_lock_and_tip(td):
+    state = {"extrinsics": [_ext("register_subnet", lock_tao=1.0, tip_tao=0.15,
+                                 note="inclusion seen on chain, not by the client")]}
+    assert td.spent_so_far(state) == pytest.approx(1.15)
+
+
+def test_a_top_up_never_raises_the_spend_cap(td):
+    """Review I-2: a faucet claim between (or during) runs must not hand the deploy a fresh
+    2.0 TAO. The cap is counted from the recorded costs, whatever the balance does."""
+    state = {"baseline_balance_tao": 22.0, "extrinsics": DEPLOYED}
     cfg = td.Config()
+    spent = td.spent_so_far(state)
+    for balance in (20.771348, 22.771348, 120.0):  # no top-up, a 2 TAO claim, a large gift
+        with pytest.raises(td.BudgetError, match="cap"):
+            td._guard(balance, spent, td.Step("add_stake", 0.8), cfg)
+        td._guard(balance, spent, td.Step("add_stake", 0.7), cfg)
+    big = [td.Step("register_subnet", 1.0)]
     with pytest.raises(td.BudgetError, match="cap"):
-        td._guard(20.6, td.spent_so_far(state, 20.6), td.Step("add_stake", 0.6), cfg, 22.0)
-    td._guard(20.6, td.spent_so_far(state, 20.6), td.Step("add_stake", 0.2), cfg, 22.0)
+        td.check_budget(big, 120.0, td.remaining_cap(state, cfg))
+
+
+def test_reserve_is_still_checked_against_the_balance(td):
+    cfg = td.Config()
+    with pytest.raises(td.BudgetError, match="reserve"):
+        td._guard(0.25, 0.0, td.Step("add_stake", 0.1), cfg)
+
+
+def test_stake_counts_only_when_it_succeeded(td):
+    """Review I-1: a failed add_stake is recorded, and a re-run must retry it."""
+    assert not td.stake_done({"extrinsics": [_ext("add_stake", success=False)]})
+    assert not td.stake_done({"extrinsics": []})
+    assert td.stake_done({"extrinsics": [_ext("add_stake", success=False),
+                                         _ext("add_stake", success=True)]})
+
+
+class _Bal:
+    def __init__(self, tao):
+        self.tao = tao
+
+
+class _FakeClient:
+    """Just enough of bt.Client for observe(): one owned, started subnet with everything
+    registered."""
+
+    def __init__(self, cold, vhot, miners):
+        self.cold, self.vhot, self.miners = cold, vhot, miners
+
+        class _Subnets:
+            async def metagraph(_s, netuid, commitments=False):
+                mg = type("MG", (), {})()
+                mg.hotkeys = [vhot, *miners.values()]
+                return mg
+
+        self.subnets = _Subnets()
+
+    async def read(self, name, **kw):
+        return {"balance": _Bal(20.77), "subnet_registration_cost": _Bal(1.0),
+                "netuids_for_hotkey": [803], "subnet_hyperparameters": {"burn_half_life": 1},
+                "burn": _Bal(0.0005)}[name]
+
+    async def query(self, item, args):
+        return {"SubnetOwner": self.cold, "FirstEmissionBlockNumber": 8754236}[item.name]
+
+
+async def test_observe_plans_the_stake_again_after_a_failed_stake(td):
+    class _Key:
+        def __init__(self, a):
+            self.ss58_address = a
+
+    class _Owner:
+        coldkeypub, hotkeypub = _Key("5Cold"), _Key("5Val")
+
+    miners = {f"miner-{i}": f"5M{i}" for i in range(1, 10)}
+    client = _FakeClient("5Cold", "5Val", miners)
+    failed = {"netuid": 803, "extrinsics": [*DEPLOYED[:-1], _ext("add_stake", success=False)]}
+    obs = await td.observe(client, _Owner(), miners, failed)
+    assert obs.netuid == 803 and obs.started and obs.registered == set(miners)
+    assert names(td.plan_steps(obs, td.Config(), list(miners))) == ["add_stake"]
+    done = await td.observe(client, _Owner(), miners, {"netuid": 803, "extrinsics": DEPLOYED})
+    assert td.plan_steps(done, td.Config(), list(miners)) == []
 
 
 def test_lock_above_the_cap_blocks_the_subnet_registration(td):
@@ -207,6 +309,14 @@ def test_testnet_miners_advertise_the_fixed_ip_the_validator_dials(compose):
     assert "qs-testnet" in v["networks"]
     # the validator dials only public axons on testnet, plus exactly these demo miners
     assert env_of(v)["QS_AXON_ALLOW"] == f"{ip}:8091-8099"
+    assert "QS_ALLOW_PRIVATE_AXONS" not in env_of(v)
+
+
+def test_only_the_local_chain_validator_opts_in_to_private_axons(compose):
+    opted = {n for n, svc in compose["services"].items()
+             if env_of(svc).get("QS_ALLOW_PRIVATE_AXONS") == "1"}
+    assert opted == {"validator"}
+    assert env_of(compose["services"]["validator"])["QS_NETWORK"] == "ws://chain:9944"
 
 
 def test_testnet_miners_keep_the_default_validator_stake_bar(compose):

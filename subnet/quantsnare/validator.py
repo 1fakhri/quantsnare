@@ -380,16 +380,18 @@ class Validator:
         return rr
 
     async def _post_miner(self, miner: Neuron, path: str, body: bytes) -> Any:
-        if not self.axon_policy.allows(miner.ip, miner.port):  # defence in depth (SSRF)
+        ip = self.axon_policy.checked(miner.ip, miner.port)  # defence in depth (SSRF)
+        if ip is None:
             raise MinerError("axon address not allowed")
         headers = auth.sign_request(self.wallet, "POST", path, body, miner.hotkey)
         headers["content-type"] = "application/json"
-        host = f"[{miner.ip}]" if ":" in (miner.ip or "") else miner.ip
+        host = f"[{ip}]" if ip.version == 6 else str(ip)  # the address the policy checked
         url = f"http://{host}:{miner.port}{path}"
         buf = bytearray()
         try:
             async with asyncio.timeout(self.miner_timeout_s):
-                async with self.http.stream("POST", url, content=body, headers=headers) as resp:
+                async with self.http.stream("POST", url, content=body, headers=headers,
+                                            follow_redirects=False) as resp:
                     if resp.status_code != 200:
                         raise MinerError(f"HTTP {resp.status_code}")
                     async for chunk in resp.aiter_bytes():

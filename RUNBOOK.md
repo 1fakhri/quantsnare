@@ -144,7 +144,9 @@ docker compose run --rm -T testnet-deploy uv run --no-sync python scripts/testne
 - The dry run prints every planned extrinsic at its worst-case price, the reserve, the next
   registration window and the tips recent windows were won with. The real run re-checks the chain
   before every step and refuses any step that would take this deploy past **2.0 TAO spent** in total
-  (counted from `baseline_balance_tao` in `testnet.json`, across runs), or the coldkey below the
+  (the sum of the extrinsic costs `testnet.json` records: every fee, plus the lock, burn or stake of
+  each successful one; never a balance difference, so a faucet top-up cannot raise the cap), or the
+  coldkey below the
   0.2 TAO reserve.
 - It is idempotent: a subnet the coldkey already owns (from `testnet.json`, else found on chain via
   the validator hotkey) is reused, never registered again. Re-running finishes whatever is missing.
@@ -196,10 +198,14 @@ docker compose --profile testnet logs -f validator-testnet
   publish `127.0.0.1`, `169.254.169.254` or a LAN address). Unparseable, private, loopback,
   link-local, shared, reserved and multicast addresses are skipped (one INFO line per round with the
   uids, no addresses); IPv4-mapped IPv6 is unwrapped first. `QS_AXON_ALLOW=172.29.16.10:8091-8099`
-  (exact `ip:port` / `ip:lo-hi` pairs, comma-separated) admits our own demo miners. The local chain
-  (`ws://chain:9944`, loopback-only RPC) still allows private addresses.
-- The testnet miners accept validators with a permit and at least `QS_MIN_VALIDATOR_STAKE=10`
-  alpha (local default 1000; the testnet validator's stake is ~7,658 alpha).
+  (exact `ip:port` / `ip:lo-hi` pairs, comma-separated) admits our own demo miners. Site-local,
+  6to4, Teredo and NAT64 IPv6 are refused explicitly; the URL is built from the checked address and
+  redirects are never followed. Only the local-chain `validator` (`--profile run`) sets
+  `QS_ALLOW_PRIVATE_AXONS=1` to dial its private docker-network miners; the validator refuses to
+  start with that flag on test or finney, and the RPC endpoint's name never turns it on.
+- The testnet miners accept only validators with a permit and at least 1000 alpha
+  (`QS_MIN_VALIDATOR_STAKE`, left at its default; compose does not set it). Our validator clears it
+  with about 8,100 alpha (the subnet-owner hotkey's lock alpha, the 0.2 TAO stake and the owner cut).
 - The validator has no restart policy on purpose: every start runs a round at once (OpenRouter
   spend, 4 Blob writes). The miners restart unless stopped.
 - Back to the local chain: stop `validator-testnet` and `miners-testnet` first, then
@@ -214,7 +220,8 @@ docker compose run --rm --no-deps -T -e QS_NETWORK=test dev uv run --no-sync qua
 
 First testnet rounds: 11 (plan committed at block 8754538) and 12 (block 8754675), both `MATCH`; round 11
 still verifies from the node's state at its commit block after round 12 replaced the commitment. Round 12 was
-started by a validator restart, so the 6 h cadence counts from 2026-12-27 19:38 UTC.
+started by a validator restart, and round 13 by the restart that deployed the axon guard, so the
+6 h cadence counts from 2026-12-27 20:17 UTC.
 
 Weights: `subnet_hyperparameters` gives `commit_reveal_weights_enabled` true and
 `commit_reveal_period` 1, so the validator commits timelocked weights and the chain reveals them a

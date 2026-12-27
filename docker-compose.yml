@@ -58,6 +58,9 @@ services:
     env_file: [{ path: ./.env, required: false }]
     environment:
       - QS_NETWORK=ws://chain:9944
+      # the local chain's RPC is loopback-only, so only our own miners (on the qs network) register;
+      # explicit opt-in to dial their private axons (refused by the validator on test / finney)
+      - QS_ALLOW_PRIVATE_AXONS=1
       - QS_WALLET_NAME=qs-validator
       - QS_MINER_KINDS_PATH=/root/.bittensor/wallets/miner_kinds.json
       - OPENROUTER_API_KEY

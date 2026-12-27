@@ -160,10 +160,32 @@ def _log(msg: str) -> None:
         pass
 
 
-def spent_so_far(state: dict, balance: float) -> float:
-    """TAO this deploy has spent across runs: the balance when the first real run started
-    (testnet.json `baseline_balance_tao`) minus the balance now."""
-    return max(0.0, float(state.get("baseline_balance_tao", balance)) - balance)
+def entry_cost(entry: dict) -> float:
+    """TAO one recorded extrinsic took from the coldkey: its fee (tip included) always, plus the
+    lock, burn or stake when it succeeded. An entry seen only on chain has no fee: lock + tip."""
+    fee = entry.get("fee_tao")
+    cost = float(fee) if fee is not None else 0.0
+    if entry.get("success"):
+        cost += sum(float(entry.get(k) or 0.0) for k in ("lock_tao", "burn_tao", "amount_tao"))
+        if fee is None:
+            cost += float(entry.get("tip_tao") or 0.0)
+    return cost
+
+
+def spent_so_far(state: dict) -> float:
+    """TAO this deploy has spent across runs: the sum of the extrinsic costs testnet.json records.
+    Never a balance difference, so a faucet top-up or a gift cannot raise the spend cap."""
+    return sum(entry_cost(e) for e in state.get("extrinsics", []))
+
+
+def remaining_cap(state: dict, cfg: Config) -> Config:
+    return replace(cfg, budget_tao=cfg.budget_tao - spent_so_far(state))
+
+
+def stake_done(state: dict) -> bool:
+    """Only a successful add_stake counts: a failed one is recorded, and a re-run retries it."""
+    return any(x.get("step") == "add_stake" and x.get("success")
+               for x in state.get("extrinsics", []))
 
 
 def _state_path() -> Path:
@@ -230,7 +252,7 @@ async def observe(client, owner, miners: dict, state: dict) -> Observed:
     mg = await client.subnets.metagraph(netuid, commitments=False)
     on = set(mg.hotkeys) if mg is not None else set()
     registered = {name for name, ss58 in miners.items() if ss58 and ss58 in on}
-    staked = any(x.get("step") == "add_stake" for x in state.get("extrinsics", []))
+    staked = stake_done(state)
     burn = float((await client.read("burn", netuid=netuid)).tao)
     return Observed(balance, netuid, first is not None, registered, staked, burn,
                     int(hp.get("burn_half_life") or 360), lock, validator_registered=vhot in on)
@@ -284,7 +306,8 @@ async def _record(client, state: dict, step: str, res, **extra) -> dict:
     return entry
 
 
-def _guard(client_balance: float, spent: float, step: Step, cfg: Config, start: float) -> None:
+def _guard(client_balance: float, spent: float, step: Step, cfg: Config) -> None:
+    """`spent` comes from the recorded costs (spent_so_far); the balance only decides the reserve."""
     if spent + step.tao + cfg.fee_tao > cfg.budget_tao + 1e-12:
         raise BudgetError(f"{step.name}: would pass the {cfg.budget_tao} TAO cap "
                           f"(spent {spent:.4f})")
@@ -329,7 +352,7 @@ async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> 
             _log(f"lock rose to {lock} TAO (someone registered first); waiting for the next window")
             continue
         bal = await balance()
-        _guard(bal, spent_so_far(state, bal), Step("register_subnet", lock + tip), cfg, 0.0)
+        _guard(bal, spent_so_far(state), Step("register_subnet", lock + tip), cfg)
         try:
             res = await asyncio.wait_for(client.submit_signature(
                 unsigned, sig, wait_for_inclusion=True, wait_for_finalization=False), 120)
@@ -414,11 +437,8 @@ async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dic
             plan["tips_by_window_tao"] = [tip_for_attempt(i, cfg) for i in range(cfg.windows)]
         if dry_run:
             return plan
-        state.setdefault("baseline_balance_tao", obs.balance)
-        _save_state(state)
-        start = float(state["baseline_balance_tao"])
-        check_budget(steps, obs.balance, replace(
-            cfg, budget_tao=cfg.budget_tao - spent_so_far(state, obs.balance)))
+        check_budget(steps, obs.balance, remaining_cap(state, cfg))
+        start = obs.balance
         netuid = obs.netuid
         # One step at a time, re-observing the chain after each: a step that turned out not to
         # be needed (or a new one, e.g. the validator hotkey missing) is planned from the facts.
@@ -430,7 +450,7 @@ async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dic
             netuid = obs.netuid if obs.netuid is not None else netuid
             step = steps[0]
             b = obs.balance
-            _guard(b, start - b, step, cfg, start)
+            _guard(b, spent_so_far(state), step, cfg)
             _log(f"step: {step.name} ({step.note or 'no spend'}); balance {b:.6f}")
             if step.name == "register_subnet":
                 netuid = await _register_subnet(client, owner, cfg, state, balance)
@@ -473,7 +493,8 @@ async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dic
     (Path(WALLET_PATH) / "miner_kinds.json").write_text(json.dumps(miner_kinds(miner_ss58),
                                                                    indent=1))
     return {"netuid": netuid, "validator_hotkey": owner.hotkeypub.ss58_address,
-            "miner_hotkeys": miner_ss58, "spent_tao": round(start - end, 9),
+            "miner_hotkeys": miner_ss58, "spent_tao": round(spent_so_far(state), 9),
+            "balance_change_tao": round(end - start, 9),
             "balance_tao": end}
 
 
