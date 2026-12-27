@@ -222,3 +222,44 @@ describe("/miners: loading and error boundaries", () => {
     expect(screen.getByTestId("chart-error").textContent).toMatch(/Incentive didn't load/);
   });
 });
+
+describe("/miners: rounds from two chains", () => {
+  const ids = Array.from({ length: 12 }, (_, i) => i + 1);
+  const doc = (id: number, network: string, netuid: number) => ({
+    ...roundFixture,
+    id,
+    network,
+    netuid,
+    plan: { ...roundFixture.plan, round_id: id },
+  });
+  // twelve revealed rounds: the 10-round lookback alone would miss rounds 1 and 2
+  const serveRounds = (chainOf: (id: number) => [string, number]) =>
+    serve({
+      "index.json": {
+        ...indexFixture,
+        status: "running",
+        network: "test",
+        netuid: 803,
+        rounds: [...ids].reverse().map((id) => ({ ...indexFixture.rounds[0], id })),
+        incentive: { reference: ids.map((id) => ({ round_id: id, value: 0.1 + id / 100 })) },
+      },
+      ...Object.fromEntries(ids.map((id) => [`rounds/${id}.json`, doc(id, ...chainOf(id))])),
+    });
+
+  it("reads every plotted round's own network and marks the switch where the documents change", async () => {
+    serveRounds((id) => (id < 3 ? ["ws://chain:9944", 2] : ["test", 803]));
+    const { container } = await renderMiners();
+    const mark = container.querySelector("[data-chain-switch]")!;
+    expect(mark.getAttribute("data-round")).toBe("3");
+    expect(mark.textContent).toContain("testnet (netuid 803) →");
+    expect(mark.textContent).toContain("local chain");
+    expect(urls()).toContain("rounds/1.json");
+  });
+
+  it("all on testnet: no marker", async () => {
+    serveRounds(() => ["test", 803]);
+    const { container } = await renderMiners();
+    expect(screen.getByRole("group", { name: /incentive by round chart/i })).toBeTruthy();
+    expect(container.querySelector("[data-chain-switch]")).toBeNull();
+  });
+});

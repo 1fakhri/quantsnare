@@ -93,6 +93,7 @@ import {
   type RevealedRound,
   type Scoreboard,
   type SealedEntry,
+  type RoundChain,
   type Series,
   type SignedVerdictList,
 } from "./schema";
@@ -237,7 +238,13 @@ export type KnownTruth =
 export const KNOWN_TRUTH_MAX_ROUNDS = 5;
 
 /** The /miners page: the incentive series and the newest revealed rounds for the per-miner table. */
-export type MinersView = { index: PublicIndex | null; series: Series[]; rounds: RevealedRound[] };
+export type MinersView = {
+  index: PublicIndex | null;
+  series: Series[];
+  rounds: RevealedRound[];
+  /** By round id, for the series' rounds whose document could be read. */
+  chains: Record<number, RoundChain>;
+};
 export const MINERS_LOOKBACK_ROUNDS = 10;
 
 /** A route or API id as a round number: a non-negative safe integer, else null. */
@@ -394,17 +401,27 @@ export function makeFeed(read: DocReader) {
   /**
    * The /miners page's data: one index read (the series comes with it) and the newest
    * MINERS_LOOKBACK_ROUNDS revealed round documents, newest first. An unreadable one is skipped.
+   * The series reaches further back than the lookback, and only a round document says which chain
+   * it ran on, so older series rounds are read too (at most the 50 indexed, each cached 24 h).
    */
   async function getMinersView(): Promise<MinersView> {
     const index = await getIndex();
-    if (!index) return { index: null, series: [], rounds: [] };
+    if (!index) return { index: null, series: [], rounds: [], chains: {} };
     const ids = byIdDesc(index)
       .filter((r) => r.status === "revealed")
       .slice(0, MINERS_LOOKBACK_ROUNDS)
       .map((r) => r.id);
     const looked = await Promise.all(ids.map((id) => readRound(id, index)));
     const rounds = looked.flatMap((l) => (l.round ? [l.round] : []));
-    return { index, series: incentiveSeries(index), rounds };
+    const series = incentiveSeries(index);
+    const older = [...new Set(series.flatMap((s) => s.points.map((p) => p.round_id)))].filter((id) => !ids.includes(id));
+    // these only feed the chart's chain marker: a failed read leaves that round's chain unsaid
+    const extra = await Promise.all(older.map((id) => readRound(id, index).catch(() => null)));
+    const chains: Record<number, RoundChain> = {};
+    for (const r of [...rounds, ...extra.flatMap((l) => (l?.round ? [l.round] : []))]) {
+      chains[r.id] = { network: r.network, netuid: r.netuid };
+    }
+    return { index, series, rounds, chains };
   }
 
   /** A revealed round listed in `index`, or null (no read unless the index lists it as revealed). */

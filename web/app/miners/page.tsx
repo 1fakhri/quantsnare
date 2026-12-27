@@ -28,7 +28,7 @@ const DEFAULT_MODEL = "qwen/qwen3.8-27b";
 export default async function MinersPage({ searchParams }: PageProps<"/miners">) {
   // dev-only ?fixture=; in production searchParams is never read, so the route stays static
   const { feed, fixture } = await feedSourceFor(searchParams);
-  const { index, series, rounds } = await feed.getMinersView();
+  const { index, series, rounds, chains } = await feed.getMinersView();
   const nowMs = Date.now();
   const local = !!index && (index.status === "local_chain" || isLocalNetwork(index.network));
   const stats = minerStats(rounds);
@@ -138,7 +138,7 @@ export default async function MinersPage({ searchParams }: PageProps<"/miners">)
               title="Incentive by round"
               lede="Each miner kind's on-chain incentive, set by the validator's weights. Hover or focus the chart for every kind at a round; click the legend to hide one."
             >
-              <IncentiveChart series={series} />
+              <IncentiveChart series={series} chains={chains} />
             </Section>
             {minersSection}
           </>

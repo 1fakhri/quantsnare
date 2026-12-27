@@ -262,3 +262,6 @@ export type Scoreboard = {
  * N + 1, because round N's commit-reveal weights need a reveal and an epoch to show up.
  */
 export type Series = { kind: string; points: { round_id: number; value: number }[] };
+
+/** The chain a round ran on, from its own document. */
+export type RoundChain = { network: string; netuid: number };

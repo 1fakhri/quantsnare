@@ -3,8 +3,9 @@
 import { ChartLine, Table } from "@phosphor-icons/react/dist/ssr";
 import { useEffect, useMemo, useState, type Dispatch, type KeyboardEvent, type PointerEvent, type SetStateAction } from "react";
 import { cn } from "@/lib/cn";
-import { incentivePct, niceTicks, seriesColor, seriesLabel, slotOf } from "@/lib/miners";
-import type { Series } from "@/lib/schema";
+import { chainSwitch, incentivePct, niceTicks, seriesColor, seriesLabel, slotOf, type ChainSwitch } from "@/lib/miners";
+import { networkLabel } from "@/lib/round";
+import type { RoundChain, Series } from "@/lib/schema";
 import { EmptyState } from "./EmptyState";
 
 /*
@@ -13,9 +14,15 @@ import { EmptyState } from "./EmptyState";
  * (pointer and keyboard), a legend that toggles series, direct end labels when <= 4 series sit
  * apart, and a table view one toggle away. Colour follows the miner kind (its fixed palette slot),
  * never the rank, so hiding a series never repaints the others. Text wears text tokens only.
+ * Where the rounds change chain, a recessive rule with both chains named marks it, and no line
+ * crosses it: the two sides are different subnets.
  */
 
 const M = { top: 16, bottom: 32, left: 52, right: 20 };
+/** Extra headroom for the chain switch's two label rows. */
+const SWITCH_BAND = 28;
+/** Advance of one 11 px mono character, to keep the switch labels inside the frame. */
+const MONO_CH = 6.6;
 const END_LABEL_W = 150;
 /** End labels closer than this (px) collide: they drop and the legend carries identity. */
 const LABEL_GAP = 16;
@@ -85,12 +92,15 @@ export type CoincidentRun = { kinds: string[]; points: Point[] };
  * equal at display precision at both ends, are taken out of each series' own path and drawn once
  * as a neutral dashed run: a shared line never shows the colour painted last (UI gate 1, M8).
  */
-export function coincidentRuns(visible: Series[]): { own: Map<string, [Point, Point][]>; runs: CoincidentRun[] } {
+export function coincidentRuns(visible: Series[], breakAt: number | null = null): { own: Map<string, [Point, Point][]>; runs: CoincidentRun[] } {
   const own = new Map<string, [Point, Point][]>();
   const spans = new Map<string, { kinds: string[]; a: Point; b: Point }>();
   const keyOf = (a: Point, b: Point) => `${a.round_id}:${fmt(a.value)}>${b.round_id}:${fmt(b.value)}`;
   const count = new Map<string, number>();
+  /** A segment from one chain's round to the other's is never drawn. */
+  const crosses = (a: Point, b: Point) => breakAt !== null && a.round_id < breakAt && b.round_id >= breakAt;
   for (const s of visible) for (let i = 1; i < s.points.length; i++) {
+    if (crosses(s.points[i - 1], s.points[i])) continue;
     const k = keyOf(s.points[i - 1], s.points[i]);
     count.set(k, (count.get(k) ?? 0) + 1);
   }
@@ -99,6 +109,7 @@ export function coincidentRuns(visible: Series[]): { own: Map<string, [Point, Po
     for (let i = 1; i < s.points.length; i++) {
       const a = s.points[i - 1];
       const b = s.points[i];
+      if (crosses(a, b)) continue;
       const k = keyOf(a, b);
       if ((count.get(k) ?? 0) > 1) {
         const span = spans.get(k) ?? { kinds: [], a, b };
@@ -147,7 +158,7 @@ function useWidth(initial: number) {
   return [width, setEl] as const;
 }
 
-export function IncentiveChart({ series }: { series: Series[] }) {
+export function IncentiveChart({ series, chains = {} }: { series: Series[]; chains?: Record<number, RoundChain> }) {
   const ordered = useMemo(() => [...series].sort((a, b) => slotOf(a.kind) - slotOf(b.kind)), [series]);
   const rounds = useMemo(
     () => [...new Set(ordered.flatMap((s) => s.points.map((p) => p.round_id)))].sort((a, b) => a - b),
@@ -171,6 +182,7 @@ export function IncentiveChart({ series }: { series: Series[] }) {
   }
 
   const visible = ordered.filter((s) => !hidden.has(s.kind));
+  const switched = chainSwitch(rounds, chains);
   const single = rounds.length === 1;
   const allZero = ordered.every((s) => s.points.every((p) => p.value === 0));
   const toggle = (kind: string) =>
@@ -231,7 +243,7 @@ export function IncentiveChart({ series }: { series: Series[] }) {
       </div>
 
       {table ? (
-        <SeriesTable series={ordered} rounds={rounds} />
+        <SeriesTable series={ordered} rounds={rounds} chains={chains} switched={switched} />
       ) : (
         <div ref={measureRef} className="px-2 pt-4 pb-2 sm:px-4">
           <Plot
@@ -239,6 +251,8 @@ export function IncentiveChart({ series }: { series: Series[] }) {
             ordered={ordered}
             visible={visible}
             rounds={rounds}
+            chains={chains}
+            switched={switched}
             active={active}
             setActive={setActive}
             focused={focused}
@@ -268,6 +282,8 @@ type PlotProps = {
   ordered: Series[];
   visible: Series[];
   rounds: number[];
+  chains: Record<number, RoundChain>;
+  switched: ChainSwitch | null;
   active: number | null;
   setActive: Dispatch<SetStateAction<number | null>>;
   focused: boolean;
@@ -276,15 +292,16 @@ type PlotProps = {
   setAnnounce: (a: boolean) => void;
 };
 
-function Plot({ width, ordered, visible, rounds, active, setActive, focused, setFocused, announce, setAnnounce }: PlotProps) {
+function Plot({ width, ordered, visible, rounds, chains, switched, active, setActive, focused, setFocused, announce, setAnnounce }: PlotProps) {
   const W = Math.max(280, width);
-  const H = W < 480 ? 240 : 320;
+  const top = M.top + (switched ? SWITCH_BAND : 0);
+  const H = (W < 480 ? 240 : 320) + (top - M.top);
   const single = rounds.length === 1;
-  const plotH = H - M.top - M.bottom;
+  const plotH = H - top - M.bottom;
   const max = Math.max(0, ...(visible.length ? visible : ordered).flatMap((s) => s.points.map((p) => p.value)));
   const ticks = niceTicks(max);
   const yMax = ticks[ticks.length - 1];
-  const y = (v: number) => M.top + plotH - (Math.max(0, v) / yMax) * plotH;
+  const y = (v: number) => top + plotH - (Math.max(0, v) / yMax) * plotH;
 
   // end labels: <= 4 lines whose ends sit apart, on a wide chart
   const ends = visible
@@ -340,6 +357,11 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
   }
 
   const activeId = active === null ? null : rounds[active];
+  const chainName = (id: number) => (chains[id] ? networkLabel(chains[id].network) : null);
+  // the switch: a rule at the new chain's first round, its label right of it where that fits
+  const sx = switched ? x(switched.at) : 0;
+  const toLabel = switched ? `${switched.to} (netuid ${switched.netuid}) →` : "";
+  const toFits = sx + 6 + toLabel.length * MONO_CH <= W;
   // under 480 px a floating tooltip would cover the plot: the readout sits below it instead and
   // shows the newest round until a round is picked (so its height never jumps)
   const compact = W < 480;
@@ -383,14 +405,23 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
   const soloActiveY = new Map(activeGroups.flatMap((g, i) => (g.length === 1 ? [[g[0].kind, activeYs[i]] as const] : [])));
 
   // M8: spans where kinds read the same are drawn once, neutral and dashed, never in one kind's colour
-  const { own, runs } = single ? { own: new Map<string, [Point, Point][]>(), runs: [] as CoincidentRun[] } : coincidentRuns(visible);
+  const { own, runs } = single ? { own: new Map<string, [Point, Point][]>(), runs: [] as CoincidentRun[] } : coincidentRuns(visible, switched?.at ?? null);
   const endKinds = new Set(mergedEnds.map((g) => g.map((m) => m.kind).join(" ")));
+  /** A shared run's label that would print over an end marker's label is left out (narrow charts). */
+  const hitsEndLabel = (lx: number, ly: number, text: string) =>
+    mergedEnds.some((g, i) => {
+      const { cx } = g[0];
+      const w = groupLabel(g).length * MONO_CH;
+      const from = cx > M.left + plotW * 0.6 ? cx - 10 - w : cx + 10;
+      const half = (text.length * MONO_CH) / 2;
+      return Math.abs(labelYs[i] - ly) < LABEL_SEP && lx + half > from && lx - half < from + w;
+    });
 
   return (
     <div
       role="group"
       aria-roledescription="chart"
-      aria-label={`Incentive by round chart, rounds ${first} to ${last}. Arrow keys move between rounds; the table view lists every value.`}
+      aria-label={`Incentive by round chart, rounds ${first} to ${last}${switched ? ` (${switched.from} before round ${switched.at}, ${switched.to} from it)` : ""}. Arrow keys move between rounds; the table view lists every value.`}
       tabIndex={0}
       onFocus={() => {
         setFocused(true);
@@ -432,6 +463,19 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
           round
         </text>
 
+        {/* chain switch: recessive annotation in text tokens, never a series colour */}
+        {switched && (
+          <g data-chain-switch data-round={switched.at}>
+            <line x1={sx} x2={sx} y1={22} y2={top + plotH} stroke="var(--border-strong)" strokeWidth={1} shapeRendering="crispEdges" />
+            <text x={toFits ? sx + 6 : W - 2} y={14} textAnchor={toFits ? "start" : "end"} fill="var(--text-2)" className="font-mono text-[11px]">
+              {toLabel}
+            </text>
+            <text x={Math.max(sx - 6, 72)} y={32} textAnchor="end" fill="var(--text-3)" className="font-mono text-[11px]">
+              {switched.from}
+            </text>
+          </g>
+        )}
+
         {/* crosshair under the lines */}
         {activeId !== null && (
           <line
@@ -439,8 +483,8 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
             data-round={activeId}
             x1={ax}
             x2={ax}
-            y1={M.top}
-            y2={M.top + plotH}
+            y1={top}
+            y2={top + plotH}
             stroke="var(--text-3)"
             strokeWidth={1}
             shapeRendering="crispEdges"
@@ -500,6 +544,8 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
             const next = r.points[Math.floor((r.points.length - 1) / 2) + 1] ?? mid;
             const lx = (x(mid.round_id) + x(next.round_id)) / 2;
             const ly = (y(mid.value) + y(next.value)) / 2 - 8;
+            const text = `${r.kinds.length} kinds`;
+            if (hitsEndLabel(lx, ly, text)) return null;
             return (
               <text
                 key={`runlabel-${r.kinds.join("-")}-${r.points[0].round_id}`}
@@ -511,7 +557,7 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
                 {...HALO}
                 className="font-mono text-[11px] tabular-nums"
               >
-                {r.kinds.length} kinds
+                {text}
               </text>
             );
           })}
@@ -552,7 +598,7 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
           ))}
 
         {!visible.length && (
-          <text x={M.left + plotW / 2} y={M.top + plotH / 2} textAnchor="middle" fill="var(--text-2)" className="text-[13px]">
+          <text x={M.left + plotW / 2} y={top + plotH / 2} textAnchor="middle" fill="var(--text-2)" className="text-[13px]">
             Every series is hidden: pick one in the legend.
           </text>
         )}
@@ -560,7 +606,7 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
         {/* the hit layer: the whole plot, so the pointer only has to be near a round */}
         <rect
           x={M.left - 8}
-          y={M.top}
+          y={top}
           width={plotW + 16}
           height={plotH}
           fill="transparent"
@@ -580,16 +626,19 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
             "pointer-events-none",
             compact
               ? "mx-2 mt-1 mb-2 border-t border-line pt-3"
-              : "absolute top-2 z-10 min-w-44 rounded-control border border-line-strong bg-surface-1 px-3 py-2.5 shadow-popover",
+              : "absolute z-10 min-w-44 rounded-control border border-line-strong bg-surface-1 px-3 py-2.5 shadow-popover",
           )}
           style={
-            compact ? undefined
-            : ax > W * 0.55 ? { right: `calc(${(100 * (W - ax)) / W}% + 12px)` }
-            : { left: `calc(${(100 * ax) / W}% + 12px)` }
+            compact ? undefined : {
+              // below the chain switch's labels when there are any
+              top: 8 + top - M.top,
+              ...(ax > W * 0.55 ? { right: `calc(${(100 * (W - ax)) / W}% + 12px)` } : { left: `calc(${(100 * ax) / W}% + 12px)` }),
+            }
           }
         >
           <p className="eyebrow mb-1.5">
             Round {shownId}
+            {chainName(shownId) && ` · ${chainName(shownId)}`}
             {activeId === null && " · latest (tap a round)"}
           </p>
           <ul className="flex flex-col gap-1">
@@ -604,7 +653,7 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
         </div>
       )}
       <p role="status" className="sr-only">
-        {activeId === null || !announce ? "" : `Round ${activeId}: ${readout.map((r) => `${seriesLabel(r.kind)} ${fmt(r.value)}`).join(", ")}`}
+        {activeId === null || !announce ? "" : `Round ${activeId}${chainName(activeId) ? ` (${chainName(activeId)})` : ""}: ${readout.map((r) => `${seriesLabel(r.kind)} ${fmt(r.value)}`).join(", ")}`}
       </p>
     </div>
   );
@@ -612,7 +661,10 @@ function Plot({ width, ordered, visible, rounds, active, setActive, focused, set
 
 /* ------------------------------------------------------------------ table view */
 
-function SeriesTable({ series, rounds }: { series: Series[]; rounds: number[] }) {
+type SeriesTableProps = { series: Series[]; rounds: number[]; chains: Record<number, RoundChain>; switched: ChainSwitch | null };
+
+/** A Network column appears when the rounds listed ran on more than one chain. */
+function SeriesTable({ series, rounds, chains, switched }: SeriesTableProps) {
   return (
     <div className="overflow-x-auto">
       <table className="w-full border-collapse text-meta">
@@ -624,6 +676,11 @@ function SeriesTable({ series, rounds }: { series: Series[]; rounds: number[] })
             <th scope="col" className="eyebrow px-5 py-3 text-left font-normal">
               Round
             </th>
+            {switched && (
+              <th scope="col" className="px-4 py-3 text-left text-label font-normal whitespace-nowrap text-fg-2">
+                Network
+              </th>
+            )}
             {series.map((s) => (
               <th key={s.kind} scope="col" className="px-4 py-3 text-right text-label font-normal whitespace-nowrap text-fg-2">
                 <span className="inline-flex items-center gap-2">
@@ -640,6 +697,11 @@ function SeriesTable({ series, rounds }: { series: Series[]; rounds: number[] })
               <th scope="row" className="px-5 py-2.5 text-left font-mono font-normal tabular-nums text-fg-2">
                 {id}
               </th>
+              {switched && (
+                <td className="px-4 py-2.5 font-mono text-label whitespace-nowrap text-fg-2">
+                  {chains[id] ? `${networkLabel(chains[id].network)} · netuid ${chains[id].netuid}` : "—"}
+                </td>
+              )}
               {series.map((s) => {
                 const p = s.points.find((q) => q.round_id === id);
                 return (

@@ -3,7 +3,8 @@
  * kind, in the design direction's fixed slot order), the data-driven headline sentence, the
  * per-miner table over the lookback, and the y-axis ticks.
  */
-import type { PublicIndex, RevealedRound, Series } from "./schema";
+import { networkLabel } from "./round";
+import type { PublicIndex, RevealedRound, RoundChain, Series } from "./schema";
 import { FLAG_P, KIND_LABEL, KIND_ORDER } from "./status";
 
 /**
@@ -62,6 +63,27 @@ export function incentiveSeries(index: PublicIndex): Series[] {
       kind,
       points: [...acc.entries()].sort(([a], [b]) => a - b).map(([round_id, value]) => ({ round_id, value })),
     }));
+}
+
+/* ------------------------------------------------------------------ chain switch */
+
+/** The first round that ran on a different chain from the rounds before it. */
+export type ChainSwitch = { at: number; from: string; to: string; netuid: number };
+
+/**
+ * Where the plotted rounds change chain (local chain -> testnet), from each round document's own
+ * network. Rounds with no readable document are passed over. null: every known round on one chain.
+ */
+export function chainSwitch(rounds: number[], chains: Record<number, RoundChain>): ChainSwitch | null {
+  let from: string | null = null;
+  for (const id of [...rounds].sort((a, b) => a - b)) {
+    const chain = chains[id];
+    if (!chain) continue;
+    const to = networkLabel(chain.network);
+    if (from !== null && to !== from) return { at: id, from, to, netuid: chain.netuid };
+    from = to;
+  }
+  return null;
 }
 
 /* ------------------------------------------------------------------ headline */

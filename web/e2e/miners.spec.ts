@@ -45,6 +45,8 @@ test.describe("/miners", () => {
 
     // six series: legend carries identity (no end labels past 4)
     await expect(page.locator("path[data-line]")).toHaveCount(6);
+    // every round of this fixture is on testnet: no chain switch to mark
+    await expect(page.locator("[data-chain-switch]")).toHaveCount(0);
     await expect(page.locator("[data-end-label]")).toHaveCount(0);
     // M8: where kinds share a value, the run is one neutral dashed line naming the count
     await expect(page.locator("path[data-coincident-line]").first()).toHaveAttribute("stroke-dasharray", "4 4");
@@ -132,7 +134,7 @@ test.describe("/miners", () => {
     // the readout sits under the plot (never over it): the newest round until a tap picks another
     const box = (await chart(page).locator("svg").boundingBox())!;
     const readout = page.getByTestId("chart-tooltip");
-    await expect(readout).toContainText("Round 20 · latest");
+    await expect(readout).toContainText("Round 20 · testnet · latest");
     expect((await readout.boundingBox())!.y).toBeGreaterThanOrEqual(box.y + box.height - 1);
     await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.5);
     await expect(readout.getByText(/^Round \d+$/)).toBeVisible();
@@ -221,7 +223,7 @@ test.describe("/miners on a touchscreen", () => {
     await chart(page).scrollIntoViewIfNeeded();
     const box = (await chart(page).locator("svg").boundingBox())!;
     const readout = page.getByTestId("chart-tooltip");
-    await expect(readout).toContainText("Round 20 · latest");
+    await expect(readout).toContainText("Round 20 · testnet · latest");
     await page.touchscreen.tap(box.x + box.width * 0.25, box.y + box.height * 0.5);
     const crosshair = page.getByTestId("crosshair");
     await expect(crosshair).toHaveAttribute("data-round", /^[2-5]$/);

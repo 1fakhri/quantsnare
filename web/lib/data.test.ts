@@ -445,12 +445,15 @@ describe("getMinersView (the /miners page: series + a 10-round lookback)", () =>
   }
   const roundReads = () => urls().filter((u) => u.startsWith("rounds/"));
 
-  it("reads index.json once and at most the newest 10 revealed round documents", async () => {
+  it("reads index.json once, the newest 10 revealed round documents, and any older round the series plots", async () => {
     expect(MINERS_LOOKBACK_ROUNDS).toBe(10);
     serve(history(15, [{ id: 17, status: "sealed", started_at: "2026-12-11T09:13:31Z" }, { id: 16, status: "failed", started_at: "x" }]));
     const view = await getMinersView();
     expect(urls().filter((u) => u === "index.json")).toHaveLength(1);
-    expect(roundReads()).toEqual([15, 14, 13, 12, 11, 10, 9, 8, 7, 6].map((id) => `rounds/${id}.json`));
+    // round 1 is outside the lookback but on the chart: read for its chain only, not for the table
+    expect(roundReads()).toEqual([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 1].map((id) => `rounds/${id}.json`));
+    expect(Object.keys(view.chains).map(Number)).toEqual([1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    expect(view.chains[1]).toEqual({ network: roundFixture.network, netuid: roundFixture.netuid });
     expect(view.rounds.map((r) => r.id)).toEqual([15, 14, 13, 12, 11, 10, 9, 8, 7, 6]);
     expect(view.series.map((s) => s.kind)).toEqual(["reference", "always_clean", "copier", "sybil", "lookup"]);
     expect(view.index?.rounds).toHaveLength(17);
@@ -469,7 +472,7 @@ describe("getMinersView (the /miners page: series + a 10-round lookback)", () =>
 
   it("no index: nothing else is read", async () => {
     serve({});
-    expect(await getMinersView()).toEqual({ index: null, series: [], rounds: [] });
+    expect(await getMinersView()).toEqual({ index: null, series: [], rounds: [], chains: {} });
     expect(urls()).toEqual(["index.json"]);
   });
 });

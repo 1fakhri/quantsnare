@@ -326,3 +326,63 @@ describe("IncentiveChart", () => {
     expect(screen.queryByTestId("crosshair")).toBeNull();
   });
 });
+
+describe("IncentiveChart: the switch from the local chain to testnet", () => {
+  const local = { network: "ws://chain:9944", netuid: 2 };
+  const testnet = { network: "test", netuid: 803 };
+  const TWO = [s("reference", 0.2, 0.3, 0.6, 0.7), s("copier", 0.5, 0.4, 0.2, 0.1)];
+  const MIXED = { 1: local, 2: local, 3: testnet, 4: testnet };
+  const chart = () => screen.getByRole("group", { name: /incentive by round chart/i });
+  const moves = (d: string) => d.match(/M/g)?.length;
+
+  it("marks the first testnet round with a recessive rule, both chains named in text tokens", () => {
+    const { container } = render(<IncentiveChart series={TWO} chains={MIXED} />);
+    const mark = container.querySelector("[data-chain-switch]")!;
+    expect(mark.getAttribute("data-round")).toBe("3");
+    expect([...mark.querySelectorAll("text")].map((t) => [t.textContent, t.getAttribute("fill")])).toEqual([
+      ["testnet (netuid 803) →", "var(--text-2)"],
+      ["local chain", "var(--text-3)"],
+    ]);
+    const rule = mark.querySelector("line")!;
+    expect(rule.getAttribute("stroke")).toBe("var(--border-strong)");
+    expect(rule.getAttribute("stroke-width")).toBe("1");
+    expect(chart().getAttribute("aria-label")).toContain("local chain before round 3, testnet from it");
+    // no line joins the two subnets: rounds 1-2 and 3-4 are separate strokes
+    for (const path of container.querySelectorAll("path[data-line]")) expect(moves(path.getAttribute("d")!)).toBe(2);
+  });
+
+  it("the tooltip and the readout say which network a round ran on", () => {
+    render(<IncentiveChart series={TWO} chains={MIXED} />);
+    fireEvent.focus(chart());
+    const tip = () => screen.getByTestId("chart-tooltip").textContent;
+    expect(tip()).toContain("Round 4 · testnet");
+    expect(screen.getByRole("status").textContent).toMatch(/^Round 4 \(testnet\): /);
+    fireEvent.keyDown(chart(), { key: "Home" });
+    expect(tip()).toContain("Round 1 · local chain");
+  });
+
+  it("the table view has a Network column; a round with no readable document reads —", async () => {
+    render(<IncentiveChart series={TWO} chains={{ 1: local, 3: testnet, 4: testnet }} />);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Table view" }));
+    const table = screen.getByRole("table");
+    expect(within(table).getAllByRole("columnheader")[1].textContent).toBe("Network");
+    const rows = within(table).getAllByRole("row").slice(1);
+    expect(rows.map((r) => within(r).getAllByRole("cell")[0].textContent)).toEqual([
+      "testnet · netuid 803",
+      "testnet · netuid 803",
+      "—",
+      "local chain · netuid 2",
+    ]);
+  });
+
+  it.each([
+    ["testnet", { 1: testnet, 2: testnet, 3: testnet, 4: testnet }],
+    ["the local chain", { 1: local, 2: local, 3: local, 4: local }],
+  ])("every round on %s: no marker, unbroken lines, no Network column", async (_name, chains) => {
+    const { container } = render(<IncentiveChart series={TWO} chains={chains} />);
+    expect(container.querySelector("[data-chain-switch]")).toBeNull();
+    for (const path of container.querySelectorAll("path[data-line]")) expect(moves(path.getAttribute("d")!)).toBe(1);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Table view" }));
+    expect(screen.queryByRole("columnheader", { name: "Network" })).toBeNull();
+  });
+});
