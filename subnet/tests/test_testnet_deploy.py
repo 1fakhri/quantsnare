@@ -355,10 +355,19 @@ def test_a_pending_entry_counts_at_its_worst_case(td):
 
 
 class _Res:
-    def __init__(self, success, extrinsic_id=None, fee=None):
+    """ExtrinsicResult as the SDK shapes it: included (extrinsic_id set), a definite pool
+    rejection (no id, an error, no flag), or an unknown outcome (no id,
+    data={"submission_outcome_unknown": True})."""
+
+    def __init__(self, success, extrinsic_id=None, fee=None, *, unknown=False, error=None,
+                 events=()):
         self.success, self.extrinsic_id, self.fee = success, extrinsic_id, fee
         self.block_hash = self.explorer_url = None
         self.message = "" if success else "boom"
+        self.data = {"submission_outcome_unknown": True} if unknown else {}
+        self.error = error if error is not None else (None if success or extrinsic_id or unknown
+                                                      else RuntimeError("pool rejected"))
+        self.events = list(events)
 
 
 class _InfoClient:
@@ -392,7 +401,7 @@ async def test_tracked_settles_or_drops_the_pending_entry(td, tmp_path, monkeypa
     await td._tracked(_InfoClient(), state, "add_stake", 0.202, 100, landed, amount_tao=0.2)
     assert td.spent_so_far(state) == pytest.approx(0.2008)
 
-    async def refused():  # never included (pool rejection): it cost nothing
+    async def refused():  # never included (definite pool rejection): it cost nothing
         return _Res(False)
 
     await td._tracked(_InfoClient(), state, "register miner-1", 0.007, 100, refused)
@@ -494,3 +503,159 @@ async def test_the_real_testnet_json_migrates_without_re_registering(td):
     assert td.spent_so_far(legacy, obs.balance) == pytest.approx(1.230700669, abs=1e-6)
     assert td.plan_steps(obs, cfg, list(MINER_SS58)) == []
     assert obs.netuid == 803  # found from testnet.json: no register_subnet step
+
+
+# ---- fix round 3: unknown outcomes stay charged; lost windows retry; failed stake wins -----
+
+def test_outcome_classification(td):
+    assert td.outcome(_Res(True, "1-2")) == "included"
+    assert td.outcome(_Res(False, "1-2")) == "included"          # dispatch error, fee paid
+    assert td.outcome(_Res(False)) == "rejected"                 # definite pool rejection
+    assert td.outcome(_Res(False, unknown=True)) == "unknown"    # watch dropped after submit
+    assert td.outcome(_Res(True)) == "unknown"                   # "submitted, not waiting"
+    bare = _Res(False)
+    bare.error = None
+    assert td.outcome(bare) == "unknown"                         # no evidence it was refused
+
+
+async def test_tracked_keeps_an_unknown_outcome_pending_and_stops(td, tmp_path, monkeypatch):
+    """N-3: the SDK returns success=False, no id, data.submission_outcome_unknown when the watch
+    drops after the submit. The stake may have landed: it stays charged and the run stops."""
+    monkeypatch.setattr(td, "WALLET_PATH", str(tmp_path))
+    state = {"extrinsics": []}
+
+    async def unknown():
+        return _Res(False, unknown=True)
+
+    with pytest.raises(td.OutcomeUnknown):
+        await td._tracked(_InfoClient(), state, "add_stake", 0.202, 100, unknown)
+    saved = __import__("json").loads((tmp_path / "testnet.json").read_text())
+    assert [(e["step"], e["status"]) for e in saved["extrinsics"]] == [("add_stake", "pending")]
+    assert td.spent_so_far(saved) == pytest.approx(0.202)
+
+
+class _Cold:
+    ss58_address = "5Cold"
+
+    def sign(self, payload):
+        return b"sig"
+
+
+class _RegOwner:
+    coldkeypub = hotkeypub = None
+    coldkey = _Cold()
+
+
+_RegOwner.coldkeypub = _Owner.coldkeypub
+_RegOwner.hotkeypub = _Owner.hotkeypub
+
+
+class _RegClient(_InfoClient):
+    """A chain for _register_subnet: the window is open now; each submit returns the next
+    scripted result; `lands_after` find calls later the subnet shows up as ours."""
+
+    def __init__(self, results, lands_after=None):
+        self.results, self.lands_after = list(results), lands_after
+        self.head, self.submits, self.finds = 9_000, 0, 0
+        self.landed = False
+
+    async def compose(self, call):
+        return call
+
+    async def block(self):
+        self.head += 1
+        return self.head
+
+    async def prepare_call(self, call, **kw):
+        return type("U", (), {"payload": b"p"})()
+
+    async def submit_signature(self, unsigned, sig, **kw):
+        self.submits += 1
+        return self.results.pop(0)
+
+    async def query_map(self, item, args):
+        return {(1,): self.head - 800}  # last registration long ago: the window is open
+
+    async def read(self, name, **kw):
+        if name == "netuids_for_hotkey":
+            self.finds += 1
+            if self.lands_after is not None and self.finds > self.lands_after:
+                self.landed = True
+            return [803] if self.landed else []
+        return {"subnet_registration_cost": _Bal(1.0), "balance": _Bal(20.0)}[name]
+
+    async def query(self, item, args):
+        return "5Cold" if self.landed else None
+
+
+async def _no_sleep(_s):
+    return None
+
+
+@pytest.fixture
+def reg(td, tmp_path, monkeypatch):
+    monkeypatch.setattr(td, "WALLET_PATH", str(tmp_path))
+    monkeypatch.setattr(td.asyncio, "sleep", _no_sleep)
+
+    async def run(client, state):
+        async def balance():
+            return 20.0
+        return await td._register_subnet(client, _RegOwner(), td.Config(windows=3), state, balance)
+    return run
+
+
+async def test_register_unknown_outcome_that_landed_is_assumed_not_re_sent(td, reg):
+    client = _RegClient([_Res(False, unknown=True)], lands_after=1)
+    state = {"extrinsics": []}
+    assert await reg(client, state) == 803
+    assert client.submits == 1
+    (e,) = state["extrinsics"]
+    assert e["status"] == "assumed" and state["netuid"] == 803
+    assert td.spent_so_far(state) == pytest.approx(1.0 + 0.15 + td.Config().fee_tao)
+
+
+async def test_registration_landing_after_a_reported_failure_is_never_re_registered(td, reg):
+    """Commit review of 996fca1: the next window first asks the chain; a subnet found there is
+    `assumed` (still charged) and returned, never registered a second time."""
+    client = _RegClient([_Res(False, unknown=True), _Res(True, "9-1")], lands_after=2)
+    state = {"extrinsics": []}
+    assert await reg(client, state) == 803
+    assert client.submits == 1  # the second window found it on chain instead of sending again
+    assert [(x["step"], x["status"]) for x in state["extrinsics"]] == [("register_subnet",
+                                                                        "assumed")]
+
+
+async def test_a_lost_window_tries_the_next_one(td, reg):
+    """A definite pool rejection (someone else's registration won the block) is not an abort."""
+    # finds: window 1 start, window 2 start, then the netuid lookup after the success lands it
+    client = _RegClient([_Res(False), _Res(True, "9-1")], lands_after=2)
+    state = {"extrinsics": []}
+    assert await reg(client, state) == 803
+    assert client.submits == 2
+    assert [x.get("status", "recorded") for x in state["extrinsics"]] == ["recorded"]
+
+
+async def test_an_on_chain_dispatch_error_still_raises(td, reg):
+    client = _RegClient([_Res(False, "9-1", fee=_Bal(0.0117))])
+    state = {"extrinsics": []}
+    with pytest.raises(RuntimeError, match="failed on chain"):
+        await reg(client, state)
+    assert td.spent_so_far(state) == pytest.approx(0.0117)  # the fee, no lock
+
+
+async def test_a_failed_stake_after_the_last_success_overrides_the_chain(td):
+    """Review minor: owner cut or price can lift the coldkey's position over the threshold; a
+    recorded failed add_stake (with no success after it) still gets retried, and is not charged
+    as adopted."""
+    cfg = td.Config()
+    failed = {"netuid": 803, "extrinsics": [*DEPLOYED[:-1], _ext("add_stake", success=False,
+                                                                  fee_tao=0.0008)]}
+    client = _FakeClient("5Cold", "5Val", MINER_SS58, stake_alpha=700.0, price=0.0008)
+    obs = await td.observe(client, _Owner(), MINER_SS58, failed)
+    assert obs.chain_stake_tao > cfg.stake_tao
+    assert names(td.plan_steps(obs, cfg, list(MINER_SS58))) == ["add_stake"]
+    assert td.adopt_unrecorded(failed, obs, cfg, list(MINER_SS58)) == []
+    retried = {"netuid": 803, "extrinsics": [*failed["extrinsics"], _ext("add_stake",
+                                                                       amount_tao=0.2)]}
+    obs = await td.observe(client, _Owner(), MINER_SS58, retried)
+    assert td.plan_steps(obs, cfg, list(MINER_SS58)) == []

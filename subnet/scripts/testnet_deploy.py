@@ -76,6 +76,7 @@ class Observed:
     lock_cost: float
     validator_registered: bool = True  # the owner hotkey is uid 0 of the new subnet
     chain_stake_tao: float = 0.0       # TAO value of the coldkey's stake on (validator, netuid)
+    stake_failed_last: bool = False    # the last recorded add_stake failed (no success after it)
 
 
 @dataclass(frozen=True)
@@ -130,9 +131,35 @@ def plan_steps(obs: Observed, cfg: Config, miner_hotkeys: list[str]) -> list[Ste
 
 
 def stake_on_chain(obs: Observed, cfg: Config) -> bool:
-    """The coldkey's stake on the validator is worth at least half the planned stake. (The
-    owner cut also lands there, but only as dust in the minutes a resume usually takes.)"""
-    return obs.chain_stake_tao >= 0.5 * cfg.stake_tao
+    """The coldkey's stake on the validator is worth at least half the planned stake, and no
+    recorded add_stake failed after the last successful one. (The owner cut and price moves can
+    lift the position over the threshold on their own; a recorded failure is the better fact.)"""
+    return obs.chain_stake_tao >= 0.5 * cfg.stake_tao and not obs.stake_failed_last
+
+
+def stake_failed_last(state: dict) -> bool:
+    settled = [e for e in state.get("extrinsics", []) if e.get("step") == "add_stake"
+               and e.get("status") not in ("pending", "adopted")]
+    return bool(settled) and not settled[-1].get("success") and \
+        settled[-1].get("status") != "assumed"
+
+
+class OutcomeUnknown(RuntimeError):
+    """Submitted, but whether it landed is unknown: its pending entry stays charged; re-run
+    (it waits out the era and resolves the entry from the chain)."""
+
+
+def outcome(res) -> str:
+    """`included` (an extrinsic id: success or a dispatch error, fee paid), `rejected` (a
+    definite pool rejection: no id, an error, no unknown flag; it cost nothing), else `unknown`
+    (SDK `submission_outcome_unknown`, or no evidence either way): it may have landed."""
+    if res.extrinsic_id:
+        return "included"
+    data = getattr(res, "data", None) or {}
+    if (not res.success and not data.get("submission_outcome_unknown")
+            and getattr(res, "error", None) is not None):
+        return "rejected"
+    return "unknown"
 
 
 def total_cost(steps: list[Step], cfg: Config) -> float:
@@ -361,7 +388,7 @@ async def observe(client, owner, miners: dict, state: dict) -> Observed:
         price = float((await client.read("alpha_price", netuid=netuid))["tao_per_alpha"])
     return Observed(balance, netuid, first is not None, registered, staked, burn,
                     int(hp.get("burn_half_life") or 360), lock, validator_registered=vhot in on,
-                    chain_stake_tao=alpha * price)
+                    chain_stake_tao=alpha * price, stake_failed_last=stake_failed_last(state))
 
 
 async def _last_registered(client) -> int:
@@ -395,17 +422,22 @@ async def _recent_winning_tips(client, n: int = 6) -> list[dict]:
 async def _tracked(client, state: dict, step: str, worst_tao: float, head: int, send,
                    *, era: int = 256, **extra):
     """Persist a pending entry (worst case) before `send()`, then settle it: included → the
-    recorded real cost; never included → dropped; `send()` raised → left pending (it may have
-    landed; a re-run resolves it from the chain once its era is over)."""
+    recorded real cost; a definite pool rejection → dropped; an unknown outcome (or `send()`
+    raised) → left pending and charged, and the run stops (OutcomeUnknown): a re-run waits out the
+    era and resolves it from the chain."""
     pending = add_pending(state, step, worst_tao, valid_until=head + era)
     _save_state(state)
     res = await send()
+    kind = outcome(res)
+    if kind == "unknown":
+        _log(f"outcome unknown: {step}; kept pending (charged {worst_tao} TAO); stopping")
+        raise OutcomeUnknown(f"{step}: submission outcome unknown; re-run to resolve it")
     state["extrinsics"].remove(pending)
-    if res.extrinsic_id:
+    if kind == "included":
         await _record(client, state, step, res, **extra)
     else:
         _save_state(state)
-        _log(f"not included: {step} {res.message or ''}")
+        _log(f"not included (pool rejected): {step} {res.message or ''}")
     return res
 
 
@@ -439,14 +471,42 @@ def _guard(client_balance: float, spent: float, step: Step, cfg: Config) -> None
                           f"(balance {client_balance:.4f})")
 
 
+def _assume_registered(state: dict, netuid: int) -> None:
+    """The chain shows our subnet: any pending register_subnet entry becomes `assumed` (still
+    charged at its worst case). With none, the next run's adopt_unrecorded charges it."""
+    for e in state.get("extrinsics", []):
+        if e.get("step") == "register_subnet" and e.get("status") == "pending":
+            e["status"] = "assumed"
+            e["netuid"] = netuid
+    state["netuid"] = netuid
+    _save_state(state)
+    _log(f"netuid={netuid} (found on chain)")
+
+
 async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> int:
-    """Sign ahead, send when the head is the block before the window opens. Tip per window."""
+    """Sign ahead, send when the head is the block before the window opens. Tip per window.
+
+    Before each window the chain is asked first: a subnet we own (an earlier submit whose outcome
+    was unknown, or a reported failure that landed after all) is returned, never registered
+    again. Pending entries are dropped only when a chain read made after their era shows no owned
+    subnet. A lost window (definite pool rejection) or an unknown outcome moves on to the next
+    window; an on-chain dispatch error raises."""
     import bittensor as bt
 
     call = await client.compose(bt.calls.SubtensorModule.register_network(
         hotkey=owner.hotkeypub.ss58_address))
     cold = owner.coldkey  # loads the key file (never printed)
+    vhot = owner.hotkeypub.ss58_address
     for attempt in range(cfg.windows):
+        head0 = await client.block()  # read before the chain check: entries expired by now
+        found = await _find_subnet(client, cold.ss58_address, vhot, state)
+        if found is not None:
+            _assume_registered(state, found)
+            return found
+        for e in [x for x in state.get("extrinsics", []) if x.get("step") == "register_subnet"
+                  and x.get("status") == "pending" and head0 > int(x.get("valid_until") or 0)]:
+            state["extrinsics"].remove(e)  # past its era and the chain shows no subnet
+            _save_state(state)
         tip = tip_for_attempt(attempt, cfg)
         last = await _last_registered(client)
         open_at = next_window(last, NETWORK_RATE_LIMIT, await client.block())
@@ -471,38 +531,36 @@ async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> 
                 break
             await asyncio.sleep(2.0 if head >= open_at - 5 else 30.0)
         _log(f"head {head}: sending")
-        # an earlier window's attempt that was never confirmed: past its era it can't land
-        for e in [x for x in state.get("extrinsics", []) if x.get("step") == "register_subnet"
-                  and x.get("status") == "pending" and head > int(x.get("valid_until") or 0)]:
-            state["extrinsics"].remove(e)
         lock = float((await client.read("subnet_registration_cost")).tao)
         if lock > cfg.max_lock_tao + 1e-12:
             _log(f"lock rose to {lock} TAO (someone registered first); waiting for the next window")
             continue
         bal = await balance()
         _guard(bal, spent_so_far(state, bal), Step("register_subnet", lock + tip), cfg)
-        # persisted before the submit: if we die or the RPC call raises, it is charged in full
+        # persisted before the submit: if we die or the outcome is unknown, it is charged in full
         pending = add_pending(state, "register_subnet", lock + tip + cfg.fee_tao,
                               valid_until=signed_at + 32)
         _save_state(state)
         try:
             res = await asyncio.wait_for(client.submit_signature(
                 unsigned, sig, wait_for_inclusion=True, wait_for_finalization=False), 120)
-        except Exception as exc:  # pool rejection or dropped: someone else took the window
-            _log(f"window lost or unconfirmed ({type(exc).__name__}: {str(exc)[:160]})")
+            kind = outcome(res)
+        except Exception as exc:  # timed out or the transport raised: it may have landed
+            _log(f"submit raised ({type(exc).__name__}: {str(exc)[:160]})")
+            res, kind = None, "unknown"
+        if kind == "unknown":
+            _log("outcome unknown: kept pending (charged); checking the chain")
             await asyncio.sleep(24.0)
-            found = await _find_subnet(client, cold.ss58_address, owner.hotkeypub.ss58_address,
-                                       state)
-            if found is not None:  # it landed after all (the mortal era ends 32 blocks on)
-                state["extrinsics"].remove(pending)
-                state["netuid"] = found
-                state["extrinsics"].append(
-                    {"step": "register_subnet", "success": True, "netuid": found, "tip_tao": tip,
-                     "lock_tao": lock, "note": "inclusion seen on chain, not by the client"})
-                _save_state(state)
+            found = await _find_subnet(client, cold.ss58_address, vhot, state)
+            if found is not None:
+                _assume_registered(state, found)
                 return found
-            continue  # stays pending (charged) until its era is over
+            continue  # the next window asks the chain first; the entry stays charged till then
         state["extrinsics"].remove(pending)
+        if kind == "rejected":
+            _save_state(state)
+            _log(f"window lost (pool rejected: {res.message or ''}); trying the next window")
+            continue
         entry = await _record(client, state, "register_subnet", res, tip_tao=tip, lock_tao=lock)
         if not res.success:
             raise RuntimeError(f"register_network failed on chain: {res.message}")
@@ -516,8 +574,7 @@ async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> 
                 elif isinstance(attrs, dict):
                     netuid = int(attrs.get("netuid", attrs.get("0")))
         if netuid is None:  # fall back to the chain: the subnet the validator hotkey owns
-            netuid = await _find_subnet(client, cold.ss58_address, owner.hotkeypub.ss58_address,
-                                        state)
+            netuid = await _find_subnet(client, cold.ss58_address, vhot, state)
         if netuid is None:
             raise RuntimeError("registered, but could not find the netuid; see testnet.json")
         entry["netuid"] = netuid
