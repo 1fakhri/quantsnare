@@ -5,6 +5,7 @@ import verdictsFixture from "./fixtures/verdicts-latest.json";
 import { canonicalJson } from "./canonical";
 import {
   FeedUnavailableError,
+  forgetFeedFailures,
   getIncentiveSeries,
   getMinersView,
   MINERS_LOOKBACK_ROUNDS,
@@ -471,18 +472,20 @@ describe("getMinersView (the /miners page: series + a 10-round lookback)", () =>
     expect(view.rounds.map((r) => r.id)).toEqual([3, 1]);
   });
 
-  it("a round that fails to load is left out and logged, not fatal", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  it("an unreachable round fails the view rather than returning a short count", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     serve(history(3));
     const real = fetch;
+    let down = true;
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-      if (String(url).endsWith("rounds/1.json")) throw new TypeError("down");
+      if (down && String(url).endsWith("rounds/1.json")) throw new TypeError("down");
       return real(url, init);
     }));
-    const view = await getMinersView();
-    expect(view.rounds.map((r) => r.id)).toEqual([3, 2]);
-    expect(view.chains[1]).toBeUndefined();
-    expect(warn.mock.calls.join(" ")).toContain("round 1 left out");
+    await expect(getMinersView()).rejects.toBeInstanceOf(FeedUnavailableError);
+    // the failure is not cached: once the store answers, all three count again
+    down = false;
+    forgetFeedFailures();
+    expect((await getMinersView()).rounds.map((r) => r.id)).toEqual([3, 2, 1]);
   });
 
   it("no index: nothing else is read", async () => {

@@ -36,3 +36,13 @@ describe("IncentivePreview lag copy (review M3): the /miners phrasing, no on-cha
     expect(container.textContent).not.toMatch(/on-chain at the start|tempo/);
   });
 });
+
+describe("IncentivePreview: recorded zero is not 'nothing recorded'", () => {
+  it("states the recorded zero and its round, with no share bars and no claimed cause", () => {
+    const { container } = render(<IncentivePreview shares={{ roundId: 12, rows: [] }} />);
+    expect(screen.getByTestId("incentive-zero").textContent).toBe("Recorded as of round 12: 0.0% incentive for every miner kind.");
+    expect(container.textContent).toContain("Incentive share · round 12");
+    expect(container.textContent).not.toMatch(/No incentive recorded|because|emissions/);
+    expect(screen.queryAllByTestId("share")).toHaveLength(0);
+  });
+});

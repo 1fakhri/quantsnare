@@ -406,21 +406,16 @@ export function makeFeed(read: DocReader) {
 
   /**
    * The index's revealed rounds (at most 50, each cached 24 h): only a round's own document says
-   * which chain it ran on. A round that fails to load is left out of every figure.
+   * which chain it ran on. A missing or malformed document is left out of every figure. An
+   * unreachable store throws: a short count must never be rendered and cached as the real one (ISR
+   * keeps the last good page instead).
    */
   async function getHistory(index: PublicIndex): Promise<History> {
     const ids = byIdDesc(index)
       .filter((r) => r.status === "revealed")
       .map((r) => r.id);
-    const looked = await Promise.all(
-      ids.map((id) =>
-        readRound(id, index).catch((err: unknown) => {
-          console.warn(`[data] round ${id} left out: ${(err as Error).message}`);
-          return null;
-        }),
-      ),
-    );
-    const rounds = looked.flatMap((l) => (l?.round ? [l.round] : []));
+    const looked = await Promise.all(ids.map((id) => readRound(id, index)));
+    const rounds = looked.flatMap((l) => (l.round ? [l.round] : []));
     const chains: Record<number, RoundChain> = {};
     for (const r of rounds) chains[r.id] = { network: r.network, netuid: r.netuid };
     return { rounds, chains, scope: chainScope(index, chains) };

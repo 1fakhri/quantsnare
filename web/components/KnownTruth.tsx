@@ -1,4 +1,5 @@
 import { REFERENCE_SLUG } from "@/lib/board";
+import { chainAdjective, roundsPhrase } from "@/lib/scope";
 import type { KnownTruth as KnownTruthResult } from "@/lib/data";
 import { Chip } from "./Chip";
 import { EmptyState } from "./EmptyState";
@@ -9,14 +10,14 @@ import { EmptyState } from "./EmptyState";
  * reference named is the one that round used (a stand-in when the usual one failed its health
  * check); rounds written before the document recorded it name the standing reference.
  */
-export function KnownTruth({ kt, latestRoundId }: { kt: KnownTruthResult; latestRoundId: number | null }) {
+export function KnownTruth({ kt, latestRoundId, chain }: { kt: KnownTruthResult; latestRoundId: number | null; chain: string }) {
   if (kt.roundId === null) {
     return (
       <EmptyState
         title={
           kt.scanned === 0
-            ? "No revealed round could be checked yet"
-            : `No declared-fp4 endpoint was sampled in the last ${kt.scanned === 1 ? "round" : `${kt.scanned} rounds`}`
+            ? `No revealed ${chainAdjective(chain)} round could be checked yet`
+            : `No declared-fp4 endpoint was sampled in the last ${kt.scanned === 1 ? `${chainAdjective(chain)} round` : roundsPhrase(kt.scanned, chain)}`
         }
         body="This check only shows real rows. It returns once a round samples a target that declares fp4."
       />

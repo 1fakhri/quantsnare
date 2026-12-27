@@ -153,7 +153,7 @@ test.describe("every state renders", () => {
     ["failed", /Round 4 did not complete/],
     ["stale", /Round 4 didn't reveal: the validator may be offline/],
     ["no-valid", /Round 4 opened no valid verdicts/],
-    ["no-fp4", /No declared-fp4 endpoint was sampled in the last 5 rounds/],
+    ["no-fp4", /No declared-fp4 endpoint was sampled in the last 5 testnet rounds/],
     ["empty", /No verdicts yet/],
     ["error", /Couldn't reach the round feed\./],
   ];

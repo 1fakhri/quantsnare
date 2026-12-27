@@ -1,6 +1,6 @@
 import type { Pooled } from "@/lib/board";
 import { pct, usd, usdCompact } from "@/lib/format";
-import { chainAdjective, roundsPhrase } from "@/lib/scope";
+import { chainAdjective, roundRange, roundsPhrase } from "@/lib/scope";
 import { CountUp } from "./CountUp";
 
 type HeroNumberProps = {
@@ -22,6 +22,10 @@ type HeroNumberProps = {
   /** The current chain in words, and the same figures for the local-chain rounds that don't count. */
   chain: string;
   history?: Pooled | null;
+  /** Local-chain rounds left out of `history` because they opened no valid verdicts, ascending. */
+  unscored?: number[];
+  /** The rounds `history` does count, so a range of unscored ones never spans them. */
+  scored?: ReadonlySet<number>;
   /** A newer revealed round that opened no valid verdicts (the hero fell back from it). */
   fallbackFrom: number | null;
   /** What the signed buyer list holds (its round, the flagged slugs, real providers checked). */
@@ -38,7 +42,7 @@ const unavailable = (n: number) => (n > 0 ? ` (${n} unavailable)` : "");
  * pooled figure on its own lead-size line, and what this round's buyer list actually contains, so the
  * test-harness number is never read as the buyer output.
  */
-export function HeroNumber({ hero, cost, pooled, chain, history = null, fallbackFrom, buyerList, revealedAtMs = null }: HeroNumberProps) {
+export function HeroNumber({ hero, cost, pooled, chain, history = null, unscored = [], scored = new Set<number>(), fallbackFrom, buyerList, revealedAtMs = null }: HeroNumberProps) {
   if (!hero) {
     return (
       <div>
@@ -50,7 +54,7 @@ export function HeroNumber({ hero, cost, pooled, chain, history = null, fallback
           No {history ? `${chainAdjective(chain)} round` : "round"} has produced valid verdicts yet
           {fallbackFrom !== null ? `: round ${fallbackFrom} opened none.` : "."}
         </p>
-        {history && <HistoryLine history={history} lead="On a local chain before that" />}
+        {history && <HistoryLine history={history} unscored={unscored} scored={scored} lead="Earlier," />}
       </div>
     );
   }
@@ -93,7 +97,7 @@ export function HeroNumber({ hero, cost, pooled, chain, history = null, fallback
           accusations.
         </p>
       )}
-      {history && <HistoryLine history={history} lead={pooled ? "Plus" : "Earlier"} />}
+      {history && <HistoryLine history={history} unscored={unscored} scored={scored} lead={pooled ? "Plus" : "Earlier,"} />}
       <p className="mt-3 font-mono text-label text-fg-3">
         {hero.nPlants} planted faults · {hero.nControls} known-clean controls{unavailable(hero.controlsUnavailable)}
       </p>
@@ -118,14 +122,15 @@ export function HeroNumber({ hero, cost, pooled, chain, history = null, fallback
 }
 
 /** The local-chain history, secondary to the current chain's figure and never pooled with it. */
-function HistoryLine({ history, lead }: { history: Pooled; lead: string }) {
+function HistoryLine({ history, unscored, scored, lead }: { history: Pooled; unscored: number[]; scored: ReadonlySet<number>; lead: string }) {
   return (
     <p data-testid="hero-history" className="mt-1 text-pretty text-meta text-fg-3">
       {lead} {roundsPhrase(history.rounds, "local chain", "scored")}:{" "}
       <span className="font-mono tabular-nums">
         {history.caught}/{history.plants}
       </span>{" "}
-      caught at <span className="font-mono tabular-nums">{pct(history.falseAccusationPct)}</span> false accusations.
+      caught at <span className="font-mono tabular-nums">{pct(history.falseAccusationPct)}</span> false accusations
+      {unscored.length > 0 && ` (${roundRange(unscored, scored).toLowerCase()} had no valid verdicts)`}.
     </p>
   );
 }

@@ -105,6 +105,6 @@ describe("HeroNumber: the current chain's figure and the local history", () => {
       <HeroNumber hero={null} cost={null} chain="testnet" pooled={null} history={history} fallbackFrom={null} buyerList={null} />,
     );
     expect(container.textContent).toContain("No testnet round has produced valid verdicts yet.");
-    expect(screen.getByTestId("hero-history").textContent).toMatch(/^On a local chain before that 9 scored local-chain rounds: /);
+    expect(screen.getByTestId("hero-history").textContent).toBe("Earlier, 9 scored local-chain rounds: 66/88 caught at 0% false accusations.");
   });
 });

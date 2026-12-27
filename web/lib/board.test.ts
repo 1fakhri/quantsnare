@@ -270,7 +270,8 @@ describe("tables", () => {
   });
 
   it("incentive shares: the last recorded round per kind; null when nothing is recorded", () => {
-    expect(incentiveShares(index([]), ALL)).toBeNull(); // the live index: all zeros
+    expect(incentiveShares(index([], { incentive: {} }), ALL)).toBeNull(); // nothing recorded
+    expect(incentiveShares(index([]), ALL)).toEqual({ roundId: 1, rows: [] }); // recorded, all zero
     const shares = incentiveShares(
       index([], {
         incentive: {

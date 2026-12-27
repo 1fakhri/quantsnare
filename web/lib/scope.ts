@@ -43,7 +43,7 @@ export const chainAdjective = (chain: string) => (chain === LOCAL ? "local-chain
 export const roundsPhrase = (n: number, chain: string, qualifier = "") =>
   `${n} ${qualifier ? `${qualifier} ` : ""}${chainAdjective(chain)} round${n === 1 ? "" : "s"}`;
 
-/** "Round 4", "Rounds 1–10"; a list of runs when current-chain rounds sit in between. */
+/** "Round 4", "Rounds 1–10"; a list of runs when a round in `current` sits in between. */
 export function roundRange(ids: number[], current: ReadonlySet<number>): string {
   const runs: [number, number][] = [];
   for (const id of [...ids].sort((a, b) => a - b)) {

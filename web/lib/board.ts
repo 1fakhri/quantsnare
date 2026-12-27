@@ -372,7 +372,10 @@ export function closestCall(rows: VerdictRow[]): { slug: string; p: number; stat
 
 export type IncentiveShares = { roundId: number; rows: { kind: string; label: string; share: number }[] };
 
-/** Each kind's share of the incentive at the last recorded round among `ids` (lagged one round); null if all zero. */
+/**
+ * Each kind's share of the incentive at the last recorded round among `ids` (lagged one round).
+ * null: nothing recorded. No rows: recorded, and 0 for every kind.
+ */
 export function incentiveShares(index: PublicIndex, ids: ReadonlySet<number>): IncentiveShares | null {
   const entries = Object.entries(index.incentive).map(([kind, pts]) => [kind, pts.filter((p) => ids.has(p.round_id))] as const);
   const recorded = entries.flatMap(([, pts]) => pts.map((p) => p.round_id));
@@ -382,7 +385,7 @@ export function incentiveShares(index: PublicIndex, ids: ReadonlySet<number>): I
     .map(([kind, pts]) => ({ kind, value: pts.find((p) => p.round_id === roundId)?.value ?? 0 }))
     .sort((a, b) => kindRank(a.kind) - kindRank(b.kind) || a.kind.localeCompare(b.kind));
   const total = values.reduce((s, v) => s + Math.max(0, v.value), 0);
-  if (total <= 0) return null;
+  if (total <= 0) return { roundId, rows: [] };
   return {
     roundId,
     rows: values.map((v) => ({ kind: v.kind, label: KIND_LABEL[v.kind] ?? v.kind, share: Math.max(0, v.value) / total })),

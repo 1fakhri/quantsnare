@@ -16,7 +16,7 @@ export function IncentivePreview({ shares }: { shares: IncentiveShares | null })
           Incentive by round →
         </a>
       </div>
-      {shares ? (
+      {shares?.rows.length ? (
         <>
           <ul className="flex flex-col gap-3 px-5 py-4">
             {shares.rows.map((r) => (
@@ -41,6 +41,16 @@ export function IncentivePreview({ shares }: { shares: IncentiveShares | null })
           <p className="border-t border-line px-5 py-3 text-meta text-fg-3">
             Incentive is read at the start of the next round: round N&apos;s weights show up in incentive one round
             later. Round {shares.roundId} is the newest share there is.
+          </p>
+        </>
+      ) : shares ? (
+        <>
+          <p data-testid="incentive-zero" className="px-5 py-6 text-meta text-fg-2">
+            Recorded as of round {shares.roundId}: <span className="font-mono tabular-nums text-fg-1">{incentivePct(0)}</span>{" "}
+            incentive for every miner kind.
+          </p>
+          <p className="border-t border-line px-5 py-3 text-meta text-fg-3">
+            Incentive is read at the start of the next round: round N&apos;s weights show up in incentive one round later.
           </p>
         </>
       ) : (

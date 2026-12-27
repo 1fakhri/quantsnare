@@ -195,9 +195,9 @@ describe("Home: every state (dev fixtures)", () => {
     expect(firstRow.textContent).toMatch(/of 9 agree/);
   });
 
-  it("no declared-fp4 target in the last 5 rounds: the known-truth empty state", async () => {
+  it("no declared-fp4 target in the last 5 testnet rounds: the known-truth empty state", async () => {
     const { container } = await renderState("no-fp4");
-    expect(container.textContent).toContain("No declared-fp4 endpoint was sampled in the last 5 rounds");
+    expect(container.textContent).toContain("No declared-fp4 endpoint was sampled in the last 5 testnet rounds");
   });
 
   it("empty fixture: the no-data state", async () => {
@@ -305,5 +305,47 @@ describe("Home: figures count the current chain's rounds only", () => {
     await renderLive();
     expect(screen.getByTestId("hero-pooled").textContent).toMatch(/^Over 4 local-chain rounds: 36\/40 caught/);
     expect(screen.queryByTestId("hero-history")).toBeNull();
+  });
+});
+
+describe("Home: the incentive card and the local history's footnote", () => {
+  const ids = [4, 3, 2, 1];
+  const headline = { caught_pct: 90, false_accusation_pct: 0, n_plants: 10, n_controls: 4 };
+  /** Rounds 1-2 local (round 2 opened nothing), 3-4 testnet with `testnet` as their incentive. */
+  const serveZero = (testnet: number[]) =>
+    serve({
+      "index.json": {
+        ...indexFixture,
+        status: "running",
+        network: "test",
+        netuid: 803,
+        rounds: ids.map((id) => ({ ...indexFixture.rounds[0], id, headline: id === 2 ? null : headline })),
+        incentive: { reference: [1, ...testnet].map((id) => ({ round_id: id, value: id === 1 ? 0.4 : 0 })) },
+      },
+      ...Object.fromEntries(
+        ids.map((id) => [
+          `rounds/${id}.json`,
+          { ...roundFixture, id, network: id < 3 ? "ws://chain:9944" : "test", netuid: id < 3 ? 2 : 803, plan: { ...roundFixture.plan, round_id: id } },
+        ]),
+      ),
+    });
+
+  it("testnet recorded all zero: says so for that round, not 'no incentive recorded'", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    serveZero([3, 4]);
+    const { container } = await renderHome();
+    expect(screen.getByTestId("incentive-zero").textContent).toContain("Recorded as of round 4: 0.0%");
+    expect(container.textContent).not.toContain("No incentive recorded yet");
+    expect(screen.getByTestId("hero-history").textContent).toBe(
+      "Plus 1 scored local-chain round: 9/10 caught at 0% false accusations (round 2 had no valid verdicts).",
+    );
+  });
+
+  it("no testnet point at all: nothing recorded, the local share is not shown as testnet's", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    serveZero([]);
+    const { container } = await renderHome();
+    expect(container.textContent).toContain("No incentive recorded yet");
+    expect(screen.queryByTestId("incentive-zero")).toBeNull();
   });
 });

@@ -34,7 +34,7 @@ import { feedSourceFor } from "@/lib/devFixtures";
 import { drandRoundTimeMs } from "@/lib/drand";
 import type { ChainScope } from "@/lib/scope";
 import { formatP, modelDisplayName } from "@/lib/format";
-import type { RevealedRound, Scoreboard } from "@/lib/schema";
+import type { PublicIndex, RevealedRound, Scoreboard } from "@/lib/schema";
 import { FLAG_P, ignoreListSnippet, ignoreSlugs } from "@/lib/status";
 
 /*
@@ -111,6 +111,12 @@ export default async function Home({ searchParams }: PageProps<"/">) {
       heroRevealedAtMs={heroRound ? drandRoundTimeMs(heroRound.reveal_drand_round) : null}
     />
   );
+}
+
+/** The local-chain history's rounds that did (or didn't) open valid verdicts, ascending. */
+function localRounds(index: PublicIndex, scope: ChainScope, scored: boolean): number[] {
+  const ids = new Set(index.rounds.flatMap((r) => (r.status === "revealed" && !!r.headline === scored ? [r.id] : [])));
+  return scope.local.filter((id) => ids.has(id));
 }
 
 /* ------------------------------------------------------------------ shared pieces */
@@ -294,6 +300,8 @@ function Board({ sb, scope, nowMs, fixture, hero, fallbackFrom, cost, buyerList,
                 pooled={pooledHeadline(index, scope.current)}
                 chain={scope.chain}
                 history={pooledHeadline(index, new Set(scope.local))}
+                unscored={localRounds(index, scope, false)}
+                scored={new Set(localRounds(index, scope, true))}
                 fallbackFrom={fallbackFrom}
                 buyerList={buyerList}
                 revealedAtMs={heroRevealedAtMs}
@@ -377,7 +385,7 @@ function Board({ sb, scope, nowMs, fixture, hero, fallbackFrom, cost, buyerList,
           title="Known-truth check"
           lede="An endpoint that honestly declares fp4 isn't serving the BF16 weights the model is listed with, so the network should flag it. Real rows only."
         >
-          <KnownTruth kt={knownTruth} latestRoundId={latestRevealed?.id ?? null} />
+          <KnownTruth kt={knownTruth} latestRoundId={latestRevealed?.id ?? null} chain={scope.chain} />
         </Section>
 
         <section aria-labelledby="how" className="border-t border-line py-16 md:py-24">
