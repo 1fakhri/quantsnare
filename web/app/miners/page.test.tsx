@@ -55,14 +55,14 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Incentive by miner kind");
     expect(screen.getByText("LOCAL CHAIN")).toBeTruthy();
     expect(screen.getByTestId("incentive-headline").textContent).toBe(
-      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then.",
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind.",
     );
     // the repo is private until submission: the primary never leads to a 404
     const cta = screen.getByRole("link", { name: "Run a miner" });
     expect(cta.getAttribute("href")).toBe("https://github.com/1fakhri/quantsnare#run-a-miner");
     // M7: no 300 px frame around one grey dot; a compact notice, and the table is the first block
     expect(screen.getByTestId("chart-notice").textContent).toContain(
-      "Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then. The chart starts at the first non-zero round.",
+      "Incentive from the chain is 0 for every kind as of round 1. The chart starts at the first non-zero round.",
     );
     expect(screen.queryByRole("group", { name: /incentive by round chart/i })).toBeNull();
     expect(container.querySelector("path[data-line], circle[data-dot], [data-coincident]")).toBeNull();
@@ -113,7 +113,7 @@ describe("/miners: live data path (round 1 on the local chain)", () => {
     await renderMiners();
     const headline = screen.getByTestId("incentive-headline").textContent!;
     expect(headline).toBe(
-      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then. " +
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind. " +
         "Round 2's weights were set and show up in incentive one round later.",
     );
     const notice = screen.getByTestId("chart-notice").textContent!;
@@ -172,7 +172,7 @@ describe("/miners: every state (dev fixtures)", () => {
   it("all-zero over several rounds: the notice, not a plot of flat lines", async () => {
     const { container } = await renderState("incentive-zero");
     expect(container.querySelectorAll("path[data-line]")).toHaveLength(0);
-    expect(screen.getByTestId("chart-notice").textContent).toMatch(/Incentive from the chain is 0 for every kind in all \d+ recorded rounds \(\d+–\d+\): no validator weights had reached it by then\. The chart/);
+    expect(screen.getByTestId("chart-notice").textContent).toMatch(/Incentive from the chain is 0 for every kind in all \d+ recorded rounds \(\d+–\d+\)\. The chart/);
     // every published weight is 0 (never set): the table claims no last weight
     const table = screen.getByRole("table", { name: /per-miner/i });
     for (const c of table.querySelectorAll("[data-weight]")) expect(c.textContent).toMatch(/—$/);

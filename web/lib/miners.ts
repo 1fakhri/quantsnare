@@ -163,7 +163,7 @@ export function incentiveHeadline(series: Series[], lastWeightRound: number | nu
   const total = [...at.values()].reduce((a, b) => a + b, 0);
   const lead = `After round ${roundId}, `;
   if (total <= 0) {
-    const text = `Incentive shown is from the chain as of round ${roundId}: 0 for every miner kind, because no validator weights had reached it by then.`;
+    const text = `Incentive shown is from the chain as of round ${roundId}: 0 for every miner kind.`;
     return { roundId, allZero: true, text: withPending(text, roundId, lastWeightRound) };
   }
   const share = (k: SeriesKind) => incentivePct((at.get(k) ?? 0) / total);
@@ -343,7 +343,7 @@ export function chartNotice(series: Series[], lastWeightRound: number | null = n
   const last = ids[ids.length - 1];
   if (allZero) {
     const span = ids.length === 1 ? `as of round ${last}` : `in all ${ids.length} recorded rounds (${first}–${last})`;
-    const text = `Incentive from the chain is 0 for every kind ${span}: no validator weights had reached it by then.`;
+    const text = `Incentive from the chain is 0 for every kind ${span}.`;
     return { kind: "zero", text: `${withPending(text, last, lastWeightRound)} The chart starts at the first non-zero round.` };
   }
   if (ids.length === 1) {

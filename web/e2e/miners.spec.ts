@@ -168,7 +168,7 @@ test.describe("/miners", () => {
       await open(page, "/miners?fixture=local");
       await expect(chart(page)).toHaveCount(0);
       const notice = page.getByTestId("chart-notice");
-      await expect(notice).toContainText("Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then.");
+      await expect(notice).toContainText("Incentive from the chain is 0 for every kind as of round 1.");
       expect((await notice.boundingBox())!.height).toBeLessThan(160);
       const minersTop = (await page.locator("#miners").boundingBox())!.y;
       expect(minersTop).toBeLessThan((await notice.boundingBox())!.y);

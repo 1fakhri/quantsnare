@@ -93,7 +93,7 @@ describe("incentiveHeadline (from the last recorded round, never inventing a cla
     const h = incentiveHeadline([s("reference", 0), s("copier", 0)])!;
     expect(h.allZero).toBe(true);
     expect(h.text).toBe(
-      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then.",
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind.",
     );
     expect(h.text).not.toMatch(/earns/);
   });
@@ -102,7 +102,7 @@ describe("incentiveHeadline (from the last recorded round, never inventing a cla
     // incentive recorded for round 1 (read as round 2 starts); round 2 set weights (the table's "Last weight set · round 2")
     const h = incentiveHeadline([s("reference", 0), s("copier", 0)], 2)!;
     expect(h.text).toBe(
-      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then. " +
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind. " +
         "Round 2's weights were set and show up in incentive one round later.",
     );
     expect(h.text).not.toMatch(/aren't applied|not on-chain/);
@@ -118,7 +118,7 @@ describe("incentiveHeadline (from the last recorded round, never inventing a cla
     // incentive as of round 1 is all 0, and round 1 is the newest weight set: its weights aren't in that read yet
     const h = incentiveHeadline([s("reference", 0)], 1)!;
     expect(h.text).toBe(
-      "Incentive shown is from the chain as of round 1: 0 for every miner kind, because no validator weights had reached it by then. " +
+      "Incentive shown is from the chain as of round 1: 0 for every miner kind. " +
         "Round 1's weights were set and show up in incentive one round later.",
     );
     expect(chartNotice([s("reference", 0), s("copier", 0)], 1)!.text).toContain(
@@ -333,20 +333,20 @@ describe("chartNotice (M7): a compact notice replaces an empty-looking plot", ()
   it("one round, all zero", () => {
     expect(chartNotice([s("reference", 0), s("copier", 0)])).toEqual({
       kind: "zero",
-      text: "Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then. The chart starts at the first non-zero round.",
+      text: "Incentive from the chain is 0 for every kind as of round 1. The chart starts at the first non-zero round.",
     });
   });
 
   it("one round, all zero, a newer weight set (the live state): names that round", () => {
     expect(chartNotice([s("reference", 0), s("copier", 0)], 2)!.text).toBe(
-      "Incentive from the chain is 0 for every kind as of round 1: no validator weights had reached it by then. " +
+      "Incentive from the chain is 0 for every kind as of round 1. " +
         "Round 2's weights were set and show up in incentive one round later. The chart starts at the first non-zero round.",
     );
   });
 
   it("several rounds, all zero", () => {
     expect(chartNotice([s("reference", 0, 0, 0)])!.text).toBe(
-      "Incentive from the chain is 0 for every kind in all 3 recorded rounds (1–3): no validator weights had reached it by then. The chart starts at the first non-zero round.",
+      "Incentive from the chain is 0 for every kind in all 3 recorded rounds (1–3). The chart starts at the first non-zero round.",
     );
     expect(chartNotice([s("reference", 0, 0, 0)], 2)!.text).not.toMatch(/weights were set/); // an older set
   });
