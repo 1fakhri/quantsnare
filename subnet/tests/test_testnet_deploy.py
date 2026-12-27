@@ -605,7 +605,8 @@ def reg(td, tmp_path, monkeypatch):
 
 
 async def test_register_unknown_outcome_that_landed_is_assumed_not_re_sent(td, reg):
-    client = _RegClient([_Res(False, unknown=True)], lands_after=1)
+    # finds: w1 start, w1 before the send, then the check after the unknown outcome sees it
+    client = _RegClient([_Res(False, unknown=True)], lands_after=2)
     state = {"extrinsics": []}
     assert await reg(client, state) == 803
     assert client.submits == 1
@@ -617,7 +618,8 @@ async def test_register_unknown_outcome_that_landed_is_assumed_not_re_sent(td, r
 async def test_registration_landing_after_a_reported_failure_is_never_re_registered(td, reg):
     """Commit review of 996fca1: the next window first asks the chain; a subnet found there is
     `assumed` (still charged) and returned, never registered a second time."""
-    client = _RegClient([_Res(False, unknown=True), _Res(True, "9-1")], lands_after=2)
+    # finds: w1 start, w1 before the send, w1 after the unknown outcome; w2 start sees it
+    client = _RegClient([_Res(False, unknown=True), _Res(True, "9-1")], lands_after=3)
     state = {"extrinsics": []}
     assert await reg(client, state) == 803
     assert client.submits == 1  # the second window found it on chain instead of sending again
@@ -627,8 +629,8 @@ async def test_registration_landing_after_a_reported_failure_is_never_re_registe
 
 async def test_a_lost_window_tries_the_next_one(td, reg):
     """A definite pool rejection (someone else's registration won the block) is not an abort."""
-    # finds: window 1 start, window 2 start, then the netuid lookup after the success lands it
-    client = _RegClient([_Res(False), _Res(True, "9-1")], lands_after=2)
+    # finds: start and before-send of windows 1 and 2, then the netuid lookup after the success
+    client = _RegClient([_Res(False), _Res(True, "9-1")], lands_after=4)
     state = {"extrinsics": []}
     assert await reg(client, state) == 803
     assert client.submits == 2
@@ -659,3 +661,96 @@ async def test_a_failed_stake_after_the_last_success_overrides_the_chain(td):
                                                                        amount_tao=0.2)]}
     obs = await td.observe(client, _Owner(), MINER_SS58, retried)
     assert td.plan_steps(obs, cfg, list(MINER_SS58)) == []
+
+
+# ---- fix round 4: a landed pending stake is never re-staked; lost windows survive the wait ----
+
+async def test_failed_then_pending_stake_that_landed_is_not_staked_again(td):
+    """B-1: a recorded failed add_stake, then a retry whose outcome was unknown but which landed.
+    The pending entry resolves from the chain position snapshotted before its submit, not from
+    the failed-last override: it becomes `assumed`, and no second stake is planned."""
+    cfg = td.Config()
+    state = {"netuid": 803, "extrinsics": [*DEPLOYED[:-1], _ext("add_stake", success=False,
+                                                                 fee_tao=0.0008)]}
+    td.add_pending(state, "add_stake", 0.202, valid_until=100, stake_before_alpha=100.0)
+    client = _FakeClient("5Cold", "5Val", MINER_SS58, stake_alpha=700.0, price=0.0004)
+    obs = await td.observe(client, _Owner(), MINER_SS58, state)
+    td.resolve_pending(state, obs, head=200, cfg=cfg)
+    stakes = [(e.get("success"), e.get("status")) for e in state["extrinsics"]
+              if e["step"] == "add_stake"]
+    assert stakes == [(False, None), (None, "assumed")]
+    assert not obs.stake_failed_last and obs.staked  # recomputed after the resolution
+    assert td.adopt_unrecorded(state, obs, cfg, list(MINER_SS58)) == []
+    assert td.plan_steps(obs, cfg, list(MINER_SS58)) == []
+    again = await td.observe(client, _Owner(), MINER_SS58, state)
+    assert td.plan_steps(again, cfg, list(MINER_SS58)) == []
+
+
+async def test_failed_then_pending_stake_that_never_landed_is_retried(td):
+    """The position did not grow since the snapshot (only owner cut or price lifted it over the
+    threshold): the pending entry is dropped and the stake is planned again."""
+    cfg = td.Config()
+    state = {"netuid": 803, "extrinsics": [*DEPLOYED[:-1], _ext("add_stake", success=False,
+                                                                 fee_tao=0.0008)]}
+    td.add_pending(state, "add_stake", 0.202, valid_until=100, stake_before_alpha=700.0)
+    client = _FakeClient("5Cold", "5Val", MINER_SS58, stake_alpha=700.0, price=0.0004)
+    obs = await td.observe(client, _Owner(), MINER_SS58, state)
+    assert obs.chain_stake_tao > 0.5 * cfg.stake_tao
+    td.resolve_pending(state, obs, head=200, cfg=cfg)
+    assert not any(e.get("status") == "pending" for e in state["extrinsics"])
+    assert names(td.plan_steps(obs, cfg, list(MINER_SS58))) == ["add_stake"]
+
+
+async def test_tracked_saves_the_snapshot_in_the_pending_entry(td, tmp_path, monkeypatch):
+    monkeypatch.setattr(td, "WALLET_PATH", str(tmp_path))
+    state = {"extrinsics": []}
+
+    async def unknown():
+        return _Res(False, unknown=True)
+
+    with pytest.raises(td.OutcomeUnknown):
+        await td._tracked(_InfoClient(), state, "add_stake", 0.202, 100, unknown,
+                          snapshot={"stake_before_alpha": 684.5})
+    saved = __import__("json").loads((tmp_path / "testnet.json").read_text())
+    assert saved["extrinsics"][0]["stake_before_alpha"] == 684.5
+
+
+class _WaitClient(_RegClient):
+    """Each window really waits: the next one opens 720 blocks after the last submit, so a
+    pending entry from the previous window is long past its 32-block era when the send comes."""
+
+    def __init__(self, results, lands_after=None):
+        super().__init__(results, lands_after)
+        self.last = self.head - 800
+
+    async def submit_signature(self, unsigned, sig, **kw):
+        self.last = self.head  # another registration (or ours, unseen) took this window
+        return await super().submit_signature(unsigned, sig, **kw)
+
+    async def query_map(self, item, args):
+        return {(1,): self.last}
+
+
+async def test_unknown_outcome_then_next_window_proceeds_when_the_era_expired(td, reg):
+    """B-2: the window-1 submit's outcome is unknown and it never lands. Window 2 starts inside
+    its era (kept, charged), but after the wait the chain shows no subnet and the era is over:
+    the entry is dropped before the cap check, and window 2 is sent."""
+    # finds: w1 start, w1 after-wait, w1 post-submit, w2 start, w2 after-wait, netuid lookup
+    client = _WaitClient([_Res(False, unknown=True), _Res(True, "9-1")], lands_after=5)
+    state = {"extrinsics": []}
+    assert await reg(client, state) == 803
+    assert client.submits == 2
+    assert [x.get("status", "recorded") for x in state["extrinsics"]] == ["recorded"]
+    assert td.spent_so_far(state) == pytest.approx(1.0 + 0.25)  # lock + window-2 tip
+
+
+async def test_unknown_outcome_then_next_window_returns_the_subnet_when_it_landed(td, reg):
+    """The window-1 submit landed but the chain showed it only after the wait for window 2: the
+    check before the send finds it, marks the entry `assumed` and returns; nothing is re-sent."""
+    client = _WaitClient([_Res(False, unknown=True), _Res(True, "9-1")], lands_after=4)
+    state = {"extrinsics": []}
+    assert await reg(client, state) == 803
+    assert client.submits == 1
+    assert [(x["step"], x["status"]) for x in state["extrinsics"]] == [("register_subnet",
+                                                                        "assumed")]
+    assert state["netuid"] == 803

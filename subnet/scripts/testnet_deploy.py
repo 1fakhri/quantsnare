@@ -76,6 +76,7 @@ class Observed:
     lock_cost: float
     validator_registered: bool = True  # the owner hotkey is uid 0 of the new subnet
     chain_stake_tao: float = 0.0       # TAO value of the coldkey's stake on (validator, netuid)
+    chain_stake_alpha: float = 0.0     # the same position in alpha
     stake_failed_last: bool = False    # the last recorded add_stake failed (no success after it)
 
 
@@ -244,16 +245,18 @@ def stake_done(state: dict) -> bool:
                for x in state.get("extrinsics", []))
 
 
-def add_pending(state: dict, step: str, worst_tao: float, *, valid_until: int) -> dict:
-    """Persisted (by the caller) before the submit: counted at `worst_tao` until settled."""
+def add_pending(state: dict, step: str, worst_tao: float, *, valid_until: int, **snapshot) -> dict:
+    """Persisted (by the caller) before the submit: counted at `worst_tao` until settled.
+    `snapshot`: chain facts read before the submit (add_stake: `stake_before_alpha`)."""
     entry = {"step": step, "status": "pending", "worst_tao": worst_tao,
              "valid_until": valid_until, "since": time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                                                time.gmtime())}
+                                                                time.gmtime()), **snapshot}
     state.setdefault("extrinsics", []).append(entry)
     return entry
 
 
-def _effect_seen(step: str, obs: Observed, cfg: Config) -> bool:
+def _effect_seen(entry: dict, obs: Observed, cfg: Config) -> bool:
+    step = entry["step"]
     if step == "register_subnet":
         return obs.netuid is not None
     if step == "start_call":
@@ -264,23 +267,29 @@ def _effect_seen(step: str, obs: Observed, cfg: Config) -> bool:
         return obs.netuid is not None and obs.validator_registered
     if step.startswith("register "):
         return step.split(" ", 1)[1] in obs.registered
-    if step == "add_stake":
-        return stake_on_chain(obs, cfg)
+    if step == "add_stake":  # from the position itself, never the failed-last override
+        before = entry.get("stake_before_alpha")
+        if before is None:  # no snapshot: the raw threshold (charges it rather than re-stake)
+            return obs.chain_stake_tao >= 0.5 * cfg.stake_tao
+        price = obs.chain_stake_tao / obs.chain_stake_alpha if obs.chain_stake_alpha else 0.0
+        return (obs.chain_stake_alpha - float(before)) * price >= 0.5 * cfg.stake_tao
     return True  # unknown step: keep charging it
 
 
 def resolve_pending(state: dict, obs: Observed, *, head: int, cfg: Config) -> None:
     """Pending entries past their mortal era (`valid_until`) can no longer land: if the chain shows
     their effect they become `assumed` (still charged at the worst case), else they are dropped.
-    Entries still inside their era stay pending."""
+    Entries still inside their era stay pending. The stake facts `obs` took from the file are
+    then re-derived, so an `assumed` add_stake clears an earlier recorded failure."""
     kept = []
     for e in state.get("extrinsics", []):
         if e.get("status") == "pending" and head > int(e.get("valid_until") or 0):
-            if not _effect_seen(e["step"], obs, cfg):
+            if not _effect_seen(e, obs, cfg):
                 continue
             e["status"] = "assumed"
         kept.append(e)
     state["extrinsics"] = kept
+    obs.staked, obs.stake_failed_last = stake_done(state), stake_failed_last(state)
 
 
 def unresolved_pending(state: dict, *, head: int) -> list[str]:
@@ -388,7 +397,8 @@ async def observe(client, owner, miners: dict, state: dict) -> Observed:
         price = float((await client.read("alpha_price", netuid=netuid))["tao_per_alpha"])
     return Observed(balance, netuid, first is not None, registered, staked, burn,
                     int(hp.get("burn_half_life") or 360), lock, validator_registered=vhot in on,
-                    chain_stake_tao=alpha * price, stake_failed_last=stake_failed_last(state))
+                    chain_stake_tao=alpha * price, chain_stake_alpha=alpha,
+                    stake_failed_last=stake_failed_last(state))
 
 
 async def _last_registered(client) -> int:
@@ -420,12 +430,12 @@ async def _recent_winning_tips(client, n: int = 6) -> list[dict]:
 
 
 async def _tracked(client, state: dict, step: str, worst_tao: float, head: int, send,
-                   *, era: int = 256, **extra):
+                   *, era: int = 256, snapshot: dict | None = None, **extra):
     """Persist a pending entry (worst case) before `send()`, then settle it: included → the
     recorded real cost; a definite pool rejection → dropped; an unknown outcome (or `send()`
     raised) → left pending and charged, and the run stops (OutcomeUnknown): a re-run waits out the
-    era and resolves it from the chain."""
-    pending = add_pending(state, step, worst_tao, valid_until=head + era)
+    era and resolves it from the chain. `snapshot` goes into the pending entry."""
+    pending = add_pending(state, step, worst_tao, valid_until=head + era, **(snapshot or {}))
     _save_state(state)
     res = await send()
     kind = outcome(res)
@@ -486,10 +496,10 @@ def _assume_registered(state: dict, netuid: int) -> None:
 async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> int:
     """Sign ahead, send when the head is the block before the window opens. Tip per window.
 
-    Before each window the chain is asked first: a subnet we own (an earlier submit whose outcome
-    was unknown, or a reported failure that landed after all) is returned, never registered
-    again. Pending entries are dropped only when a chain read made after their era shows no owned
-    subnet. A lost window (definite pool rejection) or an unknown outcome moves on to the next
+    Before each window, and again just before its send, the chain is asked: a subnet we own (an
+    earlier submit whose outcome was unknown, or a reported failure that landed after all) is
+    returned, never registered again. Pending entries are dropped only when a chain read made
+    after their era shows no owned subnet. A lost window (definite pool rejection) or an unknown outcome moves on to the next
     window; an on-chain dispatch error raises."""
     import bittensor as bt
 
@@ -497,7 +507,10 @@ async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> 
         hotkey=owner.hotkeypub.ss58_address))
     cold = owner.coldkey  # loads the key file (never printed)
     vhot = owner.hotkeypub.ss58_address
-    for attempt in range(cfg.windows):
+
+    async def ask_chain() -> int | None:
+        """Our subnet if the chain shows it (pending entries become `assumed`); else drop the
+        pending entries whose era ended before this chain read (they can no longer land)."""
         head0 = await client.block()  # read before the chain check: entries expired by now
         found = await _find_subnet(client, cold.ss58_address, vhot, state)
         if found is not None:
@@ -507,6 +520,11 @@ async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> 
                   and x.get("status") == "pending" and head0 > int(x.get("valid_until") or 0)]:
             state["extrinsics"].remove(e)  # past its era and the chain shows no subnet
             _save_state(state)
+        return None
+
+    for attempt in range(cfg.windows):
+        if (found := await ask_chain()) is not None:
+            return found
         tip = tip_for_attempt(attempt, cfg)
         last = await _last_registered(client)
         open_at = next_window(last, NETWORK_RATE_LIMIT, await client.block())
@@ -530,6 +548,10 @@ async def _register_subnet(client, owner, cfg: Config, state: dict, balance) -> 
             if head >= open_at - 1 and unsigned is not None:
                 break
             await asyncio.sleep(2.0 if head >= open_at - 5 else 30.0)
+        # again after the wait, before the cap check: an earlier window's submit may have landed
+        # meanwhile, or be past its era (no longer charged)
+        if (found := await ask_chain()) is not None:
+            return found
         _log(f"head {head}: sending")
         lock = float((await client.read("subnet_registration_cost")).tao)
         if lock > cfg.max_lock_tao + 1e-12:
@@ -689,6 +711,7 @@ async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dic
                 res = await _tracked(client, state, "add_stake", cfg.stake_tao + cfg.fee_tao,
                                      await client.block(),
                                      lambda i=intent: client.execute(i, owner),
+                                     snapshot={"stake_before_alpha": obs.chain_stake_alpha},
                                      amount_tao=cfg.stake_tao)
                 res.raise_for_failure()
         else:
