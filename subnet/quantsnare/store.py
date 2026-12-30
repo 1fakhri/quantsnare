@@ -71,6 +71,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict
@@ -282,6 +283,17 @@ class Store:
     @property
     def last_round_id(self) -> int:
         return max((r["id"] for r in self._rounds), default=0)
+
+    @property
+    def last_started_at(self) -> float | None:
+        """Unix time the newest indexed round started: None without rounds, inf if unreadable."""
+        if not self._rounds:
+            return None
+        try:
+            return datetime.fromisoformat(
+                max(self._rounds, key=lambda r: r["id"])["started_at"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            return math.inf
 
     async def load(self) -> None:
         """Continue the public history (rounds, incentive, headline) after a restart."""

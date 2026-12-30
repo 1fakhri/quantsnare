@@ -120,6 +120,9 @@ services:
   validator-testnet:
     <<: *subnet
     profiles: ["testnet"]
+    # Safe to restart by itself: a start waits until the next round is due (RUNBOOK.md §8). Never put
+    # `--once` in the command: it forces a paid round, and every restart would repeat it.
+    restart: unless-stopped
     env_file: [{ path: ./.env, required: false }]
     volumes:
       - ./subnet:/app/subnet
@@ -133,11 +136,14 @@ services:
       - QS_MINER_KINDS_PATH=/root/.bittensor/wallets/miner_kinds.json
       # SSRF guard: on testnet only public axons are dialled; this admits our own demo miners
       - QS_AXON_ALLOW=172.29.16.10:8091-8099
+      # the miners boot at the same moment: let them serve before the first round
+      - QS_STARTUP_GRACE_SECONDS=${QS_STARTUP_GRACE_SECONDS:-150}
       - OPENROUTER_API_KEY
       - BLOB_READ_WRITE_TOKEN
       - BLOB_BASE_URL
     networks: [qs-testnet]
-    command: ["uv", "run", "quantsnare", "validator"]
+    # --no-sync: a plain `uv run` in a fresh container needs PyPI, so it fails without internet
+    command: ["uv", "run", "--no-sync", "quantsnare", "validator"]
 
   miners-testnet:
     build:
@@ -148,7 +154,6 @@ services:
     working_dir: /app/subnet
     profiles: ["testnet"]
     # the public testnet RPC drops connections now and then; a miner restart costs nothing
-    # (the validator has no restart policy: every validator start runs a round at once)
     restart: unless-stopped
     volumes:
       - qs-miner-state-testnet:/root/.bittensor/wallets

@@ -47,6 +47,11 @@ Each round starts again from $0; the pre-round health check spends first (in cos
 round-level held total), and the round document records health = {checked, dropped,
 reference} (reference: the slug the round actually audited against, the stand-in or the usual one).
 
+Restarts: every round records its start time in the state file before its first paid call, and
+run_forever starts the first round when that time + QS_ROUND_SECONDS has passed (see
+_first_round_in), never before QS_STARTUP_GRACE_SECONDS. A restart loop therefore pays for at most
+one round per interval, also when the round itself kills the process.
+
 A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
 run_forever from starting new rounds (the process stays alive). Any other per-miner or
 per-endpoint failure is isolated: the endpoint becomes unavailable, the miner scores 0. Any
@@ -61,6 +66,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -254,14 +260,16 @@ def probe_keys(suite: ProbeSuite) -> list[ProbeKey]:
 
 
 class ValidatorState:
-    """EMA, last round id, last weights block, the Blob write log (rolling 30-day budget) and the
-    probe-set rotation (hotkey -> round last probed, or first seen - 0.5), persisted as JSON
-    (survives restarts)."""
+    """EMA, last round id and start time, last weights block, the Blob write log (rolling 30-day
+    budget) and the probe-set rotation (hotkey -> round last probed, or first seen - 0.5),
+    persisted as JSON (survives restarts)."""
 
     def __init__(self, path: Path | None):
         self.path = path
         self.ema: dict[str, float] = {}
         self.last_round_id = 0
+        # unix time the last round started to spend; None = never recorded, inf = unreadable
+        self.last_round_started_at: float | None = None
         self.last_weights_block: int | None = None
         self.blob_writes: list[float] = []  # unix times of Blob API calls (WriteBudget)
         self.rotation: dict[str, float] = {}  # fair probe-set rotation (see _pick_sets)
@@ -273,8 +281,10 @@ class ValidatorState:
                 self.last_weights_block = data.get("last_weights_block")
                 self.blob_writes = [float(t) for t in data.get("blob_writes", [])]
                 self.rotation = {str(k): float(v) for k, v in data.get("rotation", {}).items()}
+                self.last_round_started_at = _unix_time(data.get("last_round_started_at"))
             except (ValueError, TypeError, AttributeError):
                 log.warning("validator state file unreadable; starting fresh")
+                self.last_round_started_at = math.inf
 
     def save(self) -> None:
         if not self.path:
@@ -282,6 +292,7 @@ class ValidatorState:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"ema": self.ema, "last_round_id": self.last_round_id,
+                                   "last_round_started_at": self.last_round_started_at,
                                    "last_weights_block": self.last_weights_block,
                                    "blob_writes": self.blob_writes,
                                    "rotation": self.rotation}), "utf-8")
@@ -308,6 +319,8 @@ class Validator:
         weights_retry_s: float = 2.0,
         keepalive_poll_s: float = KEEPALIVE_POLL_S,
         clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.settings = settings
         self.chain = chain
@@ -325,6 +338,8 @@ class Validator:
         self.weights_retry_s = weights_retry_s
         self.keepalive_poll_s = keepalive_poll_s
         self.clock = clock
+        self.wall = wall
+        self.sleep = sleep
         # keep-alive backoff after failed set_weights: consecutive failures, the earliest clock
         # time of the next try, and the head block of the last failed try (the interval cap)
         self._ka_failures = 0
@@ -758,6 +773,10 @@ class Validator:
         registry = [p for p in await self.router.fetch_registry(self.model) if p.supports_logprobs]
         round_id = previous + 1
         self._check_reference_fits(registry, round_id)
+        # On disk before the first paid call, so a round that dies midway is not paid for again on
+        # restart. If it can't be written, this raises and nothing is spent.
+        self.state.last_round_started_at = self.wall()
+        self.state.save()
         try:
             dropped, health_cost = await self._health_check(registry)
         except CreditExhausted:
@@ -1014,20 +1033,50 @@ class Validator:
             return WEIGHTS_RATE_LIMIT_BLOCKS + 5
 
     async def between_rounds(self, until: float) -> None:
-        """Wait until monotonic time `until`, keeping the weights alive."""
+        """Wait until self.clock() reaches `until`, keeping the weights alive."""
         interval = await self._keepalive_interval()
         log.info("weights keep-alive every %d blocks until the next round", interval)
-        while (left := until - time.monotonic()) > 0:
+        while (left := until - self.clock()) > 0:
             await self.keep_alive(interval)
-            await asyncio.sleep(min(left, self.keepalive_poll_s))
+            await self.sleep(min(left, self.keepalive_poll_s))
+
+    async def _first_round_in(self) -> float:
+        """Seconds from a process start until the next round is due (<= 0: due or overdue): the last
+        round's recorded start + QS_ROUND_SECONDS. A state file without a start time (written before
+        it was recorded) falls back to the public index. An unreadable or future time, or a
+        known round whose time is nowhere, counts as a round started now; that is saved, so
+        restarts neither spend nor push the round back again. No round ever: due."""
+        started, now = self.state.last_round_started_at, self.wall()
+        if started is None:
+            await self.store.load()
+            if self.store.last_round_id < self.state.last_round_id:
+                started = math.inf  # the index is unreachable, or never got the last round
+            else:
+                started = self.store.last_started_at
+            if started is None:
+                return 0.0
+        if not 0 <= started <= now:  # also false for nan
+            log.warning("the last round's start time is unusable; waiting one full interval")
+            self.state.last_round_started_at = started = now
+            self.state.save()
+        return started + self.settings.round_seconds - now
 
     async def run_forever(self) -> None:
+        grace, due_in = self.settings.startup_grace_s, await self._first_round_in()
+        log.info("first round in %.0f s", max(due_in, grace))
+        if due_in > grace:
+            await self.between_rounds(self.clock() + due_in)
+        else:
+            # No keep-alive here: the round sets the weights itself, and weights set just before it
+            # would hold its fresh ones back (chain rate limit). If it fails, the keep-alive follows.
+            await self.sleep(grace)
         announced = False
         while True:
-            started = time.monotonic()
+            started = self.clock()
             if self.paused:
                 if not announced:
-                    log.error("paused: OpenRouter credit exhausted. Top up and restart.")
+                    log.error("paused: OpenRouter credit exhausted. Top up and restart; "
+                              "the next round then starts when it is due.")
                     announced = True
             else:
                 try:
@@ -1037,6 +1086,14 @@ class Validator:
                 except Exception:
                     log.exception("round failed; next round after the usual spacing")
             await self.between_rounds(started + self.settings.round_seconds)
+
+
+def _unix_time(value: Any) -> float | None:
+    """A saved timestamp as a float; None stays None, anything unreadable is inf."""
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return math.inf
 
 
 def _brief(exc: BaseException) -> str:

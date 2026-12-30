@@ -39,6 +39,8 @@ docker compose --profile run up -d validator        # the round loop
 `QS_ROUND_SECONDS` is the time between round starts. The code default is 7200 (2 h); the live
 `.env` sets 21600 (6 h) to keep OpenRouter spend inside the credit. Each round makes 4 Blob writes,
 so 7200 s gives about 1,440 writes per 30 days. A change applies at the next validator restart.
+A restart does not start a round at once: the validator waits until the next one is due (§8,
+"Restarts and forcing a round").
 
 Between rounds, the validator re-submits its EMA weights so the chain never marks it inactive.
 This costs no Blob writes and no OpenRouter calls. When `set_weights` keeps failing, the retries
@@ -67,7 +69,8 @@ back off: 12 s, 24 s, 48 s and so on, but never less often than once per keep-al
 | `QS_BLOB_MAX_WRITES_30D` | 1500 | Rolling 30-day cap on Blob writes. Past the cap, writes are skipped and logged, and rounds go on. |
 
 When OpenRouter credit runs out, the validator writes `paused_credit` and starts no new rounds.
-Top up the credit, then restart the validator.
+Top up the credit, then restart the validator; the next round starts when it is due (§8 shows how to
+force one).
 
 ## 6. Blob write counter: two caveats
 
@@ -107,8 +110,10 @@ not per store, so a retired store stays a quota risk until it is deleted. Last r
    and the Vercel project env (Production and Preview). Move the project's store connection from the
    old store to the new one so the dashboard shows the right store.
 6. Redeploy production from `app/web`, then
-   `docker compose --profile run up -d --force-recreate validator miners`. The restart starts a round
-   at once; start the miners first if you want every miner probed in it.
+   `docker compose --profile run up -d --force-recreate validator miners`. The restart waits
+   until the next round is due; to get a round in the new store now, stop the validator, run
+   `docker compose --profile run run --rm -T validator uv run quantsnare validator --once </dev/null`,
+   then start it again.
 7. Verify: `/`, `/rounds/<N>` and `/data/*` return 200; the new round lands in the new store and
    on the site; `quantsnare verify --round <latest>` prints MATCH (older rounds can print
    UNVERIFIABLE once the next commitment replaces theirs, so run it before the restart if you need
@@ -192,8 +197,7 @@ Total spent: **1.228652 TAO** (balance 22.000000 → 20.771348; the deploy cap i
 
 ```sh
 docker compose --profile testnet up -d --build miners-testnet   # 9 demo miners
-# wait at least 2 minutes: the miners must serve their axons on chain before a round starts
-docker compose --profile testnet up -d validator-testnet
+docker compose --profile testnet up -d validator-testnet        # waits 150 s before a due round
 docker compose --profile testnet logs -f validator-testnet
 ```
 
@@ -213,11 +217,47 @@ docker compose --profile testnet logs -f validator-testnet
 - The testnet miners accept only validators with a permit and at least 1000 alpha
   (`QS_MIN_VALIDATOR_STAKE`, left at its default; compose does not set it). Our validator clears it
   with about 8,100 alpha (the subnet-owner hotkey's lock alpha, the 0.2 TAO stake and the owner cut).
-- The validator has no restart policy on purpose: every start runs a round at once (OpenRouter
-  spend, 4 Blob writes). The miners restart unless stopped.
+- Both containers have `restart: unless-stopped`: they come back with Docker after a reboot, unless
+  you stopped them. Docker Desktop itself must start at sign-in (Settings → General → "Start
+  Docker Desktop when you sign in to your computer").
 - Back to the local chain: stop `validator-testnet` and `miners-testnet` first, then
   `docker compose --profile run up -d miners validator`. Never run both validators at once: they
   share the Blob store and its write budget.
+
+### Restarts and forcing a round
+
+A validator start is not a round. Each round saves its start time (`last_round_started_at` in the
+validator state file) before its first paid call. On start, the next round is due at that time +
+`QS_ROUND_SECONDS`:
+
+| At start | What happens |
+|---|---|
+| Not due yet | It waits, with weight keep-alives from the first second. |
+| Due or overdue | One round after `QS_STARTUP_GRACE_SECONDS` (150 s in compose, so the miners are serving), then the usual spacing. Missed rounds are not caught up. The round sets the weights; if it fails, a keep-alive follows at once. |
+| The last round crashed or was killed | It counts as started: no second paid try until the next interval. |
+| State file from before this setting | The newest round's start time in the public index is used. |
+| Start time unreadable or in the future, or the state file is corrupt | Counts as a round started now, saved once: it waits one interval, and more restarts do not extend the wait. |
+| No round ever | One round after the grace. |
+
+The log line `first round in N s` shows the decision. If the start time cannot be saved (disk
+full), the round fails before it spends anything.
+
+**Force a round now** (OpenRouter spend, 4 Blob writes) with a one-off `--once` container. Stop the
+service first: the two would share the state file and the Blob counter.
+
+```sh
+docker compose --profile testnet stop validator-testnet
+docker compose --profile testnet run --rm --no-deps -T validator-testnet uv run --no-sync quantsnare validator --once </dev/null
+docker compose --profile testnet up -d validator-testnet   # always: a stopped service stays down after a reboot
+```
+
+`docker compose run` containers have no restart policy, so the forced round cannot repeat, and the
+service then counts from it. Never put `--once` in the service command: every automatic restart
+would run a paid round.
+
+A refused start (missing or placeholder secret) exits before it touches the wallet, the chain, the
+store or the state file. Docker retries it with a growing delay, up to 1 minute. Check with
+`docker compose --profile testnet logs --tail 20 validator-testnet`.
 
 ### Verify a testnet round
 
@@ -245,4 +285,5 @@ tempo (360 blocks, ~72 min) later.
 | `immunity_period` | 5,000 blocks | the demo miners can be pruned only if the subnet fills its 256 uids |
 
 Risk: if the validator is down for more than ~16.7 h it is marked inactive and its weights stop
-counting until it sets them again; a restart fixes it.
+counting until it sets them again. It restarts with Docker and sets them within minutes (keep-alive
+or the overdue round), so only a host that stays off, or Docker not starting, causes this.

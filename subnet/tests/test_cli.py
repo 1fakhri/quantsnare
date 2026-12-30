@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from quantsnare import cli
-from quantsnare.config import Settings
+from quantsnare.config import ConfigError, Settings
 
 
 def test_sybil_uses_only_its_own_secret_path(tmp_path):
@@ -239,3 +239,24 @@ def test_verify_argparse_passes_base_url(monkeypatch):
     with pytest.raises(SystemExit):
         cli.main(["verify", "--round", "4"])
     assert got["base_url"] is None
+
+
+async def test_refused_validator_start_has_no_side_effects(monkeypatch, tmp_path):
+    """validator-testnet restarts by itself: a refusal must stop before the wallet, the chain, the
+    store and the state file, so Docker's (backed-off) retries do nothing."""
+    import bittensor as bt
+
+    from quantsnare import chain
+
+    def touched(*_a, **_kw):
+        raise AssertionError("a refused start went past the settings check")
+
+    for name in ("OPENROUTER_API_KEY", "BLOB_READ_WRITE_TOKEN", "BLOB_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)  # no stray .env
+    monkeypatch.setattr(bt, "Wallet", touched)
+    monkeypatch.setattr(chain, "Chain", touched)
+    monkeypatch.setattr(cli, "WALLETS_DIR", str(tmp_path / "wallets"))
+    with pytest.raises(ConfigError, match="OPENROUTER_API_KEY"):
+        await cli.run_validator(once=False)
+    assert list(tmp_path.iterdir()) == []

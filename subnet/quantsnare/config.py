@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     # verify: where the public documents are read (unset = SITE_DATA_URL, the site proxy)
     verify_base_url: str | None = Field(None, validation_alias=_env("QS_VERIFY_BASE_URL"))
     round_seconds: int = Field(7200, gt=0, validation_alias=_env("QS_ROUND_SECONDS"))
+    # validator: wait this long after a start before the first round, so miners booting at the same
+    # moment are serving (compose sets 150 for the testnet validator)
+    startup_grace_s: int = Field(0, ge=0, validation_alias=_env("QS_STARTUP_GRACE_SECONDS"))
     # validator spend cap (security review L-1). Each unique probe set (identical suites are one
     # set) gets a fixed OpenRouter budget; at most floor(round / set) sets are probed per round,
     # picked by fair rotation when there are more, so the round total never passes the round cap.

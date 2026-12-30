@@ -176,3 +176,13 @@ def test_excluded_clean_providers_default_and_parsing(monkeypatch):
     assert load_settings("miner").excluded_clean_slugs == frozenset({"wafer/fp8", "odd/fp8"})
     monkeypatch.setenv("QS_EXCLUDED_CLEAN_PROVIDERS", "")
     assert load_settings("miner").excluded_clean_slugs == frozenset()
+
+
+def test_startup_grace_is_off_by_default_and_never_negative(monkeypatch):
+    monkeypatch.delenv("QS_STARTUP_GRACE_SECONDS", raising=False)
+    assert Settings().startup_grace_s == 0
+    monkeypatch.setenv("QS_STARTUP_GRACE_SECONDS", "150")
+    assert Settings().startup_grace_s == 150
+    monkeypatch.setenv("QS_STARTUP_GRACE_SECONDS", "-1")
+    with pytest.raises(ValueError, match="QS_STARTUP_GRACE_SECONDS"):
+        Settings()

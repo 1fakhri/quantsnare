@@ -292,8 +292,18 @@ def test_testnet_profile_runs_one_validator_and_the_demo_miners(compose):
     v, m = svcs["validator-testnet"], svcs["miners-testnet"]
     assert env_of(v)["QS_NETUID"] == env_of(m)["QS_NETUID"]
     assert env_of(v)["QS_WALLET_NAME"] == "qs-owner" and env_of(v)["QS_HOTKEY"] == "validator"
-    # every validator start runs a round at once, so it never restarts by itself; miners may
-    assert "restart" not in v and m.get("restart") == "unless-stopped"
+    assert v.get("restart") == m.get("restart") == "unless-stopped"
+
+
+def test_testnet_validator_restarts_resume_the_schedule_and_never_force_a_round(compose):
+    v, local = compose["services"]["validator-testnet"], compose["services"]["validator"]
+    # the grace lets the miners, booting at the same moment, serve before the first round
+    assert env_of(v)["QS_STARTUP_GRACE_SECONDS"] == "${QS_STARTUP_GRACE_SECONDS:-150}"
+    # `--once` forces a paid round: in the service command every automatic restart would repeat it.
+    # `--no-sync`: a plain `uv run` in a fresh container needs PyPI, so a boot offline would fail
+    assert v["command"] == ["uv", "run", "--no-sync", "quantsnare", "validator"]
+    assert "restart" not in local and "QS_STARTUP_GRACE_SECONDS" not in env_of(local)
+    assert local["command"] == ["uv", "run", "quantsnare", "validator"]
 
 
 def test_testnet_coldkey_is_mounted_read_only_into_the_validator_only(compose):

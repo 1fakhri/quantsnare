@@ -1765,3 +1765,207 @@ async def test_validator_applies_the_excluded_clean_providers_setting(tmp_path, 
     assert out.status == "revealed"
     scored = {e.provider_slug for e in env.validator.plan.endpoints if e.role != "target"}
     assert "wafer/fp8" not in scored
+
+
+# ---- resuming the round schedule after a restart ----------------------------------------
+
+ROUND_S, GRACE_S = 21600, 150
+T0 = 1_800_000_000.0  # wall time of the first process start
+
+
+class Stop(Exception):
+    """The simulated run reached its horizon."""
+
+
+class Killed(BaseException):
+    """The process died (power off, OOM kill): nothing in the validator may catch it."""
+
+
+class Host:
+    """A machine with one fake time line (wall clock, monotonic clock, sleep and block height) that
+    starts the validator process again and again on the same state file. No real sleeping."""
+
+    def __init__(self, tmp_path, wallet, state: dict | str | None = None, index=None, mode="oracle"):
+        self.env = Env(tmp_path, wallet, [FakeMiner(hk(1), mode)])
+        self.env.settings = self.env.settings.model_copy(
+            update={"round_seconds": ROUND_S, "startup_grace_s": GRACE_S})
+        self.env.chain.hp = {"weights_rate_limit": 100, "activity_cutoff_factor": 13889,
+                             "tempo": 360}  # testnet: keep-alive every 2,500 blocks
+        if state is not None:
+            self.env.state_path.write_text(state if isinstance(state, str) else json.dumps(state))
+        if index is not None:
+            self.env.blob.docs["index.json"] = json.dumps(index).encode()
+        self.now, self.end = T0, T0
+        self.paid: list[float] = []  # seconds after T0 at which a round started to spend
+        self.weights_at: list[float] = []
+
+    async def sleep(self, seconds):
+        step = min(seconds, self.end - self.now)
+        self.now += step
+        self.env.chain.head = 1_000_000 + int((self.now - T0) / 12)
+        if self.now >= self.end:
+            raise Stop
+
+    async def run(self, seconds, *, expect=Stop):
+        """One process: start, run for `seconds` at most, die."""
+        boot, self.end = self.now, self.now + seconds
+        v = self.env.validator = self.env.new_validator()
+        v.wall, v.clock, v.sleep = lambda: self.now, lambda: self.now - boot, self.sleep
+        health, set_weights = v._health_check, type(self.env.chain).set_weights
+
+        async def timed_health(registry):
+            self.paid.append(self.now - T0)
+            return await health(registry)
+
+        async def timed_weights(netuid, weights):
+            self.weights_at.append(self.now - T0)
+            return await set_weights(self.env.chain, netuid, weights)
+
+        v._health_check, self.env.chain.set_weights = timed_health, timed_weights
+        with pytest.raises(expect):
+            async with asyncio.timeout(20):  # real seconds: nothing here may really sleep
+                await v.run_forever()
+        return v
+
+
+def saved_state(started_at, **kw):
+    return {"ema": {hk(1): 0.4}, "last_round_id": 17, "last_weights_block": 1_000_000 - 5000,
+            "last_round_started_at": started_at, **kw}
+
+
+async def test_restart_before_the_round_is_due_waits_and_keeps_weights_alive(tmp_path, wallet):
+    host = Host(tmp_path, wallet, saved_state(T0 - 7200))
+    await host.run(ROUND_S - 7200 - 1)
+    assert host.paid == [] and host.env.router.health_calls == []
+    assert host.weights_at[0] == 0  # overdue keep-alive: at once, not after the grace
+    host = Host(tmp_path / "b", wallet, saved_state(T0 - 7200))
+    await host.run(ROUND_S)
+    assert host.paid == [ROUND_S - 7200]
+
+
+async def test_overdue_validator_runs_exactly_one_round_after_the_grace(tmp_path, wallet):
+    host = Host(tmp_path, wallet, saved_state(T0 - 25 * 3600))
+    await host.run(GRACE_S + ROUND_S - 1)
+    assert host.paid == [GRACE_S]  # four rounds were missed: no catch-up
+    # the round itself sets the weights: a keep-alive during the grace would put it inside the
+    # chain's weights rate limit and its fresh weights would be skipped
+    assert host.weights_at[0] == GRACE_S
+    host = Host(tmp_path / "b", wallet, saved_state(T0 - 25 * 3600))
+    await host.run(GRACE_S + 2 * ROUND_S + 1)
+    assert host.paid == [GRACE_S, GRACE_S + ROUND_S, GRACE_S + 2 * ROUND_S]
+
+
+async def test_a_round_due_within_the_grace_waits_for_the_grace(tmp_path, wallet):
+    host = Host(tmp_path, wallet, saved_state(T0 - ROUND_S + 10))
+    await host.run(3600)
+    assert host.paid == [GRACE_S]
+
+
+async def test_grace_delays_an_overdue_keepalive_by_the_grace_at_most(tmp_path, wallet):
+    """The first round fails before it can set weights: the keep-alive follows immediately."""
+    host = Host(tmp_path, wallet, saved_state(T0 - 25 * 3600))
+    host.env.router.dead = {p.slug for p in REGISTRY}
+    await host.run(3600)
+    assert host.paid == [GRACE_S] and host.weights_at == [GRACE_S]
+
+
+@pytest.mark.parametrize("stage", ["health", "commit", "probes"])
+@pytest.mark.parametrize("state", [saved_state(T0 - 25 * 3600), None], ids=["overdue", "first"])
+async def test_a_round_that_killed_the_process_is_not_paid_again(tmp_path, wallet, stage, state):
+    host = Host(tmp_path, wallet, state)
+
+    async def die(*a, **kw):
+        raise Killed
+
+    env = host.env
+    target, name = {"health": (env.router, "chat"), "commit": (env.chain, "commit_plan_hash"),
+                    "probes": (env.chain, "miners")}[stage]
+    real = getattr(target, name)
+    if stage == "probes":  # chain.miners is also read for the incentive, before the round
+        async def die(netuid):
+            if env.chain.commitment:
+                raise Killed
+            return await real(netuid)
+    setattr(target, name, die)
+    # health calls run in a gather that returns exceptions, but never a BaseException kill
+    await host.run(3600, expect=Killed)
+    assert host.paid == [GRACE_S]
+    setattr(target, name, real)
+    for _ in range(20):  # a restart loop
+        await host.run(200)
+    assert host.paid == [GRACE_S]
+    await host.run(ROUND_S)
+    assert host.paid == [GRACE_S, GRACE_S + ROUND_S]
+
+
+async def test_first_round_ever_runs_once_after_the_grace(tmp_path, wallet):
+    host = Host(tmp_path, wallet)
+    for _ in range(20):
+        await host.run(200)
+    assert host.paid == [GRACE_S]
+
+
+@pytest.mark.parametrize("state", [
+    saved_state("yesterday"), saved_state([1]), saved_state(float("nan")), saved_state(-5),
+    saved_state(T0 + 10 * 86400), "{not json", "",
+    {"ema": {hk(1): 0.4}, "last_round_id": 17},  # a known round, its time nowhere to be found
+], ids=["text", "list", "nan", "negative", "future", "corrupt", "empty", "no-time"])
+async def test_unusable_start_time_waits_one_interval_and_never_starves(tmp_path, wallet, state):
+    host = Host(tmp_path, wallet, state)
+    for _ in range(20):  # restart loop: nothing is spent
+        await host.run(200)
+    assert host.paid == []
+    # the assumed start was recorded once, so restarts do not push the round back for ever
+    await host.run(ROUND_S)
+    assert host.paid == [ROUND_S]
+
+
+def index_with(round_id, started_at, status="revealed"):
+    return {"status": "running", "network": "ws://chain:9944", "netuid": 2,
+            "rounds": [{"id": round_id, "status": status, "started_at": started_at}]}
+
+
+def iso(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+@pytest.mark.parametrize("index,first", [
+    (index_with(17, iso(T0 - 3600)), ROUND_S - 3600),
+    (index_with(17, iso(T0 - 25 * 3600)), GRACE_S),
+    (index_with(17, "soon"), ROUND_S),
+    (index_with(17, None), ROUND_S),
+    (index_with(16, iso(T0 - 25 * 3600)), ROUND_S),  # round 17 crashed before it was published
+], ids=["recent", "overdue", "unreadable", "missing", "older-round"])
+async def test_state_from_before_the_upgrade_uses_the_public_index(tmp_path, wallet, index, first):
+    state = saved_state(0)
+    del state["last_round_started_at"]
+    host = Host(tmp_path, wallet, state, index)
+    await host.run(first + 60)
+    assert host.paid == [first]
+
+
+async def test_nothing_is_spent_when_the_start_cannot_be_recorded(tmp_path, wallet, monkeypatch):
+    host = Host(tmp_path, wallet, saved_state(T0 - 25 * 3600))
+
+    def full_disk(self):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(vmod.ValidatorState, "save", full_disk)
+    for _ in range(3):
+        await host.run(600)
+    assert host.env.router.health_calls == [] and host.env.router.calls == []
+
+
+async def test_forced_round_ignores_the_schedule_and_does_not_repeat(tmp_path, wallet):
+    """`validator --once` (one process, no restart policy) is the operator's way to force a round:
+    it runs whatever the schedule says, and the service then counts from it."""
+    host = Host(tmp_path, wallet, saved_state(T0 - 60))
+    v = host.env.validator = host.env.new_validator()
+    v.wall = lambda: T0
+    assert (await v.run_round()).status == "revealed"
+    n = len(host.env.router.health_calls)
+    for _ in range(5):
+        await host.run(1000)
+    assert host.paid == [] and len(host.env.router.health_calls) == n
+    await host.run(ROUND_S)
+    assert host.paid == [ROUND_S]
