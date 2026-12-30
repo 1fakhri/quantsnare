@@ -4,6 +4,7 @@ real Store writing into a fake Blob. The timelock opener is faked: no drand need
 import asyncio
 import dataclasses
 import hashlib
+import itertools
 import json
 import random
 import re
@@ -24,7 +25,7 @@ from quantsnare.openrouter import CreditExhausted, EndpointUnavailable
 from quantsnare.plan import make_plan, plan_hash
 from quantsnare.protocol import Probe, ProbeSuite, Verdicts, encode_verdicts
 from quantsnare.sealing import SealError
-from quantsnare.store import Store
+from quantsnare.store import IndexUnreadable, Store
 from quantsnare.types import ChatResult, Neuron, ProviderInfo
 from tests.test_store import BASE, TOKEN, FakeBlob
 
@@ -1793,6 +1794,8 @@ class Host:
                              "tempo": 360}  # testnet: keep-alive every 2,500 blocks
         if state is not None:
             self.env.state_path.write_text(state if isinstance(state, str) else json.dumps(state))
+        if index is None and state is not None:
+            index = index_with(17, iso(T0 - 25 * 3600))
         if index is not None:
             self.env.blob.docs["index.json"] = json.dumps(index).encode()
         self.now, self.end = T0, T0
@@ -1908,8 +1911,7 @@ async def test_first_round_ever_runs_once_after_the_grace(tmp_path, wallet):
 @pytest.mark.parametrize("state", [
     saved_state("yesterday"), saved_state([1]), saved_state(float("nan")), saved_state(-5),
     saved_state(T0 + 10 * 86400), "{not json", "",
-    {"ema": {hk(1): 0.4}, "last_round_id": 17},  # a known round, its time nowhere to be found
-], ids=["text", "list", "nan", "negative", "future", "corrupt", "empty", "no-time"])
+], ids=["text", "list", "nan", "negative", "future", "corrupt", "empty"])
 async def test_unusable_start_time_waits_one_interval_and_never_starves(tmp_path, wallet, state):
     host = Host(tmp_path, wallet, state)
     for _ in range(20):  # restart loop: nothing is spent
@@ -1921,7 +1923,8 @@ async def test_unusable_start_time_waits_one_interval_and_never_starves(tmp_path
 
 
 def index_with(round_id, started_at, status="revealed"):
-    return {"status": "running", "network": "ws://chain:9944", "netuid": 2,
+    return {"status": "running", "network": "ws://chain:9944", "netuid": 2, "headline": None,
+            "incentive": {"reference": [{"round_id": round_id, "value": 0.5}]},
             "rounds": [{"id": round_id, "status": status, "started_at": started_at}]}
 
 
@@ -1969,3 +1972,122 @@ async def test_forced_round_ignores_the_schedule_and_does_not_repeat(tmp_path, w
     assert host.paid == [] and len(host.env.router.health_calls) == n
     await host.run(ROUND_S)
     assert host.paid == [ROUND_S]
+
+
+# ---- an unreadable public index: no spend, no write, the round stays due -----------------
+
+def break_reads(host, reply=None):
+    """GETs from the Blob store fail (`reply` = a status, else a network error); returns the undo."""
+    blob, ok = host.env.blob, host.env.blob.handler
+
+    def handler(req):
+        if req.method == "PUT":
+            return ok(req)
+        if reply is None:
+            raise httpx.ConnectError("network down")
+        return httpx.Response(reply, json={})
+
+    blob.handler = handler
+    return lambda: setattr(blob, "handler", ok)
+
+
+def assert_untouched(host, state):
+    env = host.env
+    assert host.paid == [] and env.router.health_calls == [] and env.router.calls == []
+    assert env.blob.puts == [] and not any(e[0] == "commit" for e in env.events)
+    saved = json.loads(env.state_path.read_text())
+    assert saved.get("last_round_started_at") == state.get("last_round_started_at")
+    assert saved["last_round_id"] == 17
+
+
+@pytest.mark.parametrize("reply", [None, 503, 403, 404], ids=["network", "503", "403", "404"])
+async def test_unreadable_index_skips_the_round_and_keeps_it_due(tmp_path, wallet, reply, caplog):
+    state = saved_state(T0 - 25 * 3600, published_rounds=[17])
+    host = Host(tmp_path, wallet, state)
+    restore = break_reads(host, reply)
+    await host.run(4 * 3600)
+    assert_untouched(host, state)
+    assert host.weights_at and host.weights_at[0] < GRACE_S + 120  # keep-alives go on
+    assert "round skipped" in caplog.text
+    for _ in range(3):  # reboots while the network is still down
+        await host.run(1000)
+    assert_untouched(host, state)
+    restore()
+    recovered = host.now - T0
+    await host.run(3600)
+    assert host.paid == [recovered + GRACE_S]  # still due: right after the grace, once
+    rounds = host.env.blob.doc("index.json")["rounds"]
+    assert [(r["id"], r["status"]) for r in rounds] == [(18, "revealed"), (17, "revealed")]
+
+
+async def test_skipped_round_is_retried_on_a_bounded_schedule(tmp_path, wallet):
+    host = Host(tmp_path, wallet, saved_state(T0 - 25 * 3600))
+    reads = []
+    restore = break_reads(host)
+    broken = host.env.blob.handler
+    host.env.blob.handler = lambda req: reads.append(host.now - T0) or broken(req)
+    task_end = 12 * 3600
+
+    real_sleep = host.sleep
+
+    async def sleep(s):  # the store comes back after 12 h, within the same process
+        await real_sleep(s)
+        if host.now - T0 >= task_end:
+            restore()
+
+    host.sleep = sleep
+    await host.run(task_end + vmod.INDEX_RETRY_MAX_S + 300)
+    gaps = [b - a for a, b in itertools.pairwise(reads)]
+    assert max(gaps) <= vmod.INDEX_RETRY_MAX_S + 1
+    assert len(reads) < 100  # not a tight loop either
+    assert len(host.paid) == 1 and host.paid[0] >= task_end
+
+
+async def test_unknown_start_time_waits_for_the_index_instead_of_guessing(tmp_path, wallet):
+    """A state file from before the upgrade needs the index to know when the last round started."""
+    state = saved_state(0)
+    del state["last_round_started_at"]
+    host = Host(tmp_path, wallet, state, index_with(17, iso(T0 - 3600)))
+    restore = break_reads(host)
+    await host.run(1800)
+    assert_untouched(host, state)
+    assert host.weights_at[0] < 120
+    restore()
+    await host.run(ROUND_S)
+    assert host.paid == [ROUND_S - 3600]
+
+
+async def test_404_after_the_upgrade_is_not_a_first_run(tmp_path, wallet):
+    """No published_rounds in the file yet, but rounds were committed: the index must exist."""
+    state = saved_state(T0 - 25 * 3600)
+    host = Host(tmp_path, wallet, state)
+    del host.env.blob.docs["index.json"]
+    await host.run(3600)
+    assert_untouched(host, state)
+
+
+async def test_lost_state_and_a_missing_index_do_not_overwrite_round_documents(tmp_path, wallet):
+    host = Host(tmp_path, wallet)
+    host.env.blob.docs["rounds/1.json"] = b'{"id": 1, "status": "revealed"}'
+    await host.run(3600)
+    assert host.paid == [] and host.env.blob.puts == []
+    # the index was only stale: it is read again, not kept from the first try
+    host.env.blob.docs["index.json"] = json.dumps(index_with(1, iso(T0 - 25 * 3600))).encode()
+    await host.run(3600)
+    assert len(host.paid) == 1
+    assert [r["id"] for r in host.env.blob.doc("index.json")["rounds"]] == [2, 1]
+    assert host.env.blob.doc("rounds/1.json") == {"id": 1, "status": "revealed"}
+
+
+async def test_forced_round_refuses_an_unreadable_index(tmp_path, wallet):
+    host = Host(tmp_path, wallet, saved_state(T0 - 60))
+    break_reads(host)
+    v = host.env.new_validator()
+
+    async def sleep(s):
+        pass
+
+    v.sleep = sleep
+    with pytest.raises(IndexUnreadable):
+        await v.run_round()
+    assert host.env.router.health_calls == [] and host.env.blob.puts == []

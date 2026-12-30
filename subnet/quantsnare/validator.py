@@ -51,6 +51,8 @@ Restarts: every round records its start time in the state file before its first 
 run_forever starts the first round when that time + QS_ROUND_SECONDS has passed (see
 _first_round_in), never before QS_STARTUP_GRACE_SECONDS. A restart loop therefore pays for at most
 one round per interval, also when the round itself kills the process.
+A public index that cannot be read (store.load) skips the round before any spend, write or recorded
+start: the round stays due and is tried again after INDEX_RETRY_S, doubling to INDEX_RETRY_MAX_S.
 
 A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
 run_forever from starting new rounds (the process stays alive). Any other per-miner or
@@ -91,7 +93,14 @@ from .protocol import (
     decode_verdicts,
 )
 from .sealing import NotYetRevealed, SealError, open_when_ready, reveal_round_after
-from .store import BlobBudgetExhausted, Store, StoreError, WriteBudget, signed_verdict_list
+from .store import (
+    BlobBudgetExhausted,
+    IndexUnreadable,
+    Store,
+    StoreError,
+    WriteBudget,
+    signed_verdict_list,
+)
 from .types import ChatResult, MutationFamily, Neuron, ProviderInfo
 
 log = logging.getLogger("quantsnare.validator")
@@ -109,6 +118,9 @@ WEIGHTS_ATTEMPTS = 3
 STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5
 KEEPALIVE_POLL_S = 12.0
+# a round skipped because the public index is unreadable: next try, doubling up to the maximum
+INDEX_RETRY_S = 300.0
+INDEX_RETRY_MAX_S = 3600.0
 EXTERNAL = "external"
 # Pre-round provider health check: the same request for every endpoint, before any plan exists.
 HEALTH_MESSAGES: tuple[dict[str, str], ...] = ({"role": "user", "content": "Hi"},)
@@ -261,8 +273,8 @@ def probe_keys(suite: ProbeSuite) -> list[ProbeKey]:
 
 class ValidatorState:
     """EMA, last round id and start time, last weights block, the Blob write log (rolling 30-day
-    budget) and the probe-set rotation (hotkey -> round last probed, or first seen - 0.5),
-    persisted as JSON (survives restarts)."""
+    budget), the probe-set rotation (hotkey -> round last probed, or first seen - 0.5) and the
+    revealed rounds of the last public index seen, persisted as JSON (survives restarts)."""
 
     def __init__(self, path: Path | None):
         self.path = path
@@ -270,6 +282,7 @@ class ValidatorState:
         self.last_round_id = 0
         # unix time the last round started to spend; None = never recorded, inf = unreadable
         self.last_round_started_at: float | None = None
+        self.published_rounds: list[int] | None = None  # see Store.attach_published
         self.last_weights_block: int | None = None
         self.blob_writes: list[float] = []  # unix times of Blob API calls (WriteBudget)
         self.rotation: dict[str, float] = {}  # fair probe-set rotation (see _pick_sets)
@@ -282,9 +295,14 @@ class ValidatorState:
                 self.blob_writes = [float(t) for t in data.get("blob_writes", [])]
                 self.rotation = {str(k): float(v) for k, v in data.get("rotation", {}).items()}
                 self.last_round_started_at = _unix_time(data.get("last_round_started_at"))
+                # a file from before this field: once a round was committed, an index exists
+                published = data.get("published_rounds", [] if self.last_round_id else None)
+                self.published_rounds = (None if published is None
+                                         else [int(i) for i in published])
             except (ValueError, TypeError, AttributeError):
                 log.warning("validator state file unreadable; starting fresh")
                 self.last_round_started_at = math.inf
+                self.published_rounds = []  # assume an index exists: a 404 is then no first run
 
     def save(self) -> None:
         if not self.path:
@@ -293,6 +311,7 @@ class ValidatorState:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"ema": self.ema, "last_round_id": self.last_round_id,
                                    "last_round_started_at": self.last_round_started_at,
+                                   "published_rounds": self.published_rounds,
                                    "last_weights_block": self.last_weights_block,
                                    "blob_writes": self.blob_writes,
                                    "rotation": self.rotation}), "utf-8")
@@ -349,13 +368,25 @@ class Validator:
         self.budget = WriteBudget(settings.blob_max_writes_30d, self.state.blob_writes,
                                   on_change=self.state.save)
         store.attach_budget(self.budget)
+        store.attach_published(self.state.published_rounds, self._save_published)
         self.wallet = chain.wallet
         self.self_ss58 = chain.wallet.hotkey.ss58_address
         self.paused = False
         self.plan: RoundPlan | None = None
         self._store_loaded = False
+        self._index_failures = 0  # rounds in a row skipped for an unreadable index
 
     # ---- helpers ----------------------------------------------------------------------
+
+    def _save_published(self, ids: list[int]) -> None:
+        self.state.published_rounds = ids
+        self.state.save()
+
+    async def _load_store(self) -> None:
+        """Read the public history once per process; IndexUnreadable if that is not possible."""
+        if not self._store_loaded:
+            await self.store.load(sleep=self.sleep)
+            self._store_loaded = True
 
     async def _publish(self, what: str, coro) -> None:
         """Blob writes are best effort: a failed write is logged, the round goes on."""
@@ -764,10 +795,11 @@ class Validator:
 
     async def run_round(self) -> RoundOutcome:
         netuid = self.settings.netuid
-        if not self._store_loaded:
-            await self.store.load()
-            self._store_loaded = True
+        await self._load_store()
         previous = max(self.state.last_round_id, self.store.last_round_id)
+        if self.state.last_round_id < max(1, self.store.last_round_id):
+            await self.store.ensure_unpublished(previous + 1)  # new or lost local state
+        self._index_failures = 0
         if previous and previous > self.store.foreign_last_round_id:
             await self._record_incentive(previous)
         registry = [p for p in await self.router.fetch_registry(self.model) if p.supports_logprobs]
@@ -1048,9 +1080,9 @@ class Validator:
         restarts neither spend nor push the round back again. No round ever: due."""
         started, now = self.state.last_round_started_at, self.wall()
         if started is None:
-            await self.store.load()
+            await self._load_store()
             if self.store.last_round_id < self.state.last_round_id:
-                started = math.inf  # the index is unreachable, or never got the last round
+                started = math.inf  # the index never got the last round
             else:
                 started = self.store.last_started_at
             if started is None:
@@ -1061,8 +1093,24 @@ class Validator:
             self.state.save()
         return started + self.settings.round_seconds - now
 
+    async def _wait_for_index(self, exc: IndexUnreadable) -> None:
+        """After a skipped round: keep the weights alive until the next try."""
+        self._store_loaded = False  # what was read is not trusted either: read it again
+        delay = min(INDEX_RETRY_S * 2 ** min(self._index_failures, 20), INDEX_RETRY_MAX_S,
+                    self.settings.round_seconds)
+        self._index_failures += 1
+        log.error("round skipped, nothing spent or written: %s. It stays due; next try in %.0f s",
+                  exc, delay)
+        await self.between_rounds(self.clock() + delay)
+
     async def run_forever(self) -> None:
-        grace, due_in = self.settings.startup_grace_s, await self._first_round_in()
+        while True:
+            try:
+                due_in = await self._first_round_in()
+                break
+            except IndexUnreadable as exc:
+                await self._wait_for_index(exc)
+        grace = self.settings.startup_grace_s
         log.info("first round in %.0f s", max(due_in, grace))
         if due_in > grace:
             await self.between_rounds(self.clock() + due_in)
@@ -1083,6 +1131,9 @@ class Validator:
                     await self.run_round()
                 except asyncio.CancelledError:
                     raise
+                except IndexUnreadable as exc:
+                    await self._wait_for_index(exc)
+                    continue
                 except Exception:
                     log.exception("round failed; next round after the usual spacing")
             await self.between_rounds(started + self.settings.round_seconds)

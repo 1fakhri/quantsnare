@@ -236,6 +236,7 @@ validator state file) before its first paid call. On start, the next round is du
 | Due or overdue | One round after `QS_STARTUP_GRACE_SECONDS` (150 s in compose, so the miners are serving), then the usual spacing. Missed rounds are not caught up. The round sets the weights; if it fails, a keep-alive follows at once. |
 | The last round crashed or was killed | It counts as started: no second paid try until the next interval. |
 | State file from before this setting | The newest round's start time in the public index is used. |
+| Public index unreadable when a round is due | The round is skipped and stays due (see below). |
 | Start time unreadable or in the future, or the state file is corrupt | Counts as a round started now, saved once: it waits one interval, and more restarts do not extend the wait. |
 | No round ever | One round after the grace. |
 
@@ -258,6 +259,27 @@ would run a paid round.
 A refused start (missing or placeholder secret) exits before it touches the wallet, the chain, the
 store or the state file. Docker retries it with a growing delay, up to 1 minute. Check with
 `docker compose --profile testnet logs --tail 20 validator-testnet`.
+
+### If the public index cannot be read
+
+`index.json` holds the round history and is rewritten whole by every round, so the validator never
+treats a failed read as an empty history. A network error, a timeout, any status but 200, invalid
+JSON, or an index that lacks a revealed round it already saw is **unreadable**. So is a 404, unless
+this validator never saw an index. It then:
+
+- reads again after 5, 15 and 45 s, before any paid call;
+- skips the round if that fails: no OpenRouter call, no commit, no Blob write, no recorded start. The
+  log says `round skipped, nothing spent or written: <reason>`;
+- tries again after 5 min, doubling up to 1 h. Keep-alives go on and the round stays due.
+
+The revealed rounds of the last index read or written are kept as `published_rounds` in the state
+file. An index write that would drop one of them is refused (`index.json not written: it would drop
+revealed rounds [...]`), unless it fell out of the 50-round window.
+
+If the index is really gone or damaged, stop the validator and put a good copy back in the store (a
+saved `https://quantsnare.vercel.app/data/index.json`, or one rebuilt from the `rounds/<N>.json`
+documents, which are never deleted). Only to start an empty history on purpose: set
+`"published_rounds": null` in the state file while the validator is stopped.
 
 ### Verify a testnet round
 

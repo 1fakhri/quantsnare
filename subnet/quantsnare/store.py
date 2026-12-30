@@ -22,6 +22,12 @@ aborted for credit writes 1 (index.json). Every HTTP attempt (retries included) 
 rolling 30-day WriteBudget; past its cap, writes raise BlobBudgetExhausted and nothing is sent.
 No list or delete calls are made by the round loop.
 
+History guard: index.json is read once per process and then rewritten whole, so a failed read must
+never pass for an empty history. load() raises IndexUnreadable instead (the validator then skips the
+round before any spend or write), and _put_index refuses to drop a revealed round of the last index
+read or written (attach_published; kept in the validator state file). rounds/<id>.json and
+verdicts/latest.json are written without a read; ensure_unpublished covers a reused round id.
+
 Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
   rounds/<id>.json      written only at reveal: PRE_REVEAL_KEYS + the full reveal
                         (plan, plan_canonical = the exact canonical_json(plan) string whose
@@ -73,7 +79,7 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
 from urllib.parse import urlparse
@@ -92,6 +98,8 @@ CACHE_MAX_AGE_S = 60  # the API's minimum
 MAX_ROUNDS = 50
 MAX_ATTEMPTS = 3
 PING_TIMEOUT_S = 5.0
+READ_TIMEOUT_S = 20.0
+INDEX_READ_DELAYS_S = (5.0, 15.0, 45.0)  # 65 s in all: longer than the CDN keeps an old index
 BUDGET_WINDOW_S = 30 * 86400
 FLAG_P, CLEAN_P = 0.6, 0.3
 
@@ -109,6 +117,34 @@ class StoreError(RuntimeError):
 
 class BlobBudgetExhausted(StoreError):
     """The rolling 30-day write cap is reached: the write was skipped, nothing was sent."""
+
+
+class IndexUnreadable(StoreError):
+    """The public history could not be read, so no round may run (its index write would replace it)."""
+
+
+def dropped_rounds(published: Collection[int], rounds: list[dict]) -> list[int]:
+    """The `published` rounds that `rounds` no longer lists as revealed, except those that the
+    MAX_ROUNDS retention cap removed."""
+    revealed = {r["id"] for r in rounds if r["status"] == "revealed"}
+    oldest = min(r["id"] for r in rounds) if len(rounds) >= MAX_ROUNDS else 0
+    return sorted(i for i in published if i >= oldest and i not in revealed)
+
+
+def _checked_index(index) -> dict:
+    """`index` if it has the shape _put_index writes, else ValueError, TypeError or KeyError."""
+    if not isinstance(index, dict):
+        raise TypeError("not an object")
+    rounds, incentive, headline = index["rounds"], index["incentive"], index["headline"]
+    ok = (isinstance(rounds, list) and isinstance(incentive, dict)
+          and (headline is None or isinstance(headline, dict))
+          and all(isinstance(r, dict) and type(r.get("id")) is int
+                  and isinstance(r.get("status"), str) for r in rounds)
+          and all(isinstance(v, list) and all(isinstance(e, dict) for e in v)
+                  for v in incentive.values()))
+    if not ok:
+        raise ValueError("unexpected shape")
+    return index
 
 
 class WriteBudget:
@@ -273,6 +309,8 @@ class Store:
         self._incentive: dict[str, list[dict]] = {}
         self._registered: list[str] | None = None
         self._doc: dict | None = None
+        self.published: list[int] | None = None  # see attach_published
+        self._on_published: Callable[[list[int]], None] | None = None
         # newest round id loaded from an index another chain (network or netuid) wrote: its
         # rounds stay public, but this chain's incentive is never recorded for them
         self.foreign_last_round_id = 0
@@ -295,35 +333,83 @@ class Store:
         except (KeyError, TypeError, ValueError):
             return math.inf
 
-    async def load(self) -> None:
-        """Continue the public history (rounds, incentive, headline) after a restart."""
+    def attach_published(self, ids: list[int] | None,
+                         on_change: Callable[[list[int]], None]) -> None:
+        """`ids`: the revealed rounds in the last index this validator read or wrote; [] = there is
+        an index, but none are known; None = it never saw one. `on_change` persists each update."""
+        self.published = ids
+        self._on_published = on_change
+
+    def _record_published(self, rounds: list[dict]) -> None:
+        self.published = sorted(r["id"] for r in rounds if r["status"] == "revealed")
+        if self._on_published:
+            self._on_published(self.published)
+
+    async def _get(self, pathname: str) -> tuple[int, bytes, str]:
+        """(status, body, note) of one public read; status 0 when there was no answer."""
+        try:
+            async with asyncio.timeout(READ_TIMEOUT_S):
+                resp = await self._http.get(f"{self._base}/{pathname}", timeout=10.0)
+        except (httpx.HTTPError, TimeoutError) as exc:
+            return 0, b"", type(exc).__name__
+        return resp.status_code, resp.content, f"HTTP {resp.status_code}"
+
+    async def load(self, *, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
+        """Continue the public history (rounds, incentive, headline) after a restart.
+
+        Only a 404 on a validator that never saw an index means "no index yet". Everything else
+        that is not a complete, valid index at least as new as the last one seen is unreadable:
+        retried after INDEX_READ_DELAYS_S, then IndexUnreadable, with nothing changed. The caller
+        must not run a round then: its first index write would replace the public history."""
+        for delay in (*INDEX_READ_DELAYS_S, None):
+            why = await self._read_index()
+            if why is None:
+                return
+            if delay is not None:
+                log.warning("index.json is unreadable (%s); retrying in %.0f s", why, delay)
+                await sleep(delay)
+        raise IndexUnreadable(f"index.json is unreadable ({why})")
+
+    async def _read_index(self) -> str | None:
+        """Read index.json once: None when the history is loaded (or there is none yet), else why
+        it cannot be trusted."""
         if not self._base:
-            return
+            return "no public base URL"
+        status, body, note = await self._get("index.json")
+        if status == 404:
+            return None if self.published is None else "HTTP 404, but an index was published before"
+        if status != 200:
+            return note
         try:
-            resp = await self._http.get(f"{self._base}/index.json", timeout=10.0)
-        except httpx.HTTPError as exc:
-            log.warning("could not read index.json (%s); starting a fresh index",
-                        type(exc).__name__)
-            return
-        if resp.status_code != 200:
-            return
-        try:
-            index = resp.json()
-            self._rounds = [
-                {"id": r["id"], "status": "failed", "started_at": r.get("started_at")}
-                if r.get("status") == "sealed" else r  # a previous run's round: never resumed
-                for r in index.get("rounds", [])
-                if isinstance(r, dict) and type(r.get("id")) is int][:MAX_ROUNDS]
-            self._incentive = {k: list(v) for k, v in (index.get("incentive") or {}).items()
-                               if isinstance(v, list)}
-            self._headline = index.get("headline")
-            if (index.get("network"), index.get("netuid")) != (self._network, self._netuid):
-                self.foreign_last_round_id = self.last_round_id
-            registered = index.get("registered_hotkeys")
-            if isinstance(registered, list):
-                self._registered = sorted({h for h in registered if isinstance(h, str) and h})
-        except (ValueError, AttributeError, TypeError):
-            log.warning("index.json is malformed; starting a fresh index")
+            index = _checked_index(json.loads(body))
+        except (ValueError, TypeError, KeyError) as exc:
+            return f"malformed: {type(exc).__name__}"
+        rounds = index["rounds"][:MAX_ROUNDS]
+        if missing := dropped_rounds(self.published or [], rounds):
+            return f"stale: revealed rounds {missing} are missing"
+        self._rounds = [
+            {"id": r["id"], "status": "failed", "started_at": r.get("started_at")}
+            if r["status"] == "sealed" else r  # a previous run's round: never resumed
+            for r in rounds]
+        self._incentive = {k: list(v) for k, v in index["incentive"].items()}
+        self._headline = index["headline"]
+        self.foreign_last_round_id = 0
+        if (index.get("network"), index.get("netuid")) != (self._network, self._netuid):
+            self.foreign_last_round_id = self.last_round_id
+        registered = index.get("registered_hotkeys")
+        if isinstance(registered, list):
+            self._registered = sorted({h for h in registered if isinstance(h, str) and h})
+        self._record_published(rounds)
+        return None
+
+    async def ensure_unpublished(self, round_id: int) -> None:
+        """Raise IndexUnreadable unless rounds/<id>.json is a definite 404. For a round id the local
+        state cannot vouch for (lost state file): an existing document means the index that gave
+        the id is incomplete, and the reveal would overwrite that document."""
+        status, _body, note = await self._get(f"rounds/{round_id}.json")
+        if status != 404:
+            raise IndexUnreadable(f"round {round_id} may already be published ({note}), so "
+                                  "index.json is incomplete")
 
     # ---- writes -------------------------------------------------------------------------
 
@@ -344,18 +430,24 @@ class Store:
             log.warning("web revalidate ping failed: HTTP %s", resp.status_code)
 
     async def _put_index(self) -> None:
+        """Refuses (StoreError, nothing sent) an index that drops a revealed round of the last index
+        read or written; only the retention cap may."""
+        rounds = self._rounds[:MAX_ROUNDS]
+        if missing := dropped_rounds(self.published or [], rounds):
+            raise StoreError(f"index.json not written: it would drop revealed rounds {missing}")
         index = {
             "status": self._status,
             "network": self._network,
             "netuid": self._netuid,
             "headline": self._headline,
             "updated_at": self._clock(),
-            "rounds": self._rounds[:MAX_ROUNDS],
+            "rounds": rounds,
             "incentive": self._incentive,
         }
         if self._registered is not None:
             index["registered_hotkeys"] = self._registered
         await self._blob.put_json("index.json", index)
+        self._record_published(rounds)
 
     def _set_entry(self, entry: dict) -> None:
         self._rounds = [r for r in self._rounds if r["id"] != entry["id"]]

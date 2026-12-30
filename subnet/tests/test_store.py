@@ -313,8 +313,165 @@ async def test_index_keeps_last_50_newest_first_and_survives_restart(blob, walle
 
 async def test_load_with_no_index_starts_empty(blob):
     store = make_store(blob)
-    await store.load()
+    await store.load(sleep=no_sleep)
     assert store.last_round_id == 0
+
+
+# ---- an unreadable index never replaces the public history ------------------------------
+
+async def no_sleep(seconds):
+    raise AssertionError("no retry expected")
+
+
+def an_index(*rounds, **kw):
+    """`rounds`: (id, status) pairs, newest first."""
+    return {"status": "running", "network": "ws://chain:9944", "netuid": 2, "headline": None,
+            "updated_at": "2026-12-30T00:00:00Z", "incentive": {"reference": [
+                {"round_id": 1, "value": 0.5}]},
+            "rounds": [{"id": i, "status": s, "started_at": "2026-12-30T00:00:00Z"}
+                       for i, s in rounds], **kw}
+
+
+def reading(*replies, published=None):
+    """(store, reads): GETs answer with `replies` in turn (the last one repeats): an exception, a
+    status code, raw bytes, or a document. Any PUT fails the test."""
+    reads = []
+
+    def handler(req):
+        assert req.method == "GET", "nothing may be written"
+        r = replies[min(len(reads), len(replies) - 1)]
+        reads.append(req.url.path)
+        if isinstance(r, Exception):
+            raise r
+        if isinstance(r, int):
+            return httpx.Response(r, json={})
+        return httpx.Response(200, content=r if isinstance(r, bytes) else json.dumps(r).encode())
+
+    store = st.Store(TOKEN, network="ws://chain:9944", netuid=2, validator_ss58="5Validator",
+                     base_url=BASE, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    store.attach_published(published, lambda ids: None)
+    return store, reads
+
+
+UNREADABLE = {
+    "connect": httpx.ConnectError("dns"), "timeout": httpx.ReadTimeout("slow"), "500": 500,
+    "503": 503, "403": 403, "429": 429, "redirect": 302, "html": b"<html>sign in</html>",
+    "cut": b'{"rounds": [', "empty": b"", "list": [], "no-rounds": {}, "null": b"null",
+    "rounds-type": an_index() | {"rounds": {}}, "entry-type": an_index() | {"rounds": ["x"]},
+    "entry-id": an_index() | {"rounds": [{"id": "7", "status": "revealed"}]},
+    "entry-status": an_index() | {"rounds": [{"id": 7}]},
+    "incentive": an_index() | {"incentive": []},
+    "series": an_index() | {"incentive": {"reference": [1]}},
+    "headline": an_index() | {"headline": "80%"},
+}
+
+
+@pytest.mark.parametrize("reply", UNREADABLE.values(), ids=UNREADABLE.keys())
+@pytest.mark.parametrize("published", [None, [1, 2]], ids=["new", "known"])
+async def test_unreadable_index_is_retried_then_refused(reply, published):
+    store, reads = reading(reply, published=published)
+    slept = []
+
+    async def sleep(s):
+        slept.append(s)
+
+    with pytest.raises(st.IndexUnreadable) as e:
+        await store.load(sleep=sleep)
+    assert tuple(slept) == st.INDEX_READ_DELAYS_S and len(reads) == len(slept) + 1
+    assert BASE not in str(e.value) and "storeid123" not in str(e.value)
+    assert store.last_round_id == 0 and store.published == published
+
+
+async def test_transient_read_failures_recover_the_whole_history():
+    store, reads = reading(httpx.ConnectError("dns"), 503, an_index((2, "revealed"), (1, "revealed")))
+
+    async def sleep(s):
+        pass
+
+    await store.load(sleep=sleep)
+    assert len(reads) == 3 and store.last_round_id == 2 and store.published == [1, 2]
+    assert store._incentive == {"reference": [{"round_id": 1, "value": 0.5}]}
+
+
+@pytest.mark.parametrize("published", [[], [1]])
+async def test_a_404_is_a_first_run_only_if_no_index_was_ever_seen(published):
+    store, _ = reading(404, published=published)
+
+    async def sleep(s):
+        pass
+
+    with pytest.raises(st.IndexUnreadable, match="404"):
+        await store.load(sleep=sleep)
+
+
+@pytest.mark.parametrize("stale", [an_index((1, "revealed")),
+                                   an_index((2, "sealed"), (1, "revealed"))],
+                         ids=["round-missing", "round-still-sealed"])
+async def test_an_index_older_than_the_last_one_seen_is_not_trusted(stale):
+    """The CDN may serve the previous index for a minute after a write."""
+    store, reads = reading(stale, an_index((2, "revealed"), (1, "revealed")), published=[1, 2])
+
+    async def sleep(s):
+        pass
+
+    await store.load(sleep=sleep)
+    assert len(reads) == 2 and [r["status"] for r in store._rounds] == ["revealed"] * 2
+
+
+async def test_index_write_that_drops_a_revealed_round_is_refused(blob):
+    store = make_store(blob)
+    store.attach_published([1, 2], lambda ids: None)
+    store.start_round(3, ["ep-01"], 1)
+    with pytest.raises(st.StoreError, match=r"revealed rounds \[1, 2\]"):
+        await store.record_sealed({"5MinerA": "ab" * 32})
+    with pytest.raises(st.StoreError, match="revealed rounds"):
+        await store.set_status("paused_credit")
+    assert blob.puts == []
+
+
+async def test_published_rounds_follow_each_successful_read_and_write_only(blob, wallet):
+    seen = []
+    store = make_store(blob)
+    store.attach_published(None, seen.append)
+    for rid in (1, 2):
+        await run_pre_reveal(store, a_plan(rid))
+        await reveal(store, a_plan(rid), wallet)
+    assert seen == [[], [1], [1], [1, 2]]
+    blob.fail_status = 403
+    store.start_round(3, ["ep-01"], 1)
+    with pytest.raises(st.StoreError):
+        await store.record_sealed({})
+    assert len(seen) == 4
+    again = make_store(blob)
+    again.attach_published([1], seen.append)
+    await again.load(sleep=no_sleep)
+    assert seen[-1] == [1, 2]
+
+
+async def test_only_the_retention_cap_may_drop_revealed_rounds(blob, wallet):
+    store = make_store(blob)
+    store.attach_published(None, lambda ids: None)
+    for rid in range(1, 53):
+        store.start_round(rid, ["ep-01"], 1)
+        store.record_plan_commit("00" * 32, rid)
+        await reveal(store, a_plan(rid), wallet)  # rounds 1 and 2 leave by the cap: accepted
+    assert store.published == list(range(3, 53))
+    again = make_store(blob)
+    again.attach_published(store.published, lambda ids: None)
+    await again.load(sleep=no_sleep)
+    del again._rounds[-1]  # 49 entries: round 3 is gone and the cap does not explain it
+    with pytest.raises(st.StoreError, match=r"revealed rounds \[3\]"):
+        await again.set_status("running")
+
+
+@pytest.mark.parametrize("reply", [an_index(), 403, httpx.ConnectError("dns")])
+async def test_round_document_must_be_absent(reply):
+    store, reads = reading(reply)
+    with pytest.raises(st.IndexUnreadable):
+        await store.ensure_unpublished(7)
+    assert reads == ["/rounds/7.json"]
+    store, _ = reading(404)
+    await store.ensure_unpublished(7)
 
 
 def test_signed_verdict_list_verifies_with_hotkey(wallet):
