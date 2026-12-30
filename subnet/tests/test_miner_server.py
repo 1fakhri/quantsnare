@@ -108,6 +108,17 @@ def test_probes_happy_path(env):
     assert ProbeSuite.model_validate(r.json()).probes[0].id == "p3"
 
 
+def test_a_miner_can_see_it_was_probed(env, caplog):
+    """An outside miner has no other local sign of a round: uvicorn's access log is off."""
+    caplog.set_level("INFO", logger="quantsnare.miner")
+    env.post("/probes", PROBES_BODY, sign=False)
+    assert not caplog.records  # a refused request is not a round
+    env.post("/probes", PROBES_BODY)
+    assert "round 3: probe suite sent (1 probes)" in caplog.text
+    env.post("/responses", _responses_body(timelock.current_round() + 1000))
+    assert "round 7: sealed verdicts sent (2 endpoints)" in caplog.text
+
+
 def test_rejects_unsigned(env):
     assert env.post("/probes", PROBES_BODY, sign=False).status_code == 401
 

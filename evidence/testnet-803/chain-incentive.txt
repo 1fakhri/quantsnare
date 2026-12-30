@@ -1,0 +1,9 @@
+block 8754675  last_epoch 8754512  validator active=True last_weights=8754565  incentive by uid: 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000
+block 8754870  last_epoch 8754512  validator active=True last_weights=8754702  incentive by uid: 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000
+block 8755231  last_epoch 8754872  validator active=True last_weights=8754897  incentive by uid: 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000
+block 8755232  last_epoch 8755232  validator active=True last_weights=8754897  incentive by uid: 0.0000 0.4930 0.0000 0.0304 0.0000 0.0953 0.0953 0.0953 0.0953 0.0953
+block 8765215  last_epoch 8764952  validator active=True last_weights=8765215  incentive by uid: 0.0000 0.5012 0.0000 0.0045 0.0000 0.0988 0.0988 0.0988 0.0988 0.0988
+block 8767832  last_epoch 8767832  validator active=True last_weights=8765215  incentive by uid: 0.0000 0.5020 0.0000 0.0031 0.0000 0.0990 0.0990 0.0990 0.0990 0.0990
+block 8770351  last_epoch 8769992  validator active=True last_weights=8765215  incentive by uid: 0.0000 0.5020 0.0000 0.0031 0.0000 0.0990 0.0990 0.0990 0.0990 0.0990
+block 8770352  last_epoch 8770352  validator active=False last_weights=8765215  incentive by uid: 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000
+block 8772627  last_epoch 8772512  validator active=False last_weights=8765215  incentive by uid: 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000

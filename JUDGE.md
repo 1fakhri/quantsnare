@@ -1,0 +1,101 @@
+# For judges
+
+Quantsnare is a Bittensor subnet that checks which model and quantization an LLM endpoint really serves. The
+validator plants known faults among real endpoints, and miners are paid for telling the faulty ones from the clean
+ones. It runs on **testnet, netuid 803**. Figures below are as of round 18 (2026-12-30).
+
+## What to open
+
+1. **[quantsnare.vercel.app](https://quantsnare.vercel.app)**: the scoreboard. Open a round to see its plan, every
+   miner's answers and the scores.
+2. **[quantsnare.vercel.app/judge](https://quantsnare.vercel.app/judge)**: five checks with the output to expect.
+3. **[evidence/testnet-803/ROUNDS.md](evidence/testnet-803/ROUNDS.md)**: every testnet round and what each attacker
+   earned, generated from the public round documents.
+4. **[Netuid 803 on taostats](https://test.taostats.io/subnets/803)**: the subnet on the chain.
+
+## What to run in 60 seconds
+
+Recompute a round's plan hash. It needs only `curl` and `python3`, and prints `MATCH`:
+
+```sh
+curl -s https://quantsnare.vercel.app/data/rounds/18.json | python3 -c '
+import sys, json, hashlib
+d = json.load(sys.stdin)
+plan = json.dumps(d["plan"], sort_keys=True, separators=(",", ":"))
+h = hashlib.sha256(plan.encode()).hexdigest()
+print(h); print("MATCH" if h == d["plan_hash"] else "MISMATCH")'
+```
+
+Then check the same hash against the chain (Linux, macOS or WSL, with [uv](https://docs.astral.sh/uv/) and git; no
+account or key). It took 35 s here with nothing cached:
+
+```sh
+QS_NETWORK=test uvx --from "git+https://github.com/1fakhri/quantsnare#subdirectory=subnet" \
+  quantsnare verify --round 18 --validator 5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG
+```
+
+If round 18 has left the site's window of 50 rounds, use a recent number from the scoreboard.
+
+## Claims and evidence
+
+Code paths are under `subnet/quantsnare/`, tests under `subnet/tests/`.
+
+### Incentive mechanism design (30%)
+
+| Claim | Code | Test | Live evidence |
+|---|---|---|---|
+| Miners are scored only where the truth is known: planted faults and clean controls. Answers on real providers are never scored. | [`scoring.py`](subnet/quantsnare/scoring.py) `round_scores` | `test_scoring.py::test_targets_never_scored` | Any [round page](https://quantsnare.vercel.app/rounds/18) shows each endpoint's role after the reveal |
+| Giving every endpoint the same safe answer earns nothing. | `scoring.py` (skill against answering 0.5) | `test_scoring.py::test_zero_effort_miners_score_zero` | Always-clean miner: score 0 in 8 of 8 rounds, incentive 0 |
+| A false accusation costs three times a miss. | `scoring.py` `CONTROL_WEIGHT` | `test_scoring.py::test_false_accusation_costs_triple` | 0 false accusations on 40 controls |
+| Extra hotkeys with the same answer earn no more than one hotkey. | `scoring.py` (identical answers share one score) | `test_scoring.py::test_identical_vectors_split_score` | 5 Sybil hotkeys together earned 0.9902 times the reference miner, or 0.0985 each against 0.4973. [Details](evidence/testnet-803/ROUNDS.md#what-each-attack-earned) |
+| Copying last round's best answers doesn't pay, because labels are reshuffled every round. | [`plan.py`](subnet/quantsnare/plan.py) `make_plan`, [`miner/adversaries.py`](subnet/quantsnare/miner/adversaries.py) `Copier` | `test_adversaries.py::test_copier_uses_only_revealed_data` | Copier: above 0 in 1 of 8 rounds, 0.0205 times the reference's incentive |
+| Miners can't read each other's answers before the reveal: they are sealed with a drand timelock. | [`sealing.py`](subnet/quantsnare/sealing.py) | `test_sealing.py::test_open_before_reveal_raises`, `test_validator.py::test_sealed_hashes_published_before_opening` | `sealed_sha256` in every round document |
+| Recognising a provider doesn't reveal its role: controls and plants come from the same pool. | `plan.py` `make_plan` | `test_plan.py::test_provider_identity_reveals_no_label`, `test_validator.py::test_responses_carry_no_provider_identity` | Lookup miner (matches fingerprints of public calls): score 0 in 8 of 8 rounds |
+| The validator can't change the plan after seeing answers: its hash is on chain before any probe. | [`chain.py`](subnet/quantsnare/chain.py) `commit_plan_hash`, [`cli.py`](subnet/quantsnare/cli.py) `verify_round` | `test_validator.py::test_verify_tampered_plan_mismatches` | `verify` prints `MATCH` for 8 of 8 rounds: [saved outputs](evidence/testnet-803/verify) |
+
+### Technical execution (25%)
+
+| Claim | Code | Test | Live evidence |
+|---|---|---|---|
+| The full round runs on testnet: commit, probe, seal, reveal, score, set weights. | [`validator.py`](subnet/quantsnare/validator.py) `run_round` | `test_validator.py::test_round_order` | 8 rounds, weights set in 8 of 8; round 18's weights are [extrinsic 8772654-0006](https://test.taostats.io/extrinsic/8772654-0006) |
+| The reference miner detects real faults. | [`miner/reference.py`](subnet/quantsnare/miner/reference.py), [`miner/features.py`](subnet/quantsnare/miner/features.py) | `test_reference.py::test_flags_sibling_swap_fixture`, `test_flags_truncation_fixture`, `test_flags_system_prompt_fixture` | 60 of 75 plants caught. [By fault](evidence/testnet-803/ROUNDS.md#plants-caught-by-fault): truncation 16 of 16, but the withheld fault 0 of 8 |
+| Spending has hard caps per probe suite and per round. | `validator.py` `_run_probes` | `test_validator.py::test_one_set_never_overshoots_its_budget`, `test_round_held_total_is_a_hard_limit` | $0.023 to $0.044 a round, against a $0.54 cap |
+| A registered miner can't point the validator at a private address. | [`axon_policy.py`](subnet/quantsnare/axon_policy.py) | `test_axon_policy.py::test_testnet_policy_rejects_every_non_public_address` | None: no outside miner has registered yet |
+| Miners answer only signed requests from a validator with a permit and enough stake. | [`auth.py`](subnet/quantsnare/auth.py), [`miner/server.py`](subnet/quantsnare/miner/server.py) | `test_miner_server.py::test_rejects_non_validator`, `test_rejects_replayed_nonce` | None public: the demo miners aren't reachable from outside |
+| Buyers get a list signed by the validator's hotkey. | [`store.py`](subnet/quantsnare/store.py) `signed_verdict_list` | `test_store.py::test_signed_verdict_list_verifies_with_hotkey` | [Latest list](https://quantsnare.vercel.app/data/verdicts/latest.json); step 4 on [/judge](https://quantsnare.vercel.app/judge) checks the signature |
+| The validator resumes its schedule after a restart instead of running (and paying for) an extra round. | `validator.py` `run_forever` | `test_validator.py::test_overdue_validator_runs_exactly_one_round_after_the_grace` | None yet: added on 2026-12-30, after round 18 started |
+
+The Python suite passes (643 tests, 2026-12-30). To run it, with Docker:
+`docker compose run --rm --no-deps dev uv run pytest -q`.
+
+### The other criteria
+
+- **Market relevance (15%):** the buyer list names providers whose answers look degraded, and the site gives it as an
+  OpenRouter ignore list. In round 18, `inferact-vllm/nvfp4` was flagged at 0.88.
+- **Suitability for Bittensor (10%):** anyone can bring a better detector and be scored on the same hidden faults as
+  ours. The [miner quickstart](README.md#run-a-miner) covers joining testnet.
+- **Scalability (10%):** a round costs about $0.034 in inference. At most 3 different probe suites are probed per
+  round; more miners take turns (`test_validator.py::test_fair_rotation_probes_every_set_within_the_bound`).
+
+## Limits
+
+- **All 9 miners on chain are ours.** They run on one machine at a private address. No outside miner has joined yet,
+  so the attack results come from attackers we wrote.
+- **Rounds 1-10 ran on a local chain** and can't be checked against a public one. Testnet starts at round 11.
+- **The validator runs on a PC and has been offline.** Rounds should start every 6 hours; the longest gaps were
+  15.5 h (rounds 13 to 14) and 24.8 h (17 to 18). In the second, the chain marked the validator inactive and
+  every miner's incentive fell to 0 ([chain readings](evidence/testnet-803/chain-incentive.txt)).
+- **There is one validator**, so there is no consensus between validators to show.
+- **The Sybil group nearly matches the reference miner, and sometimes beats it.** It took more incentive in 1 of 4
+  rounds with a reading, and its mean round score was slightly higher (0.8492 against 0.8488). It runs the same
+  detector with different probe texts. What the split shows is that five hotkeys earn about what one does.
+- **The split catches identical answers only.** Five hotkeys with five different secrets, or with small changes to
+  each answer, would be scored separately. We have not run that attack.
+- **The detector misses the withheld fault: 0 of 8.** It also catches a sibling model mixed into only some calls 7
+  times out of 12. The withheld fault's code is kept out of this repo; each revealed round names it.
+- **Low precision is hard to detect.** `darkbloom/fp4`, which declares 4-bit, was a target in 4 rounds and was flagged
+  in 2 (0.56, 0.70, 0.46, 0.65, with 0.6 as the bar).
+- **Our miners' incentive isn't paid out.** Their alpha balance on chain is 0. They belong to the subnet owner's
+  coldkey, and the [chain's code](https://github.com/opentensor/subtensor/blob/main/pallets/subtensor/src/coinbase/run_coinbase.rs)
+  recycles or burns incentive for the owner's own hotkeys. The incentive figures are shares, not earnings.
+- **One model is audited:** `qwen/qwen3.8-27b`, through OpenRouter.

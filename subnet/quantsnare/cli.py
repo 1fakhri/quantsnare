@@ -31,7 +31,8 @@ from pathlib import Path
 
 import httpx
 
-from .config import SITE_DATA_URL, WALLETS_DIR, Settings, load_settings
+from .axon_policy import AxonPolicy
+from .config import SITE_DATA_URL, WALLETS_DIR, Settings, is_local_chain_endpoint, load_settings
 from .store import MAX_ROUNDS
 
 log = logging.getLogger("quantsnare.cli")
@@ -234,6 +235,21 @@ def container_ip() -> str:
     return socket.gethostbyname(socket.gethostname())
 
 
+def advertised_ip(settings: Settings, port: int) -> str:
+    """The address to publish on chain: QS_PUBLIC_IP, or this container's own on the local chain.
+    On a public network the fallback would be a private address that no validator dials, so the
+    miner refuses to start instead of running unreachable."""
+    if is_local_chain_endpoint(settings.network):
+        return settings.public_ip or container_ip()
+    if not settings.public_ip:
+        raise SystemExit("QS_PUBLIC_IP is required on a public network: set it to the public IPv4 "
+                         "address validators can reach this miner on")
+    if not AxonPolicy(allow_private=False).allows(settings.public_ip, port):
+        log.warning("QS_PUBLIC_IP %s is not a public address: the validator skips this miner "
+                    "unless its operator allowlisted it (QS_AXON_ALLOW)", settings.public_ip)
+    return settings.public_ip
+
+
 def demo_specs(settings: Settings) -> list[MinerSpec]:
     """Hotkeys of QS_WALLET_NAME labelled in the kinds file, in natural name order."""
     import bittensor as bt
@@ -281,7 +297,7 @@ async def serve_miners(settings: Settings, specs: list[MinerSpec], *, ip: str | 
 
     if not specs:
         raise SystemExit("no miners to serve")
-    ip = ip or settings.public_ip or container_ip()
+    ip = ip or advertised_ip(settings, specs[0].port)
     wallets = {s.hotkey: bt.Wallet(settings.wallet_name, s.hotkey) for s in specs}
     chain = Chain(next(iter(wallets.values())))
     await chain.connect(settings.network)

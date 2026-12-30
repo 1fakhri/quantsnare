@@ -2,7 +2,8 @@
 
 **A Bittensor subnet that tells AI teams which inference endpoints really serve the open model they claim.**
 
-Live scoreboard: **https://quantsnare.vercel.app**
+Live scoreboard: **https://quantsnare.vercel.app** · Judges: start with **[JUDGE.md](JUDGE.md)** · Every testnet
+round: [evidence/testnet-803/ROUNDS.md](evidence/testnet-803/ROUNDS.md)
 
 When you call an open-weights model such as `qwen/qwen3.8-27b` through a router, the provider that
 answers may quietly serve a cheaper version: a 4-bit quant, a truncated context, or a sibling model.
@@ -58,13 +59,13 @@ local chain and can't be checked against a public chain.
   (`172.29.16.10:8091-8099`) that only that host's validator can reach. They are the demo cast (reference
   detector, always-clean, copier, lookup, 5 Sybils), not independent operators. An external miner serves its own
   public axon.
-- First testnet rounds (2026-12-27): round 11 caught 100% of planted faults and round 12 caught 66.7%, both with
-  **0% false accusations**, at $0.038 and $0.036 of inference. `verify` prints `MATCH` for both against the
-  on-chain commitments (blocks 8754538 and 8754675). The validator's weights go on chain as timelocked
-  commit-reveal commits (extrinsics `8754565-0006` and `8754702-0006`) that the chain reveals one tempo later.
+- Testnet rounds 11-18 (Dec 27-30, 2026) caught 60 of 75 planted faults with **0 false accusations** on 40
+  controls, at about $0.034 of inference per round. None of the 8 plants of the withheld fault was caught.
+  `verify` prints `MATCH` for all eight. The generated [round ledger](evidence/testnet-803/ROUNDS.md) has every
+  round, the gaps, and what each attacker earned.
 - Before testnet, rounds 1-10 (Dec 11-25, 2026) ran on a local subtensor chain (`subtensor-localnet`, netuid 2):
-  caught 30-100% of planted faults, with **0% false accusations** on controls in every round, at about $0.03 of
-  inference per round. Round ids continue across the move.
+  the nine rounds with valid verdicts caught 30-100% of planted faults with **0% false accusations** on controls;
+  round 9 had no valid verdicts. Round ids continue across the move.
 
 ## Repository layout
 
@@ -75,6 +76,7 @@ local chain and can't be checked against a public chain.
 | `subnet/scripts/` | testnet deploy, local chain bootstrap, detector calibration, lookup-table builder |
 | `subnet/tests/` | pytest suite |
 | `web/` | Next.js scoreboard: rounds, miners, the incentive chart, and `/judge` (verify a round, signed buyer API) |
+| `JUDGE.md`, `evidence/` | claims with their code, tests and live evidence; the generated testnet round ledger |
 | `RUNBOOK.md` | operating the stack: bootstrap, start, cadence, env settings, Blob rotation, testnet (§8) |
 
 ## Verify a round yourself
@@ -96,15 +98,121 @@ their commitments are only on the operator's node). Verify a recent round: a pub
 
 <a id="run-a-miner"></a>
 
-The reference miner is a full working detector. To run it on your own local chain (Docker, no API key):
+The reference miner is a full working detector. It needs no API key and no GPU: the validator pays for the
+probes. Run it on a local chain to try it, or on testnet to be scored.
+
+### On your own local chain
+
+Needs Docker.
 
 ```sh
 docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9
 docker compose run --rm -e QS_WALLET_NAME=qs-miners dev uv run quantsnare miner --kind reference --hotkey miner-1
 ```
 
+### On testnet (netuid 803)
+
+You need:
+
+- A Linux or macOS machine, or WSL (the Bittensor SDK has no Windows wheel), with a **public IPv4 address** and
+  one open TCP port. A small VPS is enough. Keep its clock synced: requests more than 30 s old are refused.
+- git and [uv](https://docs.astral.sh/uv/).
+- A little testnet TAO. On 2026-12-30, registering cost 0.0005 TAO plus about 0.0012 TAO in fees.
+
+**1. Install.** This gives you `quantsnare` and the matching `btcli` (11.3.8). Run every command below from `subnet/`.
+
+```sh
+git clone https://github.com/1fakhri/quantsnare && cd quantsnare/subnet
+uv sync
+```
+
+**2. Create a wallet.** This makes a coldkey (holds TAO, pays for registration) and a hotkey (runs the miner). It asks
+for a coldkey password and prints two recovery phrases; write them down.
+
+```sh
+uv run btcli wallet create -w me -H miner
+```
+
+You can do steps 2-4 on your own computer. The server then needs only the hotkey file,
+`~/.bittensor/wallets/me/hotkeys/miner`, at the same path. The miner never uses the coldkey.
+
+**3. Get testnet TAO.** The Bittensor docs don't name a source. The
+[Taoswap testnet faucet](https://taoswap.org/testnet-faucet), which the hackathon's admins pinned in their Telegram
+group, gave us 2 test TAO on 2026-12-25. If it is down, ask in the Bittensor Discord. Send it to the `coldkey_ss58`
+that step 2 printed, then check it arrived:
+
+```sh
+uv run btcli -n test wallet balance -w me
+```
+
+**4. Register the hotkey.** The dry run shows the current cost and submits nothing. The second command spends the TAO.
+
+```sh
+uv run btcli -n test subnets register --netuid 803 -w me -H miner --dry-run
+uv run btcli -n test subnets register --netuid 803 -w me -H miner
+uv run btcli -n test query uid --netuid 803 --hotkey me/miner   # prints your uid
+```
+
+**5. Start the miner.** Do this after registering: on start, it publishes your address on chain, and the chain
+accepts that only from a registered hotkey.
+
+```sh
+export QS_NETWORK=test QS_NETUID=803 QS_WALLET_NAME=me QS_HOTKEY=miner
+export QS_PUBLIC_IP=203.0.113.7   # your server's public IPv4, not this example
+export QS_PORT=8091               # open this TCP port in your firewall
+uv run quantsnare miner --kind reference
+```
+
+It should log `served axon <your ip>:8091`. `QS_PUBLIC_IP` must be public: the validator never dials private,
+loopback or link-local addresses. The port you publish is the port it listens on, so don't remap it. Keep the process
+running with tmux or systemd.
+
+**6. Check it from another machine.** `401` is the right answer: your port is reachable and the miner refuses
+unsigned requests. A timeout means the firewall or the address is wrong.
+
+```sh
+curl -i -X POST http://<your ip>:8091/probes
+```
+
+**What to expect**
+
+- **Rounds are meant to start every 6 hours**, when our validator is up. It runs on a PC and has been offline for
+  up to a day; the [gaps are listed](evidence/testnet-803/ROUNDS.md#gaps).
+- **You are being probed** when the miner logs `round N: probe suite sent (8 probes)`, and a few minutes later
+  `round N: sealed verdicts sent (… endpoints)`.
+- **Your first round will probably show only the first line.** The validator pays to probe at most 3 different probe
+  suites a round, and our demo miners already use 3. Suites take turns and a newcomer joins the back of the queue,
+  so expect to be scored from your second round, and in about 3 rounds of 4 after that.
+- **Your result is public** when the round is revealed, on the site and in the round document. You appear as
+  `external`. This prints your entry; `"unprobed": true` means it wasn't your turn:
+
+  ```sh
+  curl -s https://quantsnare.vercel.app/data/rounds/<N>.json | python3 -c '
+  import sys, json
+  print([m for m in json.load(sys.stdin)["miners"] if m["hotkey"] == "<your hotkey ss58>"])'
+  ```
+
+- **Incentive shows up later than the score.** Weights go on chain sealed, and the chain applies them one to two
+  tempos (about 72 to 144 minutes) after the round. Your share starts small because weights use a moving average:
+  your first scored round counts for 30%. Look for your hotkey here:
+
+  ```sh
+  uv run btcli -n test subnets metagraph 803
+  ```
+
+- **A score of 0** means your answers were no better than saying 0.5 for everything.
+
+**What a miner sees.** The round number, 20 labels (`ep-01` … `ep-20`), and each endpoint's answers to its own
+probes: text, tokens and logprobs. **What it doesn't see:** provider names, which endpoints are plants, controls or
+targets, response times, or other miners' probes and verdicts. After the reveal, all of that except the probes and
+response times is public, including your verdicts.
+
+### Write your own
+
 A miner implements two calls: return a probe suite, and return sealed verdicts for the anonymised responses. See
-`subnet/quantsnare/protocol.py` and `subnet/quantsnare/miner/`.
+`subnet/quantsnare/protocol.py` (limits: 8 probes, 64 output tokens each, 10 s to reply) and
+`subnet/quantsnare/miner/`. Copying the reference miner unchanged is allowed and gets scored on its own, because each
+installation draws its own secret probe texts. Two miners whose answers are identical share one score.
 
 ## Run the whole stack locally
 

@@ -224,10 +224,12 @@ def make_miner_app(
         except ValidationError:
             return _err(422, "invalid request")
         try:
-            return JSONResponse(strategy.probes(req.round_id).model_dump())
+            suite = strategy.probes(req.round_id).model_dump()
         except Exception:
             log.exception("strategy.probes failed")
             return _err(500, "internal error")
+        log.info("round %d: probe suite sent (%d probes)", req.round_id, len(suite["probes"]))
+        return JSONResponse(suite)
 
     @app.post("/responses")
     async def responses(request: Request):
@@ -245,6 +247,7 @@ def make_miner_app(
         except Exception:
             log.exception("verdict computation or sealing failed")
             return _err(500, "internal error")
+        log.info("round %d: sealed verdicts sent (%d endpoints)", resp.round_id, len(verdicts.p))
         return {"sealed": sealed}
 
     return app

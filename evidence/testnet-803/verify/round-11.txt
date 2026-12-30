@@ -1,0 +1,7 @@
+round      11
+validator  5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG (netuid 803), plan committed at block 8754538
+plan sha256 (recomputed) fb1657d16c77e88d43b14bbb4f2b3d35a33253c510ecf737c0ecd5ac9c315203
+on-chain commitment (current, committed at block 8772627) 916486d406bd86477c6da02637a94de6d158c9e3515cb824bff6f944ae11b1d8
+note: the current commitment is from another block; reading state at block 8754538
+on-chain commitment (state at block 8754538) fb1657d16c77e88d43b14bbb4f2b3d35a33253c510ecf737c0ecd5ac9c315203
+MATCH

@@ -1,0 +1,5 @@
+{
+  "11": "Checked on chain: incentive changes only at an epoch, and the first epoch that paid these miners ran at block 8755232. This reading was taken before round 12 committed its plan at block 8754675.",
+  "12": "Checked on chain: the first epoch that paid these miners ran at block 8755232 (reference 0.4930, Sybil group 0.4765 in total). This reading was taken before round 13 committed its plan at block 8754870.",
+  "17": "Checked on chain: the validator was offline from round 17 to round 18 and last set weights at block 8765215. Round 17's weights paid the miners until block 8770351 (reference 0.5020, Sybil group 0.4949 in total). At the next epoch, block 8770352, the chain marked the validator inactive (its cutoff is 5,000 blocks, about 16.7 h without weights) and every incentive went to 0. The reading was taken during that time."
+}
