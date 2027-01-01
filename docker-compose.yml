@@ -103,8 +103,11 @@ services:
   # the qs-testnet bridge network (172.29.16.10:8091-8099): only this host's validator can reach
   # them. Run the deploy tool first:
   #   docker compose run --rm -T testnet-deploy uv run python scripts/testnet_deploy.py --dry-run
-  #   docker compose --profile testnet up -d --build miners-testnet   # then wait >= 2 min
-  #   docker compose --profile testnet up -d validator-testnet
+  #   bash subnet/scripts/live.sh release     # then: live.sh deploy <release>
+  #
+  # validator-testnet and miners-testnet run a release, not the working tree: the image tag `live`,
+  # which only scripts/live.sh moves. No `build:` (so `up --build` cannot bake local edits), no
+  # source mount, never pulled. The dev image (quantsnare-subnet:dev) is separate.
   testnet-deploy:
     <<: *subnet
     profiles: ["testnet-deploy"]
@@ -118,15 +121,28 @@ services:
     command: ["uv", "run", "python", "scripts/testnet_deploy.py", "--dry-run"]
 
   validator-testnet:
-    <<: *subnet
+    image: quantsnare-subnet:live
+    pull_policy: never
+    working_dir: /app/subnet
     profiles: ["testnet"]
     # Safe to restart by itself: a start waits until the next round is due (RUNBOOK.md §8). Never put
     # `--once` in the command: it forces a paid round, and every restart would repeat it.
     restart: unless-stopped
     env_file: [{ path: ./.env, required: false }]
     volumes:
-      - ./subnet:/app/subnet
-      - ./.wallets/testnet:/root/.bittensor/wallets
+      # Hotkeys and the state file (qs-owner-state.json). create_host_path: false makes a missing
+      # directory an error; an empty one would mean a validator with no history and a paid round.
+      - type: bind
+        source: ./.wallets/testnet
+        target: /root/.bittensor/wallets
+        bind: { create_host_path: false }
+      # The withheld mutation pack of the deployed release: not in git, not in the image, and never
+      # mounted into a miner.
+      - type: bind
+        source: ./.wallets/live/withheld
+        target: /app/subnet/quantsnare/_withheld
+        read_only: true
+        bind: { create_host_path: false }
       - ${QS_TESTNET_COLDKEY_DIR:-../../.secrets/bittensor-wallets/qs-owner}:/root/.bittensor/wallets/qs-owner:ro
     environment:
       - QS_NETWORK=test
@@ -146,11 +162,8 @@ services:
     command: ["uv", "run", "--no-sync", "quantsnare", "validator"]
 
   miners-testnet:
-    build:
-      context: ./subnet
-      args:
-        BASE_IMAGE: ${QS_BASE_IMAGE:-python:3.12-slim}
-    image: quantsnare-subnet:dev
+    image: quantsnare-subnet:live
+    pull_policy: never
     working_dir: /app/subnet
     profiles: ["testnet"]
     # the public testnet RPC drops connections now and then; a miner restart costs nothing

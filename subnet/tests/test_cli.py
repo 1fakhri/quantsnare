@@ -260,3 +260,15 @@ async def test_refused_validator_start_has_no_side_effects(monkeypatch, tmp_path
     with pytest.raises(ConfigError, match="OPENROUTER_API_KEY"):
         await cli.run_validator(once=False)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("commit,shown", [("abc123", "abc123"), ("", "not a release build")])
+def test_validator_start_logs_the_released_commit(monkeypatch, caplog, commit, shown):
+    async def fake_run_validator(once):
+        pass
+
+    monkeypatch.setattr(cli, "run_validator", fake_run_validator)
+    monkeypatch.setenv("QS_GIT_COMMIT", commit)
+    with caplog.at_level("INFO", logger=cli.log.name):
+        cli.main(["validator"])
+    assert f"code version: {shown}" in caplog.text

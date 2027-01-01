@@ -1,1 +1,3 @@
 subnet/tests/fixtures/plan_canonical.* -text
+# run by bash in Linux containers too
+*.sh text eol=lf

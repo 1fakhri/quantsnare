@@ -21,3 +21,7 @@ RUN uv sync --frozen --no-install-project --group dev
 
 COPY . .
 RUN uv sync --frozen --group dev
+
+# Set by scripts/live.sh for a release; empty in the dev image. Last, so it never busts the cache.
+ARG GIT_COMMIT=
+ENV QS_GIT_COMMIT=${GIT_COMMIT}

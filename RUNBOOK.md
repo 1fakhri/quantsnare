@@ -137,7 +137,9 @@ testnet round does not record the new subnet's incentive against the last local 
 | Validator hotkey `qs-owner/validator` `5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG` | next to the coldkey. It is also the subnet-owner hotkey, so it is uid 0 with no registration burn. |
 | 9 miner hotkeys `qs-tn-miners/miner-1..9` | `.wallets/testnet/qs-tn-miners` (gitignored; hotkeys only, no coldkey file). The `qs-owner` coldkey registered them. |
 | Deploy state | `.wallets/testnet/testnet.json` (netuid, hotkeys, every extrinsic), `testnet-deploy.log`, `miner_kinds.json` |
-| Validator state | `.wallets/testnet/qs-owner-state.json` (EMA, rotation, Blob write log; seeded from `qs-validator-state.json` at the switch so the 30-day write counter carried over) |
+| Released code | image `quantsnare-subnet:live`, built from a git commit (see "Releases") |
+| Withheld mutation pack | written in `subnet/quantsnare/_withheld` (gitignored); the deployed copy is `.wallets/live/withheld`, mounted **read-only** into `validator-testnet` only. It is in no image and no miner container. |
+| Validator state | `.wallets/testnet/qs-owner-state.json` (last round start, revealed rounds, EMA, rotation, Blob write log; seeded from `qs-validator-state.json` at the switch so the 30-day write counter carried over) |
 
 ### Deploy (once)
 
@@ -196,10 +198,11 @@ Total spent: **1.228652 TAO** (balance 22.000000 → 20.771348; the deploy cap i
 ### Run
 
 ```sh
-docker compose --profile testnet up -d --build miners-testnet   # 9 demo miners
-docker compose --profile testnet up -d validator-testnet        # waits 150 s before a due round
+docker compose --profile testnet up -d      # the deployed release: 9 demo miners and the validator
 docker compose --profile testnet logs -f validator-testnet
 ```
+
+With no release on this machine yet, `up` stops with an error; make one first (next section).
 
 - Axons: all 9 demo miners run in one container on this host and advertise
   `172.29.16.10:8091-8099`, a fixed address on the `qs-testnet` bridge network
@@ -223,6 +226,42 @@ docker compose --profile testnet logs -f validator-testnet
 - Back to the local chain: stop `validator-testnet` and `miners-testnet` first, then
   `docker compose --profile run up -d miners validator`. Never run both validators at once: they
   share the Blob store and its write budget.
+
+### Releases
+
+Both testnet services run a **release**: an image built from a git commit, plus a copy of the
+withheld pack. Edits in `subnet/` never reach them. A restart, a reboot, `up -d` and even
+`up -d --build` keep the same code. Only `live.sh deploy` changes it. (`up -d` does read the current
+`docker-compose.yml` and `.env`; a restart or a reboot does not.)
+
+**Release new code.** Commit first: the image is built from the commit, and uncommitted changes are
+listed in a warning and left out.
+
+```sh
+bash subnet/scripts/live.sh release            # builds HEAD, prints the release name; nothing live changes
+bash subnet/scripts/live.sh deploy <release>   # switches image and pack, recreates both containers
+```
+
+- The name is `<commit>-<hash of the pack>`, so an edit to the pack alone is also a new release.
+- `deploy` refuses if the validator state file is missing, if `docker-compose.yml` has uncommitted
+  changes, or if a round started in the last 15 minutes (a restart would lose it; `--force` skips only
+  this check).
+- The state file is not part of a release. The new container reads the same one and waits until the
+  next round is due.
+
+**See what is live:** `bash subnet/scripts/live.sh status` shows the commit of each running container,
+the last deployments and every release on this machine. Each process also logs `code version: <commit>`
+when it starts.
+
+**Roll back:** deploy an older release from that list. Its image and its pack come back together:
+
+```sh
+bash subnet/scripts/live.sh deploy <older release>
+```
+
+Old releases stay until you remove them (`docker image rm quantsnare-subnet:live-<release>`, and
+`.wallets/live/releases/<release>`). `docker image prune -a` deletes every release
+that is not running, and with them the roll-back.
 
 ### Restarts and forcing a round
 

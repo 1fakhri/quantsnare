@@ -444,6 +444,8 @@ def main(argv: list[str] | None = None) -> None:
                          f"{SITE_DATA_URL})")
     sub.add_parser("blob-selftest", help="manual Blob API check (PUT, GET, delete)")
     args = p.parse_args(argv)
+    if args.cmd in ("validator", "miner", "miners"):
+        log.info("code version: %s", os.environ.get("QS_GIT_COMMIT") or "not a release build")
 
     if args.cmd == "validator":
         asyncio.run(run_validator(args.once))
