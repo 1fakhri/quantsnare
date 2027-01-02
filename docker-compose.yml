@@ -105,9 +105,10 @@ services:
   #   docker compose run --rm -T testnet-deploy uv run python scripts/testnet_deploy.py --dry-run
   #   bash subnet/scripts/live.sh release     # then: live.sh deploy <release>
   #
-  # validator-testnet and miners-testnet run a release, not the working tree: the image tag `live`,
-  # which only scripts/live.sh moves. No `build:` (so `up --build` cannot bake local edits), no
-  # source mount, never pulled. The dev image (quantsnare-subnet:dev) is separate.
+  # validator-testnet and miners-testnet run only through scripts/live.sh, which sets QS_LIVE_RELEASE
+  # and uses the copy of this file saved with that release. Plain `docker compose up` finds no such
+  # image and stops. No `build:` (so `up --build` cannot bake local edits), no source mount, never
+  # pulled. The dev image (quantsnare-subnet:dev) is separate.
   testnet-deploy:
     <<: *subnet
     profiles: ["testnet-deploy"]
@@ -121,7 +122,7 @@ services:
     command: ["uv", "run", "python", "scripts/testnet_deploy.py", "--dry-run"]
 
   validator-testnet:
-    image: quantsnare-subnet:live
+    image: quantsnare-subnet:live-${QS_LIVE_RELEASE:-none-use-subnet-scripts-live.sh}
     pull_policy: never
     working_dir: /app/subnet
     profiles: ["testnet"]
@@ -131,9 +132,9 @@ services:
     env_file: [{ path: ./.env, required: false }]
     volumes:
       - ./.wallets/testnet:/root/.bittensor/wallets  # hotkeys and the state file, qs-owner-state.json
-      # The withheld mutation pack of the deployed release: not in git, not in the image, and never
+      # The withheld mutation pack of this release: not in git, not in the image, and never
       # mounted into a miner. If it is missing, the validator fails at start, before any round.
-      - ./.wallets/live/withheld:/app/subnet/quantsnare/_withheld:ro
+      - ./.wallets/live/releases/${QS_LIVE_RELEASE:-none}/withheld:/app/subnet/quantsnare/_withheld:ro
       - ${QS_TESTNET_COLDKEY_DIR:-../../.secrets/bittensor-wallets/qs-owner}:/root/.bittensor/wallets/qs-owner:ro
     environment:
       - QS_NETWORK=test
@@ -153,7 +154,7 @@ services:
     command: ["uv", "run", "--no-sync", "quantsnare", "validator"]
 
   miners-testnet:
-    image: quantsnare-subnet:live
+    image: quantsnare-subnet:live-${QS_LIVE_RELEASE:-none-use-subnet-scripts-live.sh}
     pull_policy: never
     working_dir: /app/subnet
     profiles: ["testnet"]

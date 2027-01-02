@@ -2,6 +2,8 @@
 .env*
 !.env.example
 .wallets/
+# written by subnet/scripts/live.sh deploy; keeps plain `docker compose` off the live services
+/docker-compose.override.yml
 .superpowers/
 subnet/quantsnare/_withheld/
 

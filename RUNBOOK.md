@@ -137,8 +137,8 @@ testnet round does not record the new subnet's incentive against the last local 
 | Validator hotkey `qs-owner/validator` `5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG` | next to the coldkey. It is also the subnet-owner hotkey, so it is uid 0 with no registration burn. |
 | 9 miner hotkeys `qs-tn-miners/miner-1..9` | `.wallets/testnet/qs-tn-miners` (gitignored; hotkeys only, no coldkey file). The `qs-owner` coldkey registered them. |
 | Deploy state | `.wallets/testnet/testnet.json` (netuid, hotkeys, every extrinsic), `testnet-deploy.log`, `miner_kinds.json` |
-| Released code | image `quantsnare-subnet:live`, built from a git commit (see "Releases") |
-| Withheld mutation pack | written in `subnet/quantsnare/_withheld` (gitignored); the deployed copy is `.wallets/live/withheld`, mounted **read-only** into `validator-testnet` only. It is in no image and no miner container. |
+| Releases | image `quantsnare-subnet:live-<release>` and `.wallets/live/releases/<release>` (compose file and withheld pack); `.wallets/live/current` names the deployed one (see "Releases") |
+| Withheld mutation pack | written in `subnet/quantsnare/_withheld` (gitignored); each release has its own copy, mounted **read-only** into `validator-testnet` only. It is in no image and no miner container. |
 | Validator state | `.wallets/testnet/qs-owner-state.json` (last round start, revealed rounds, EMA, rotation, Blob write log; seeded from `qs-validator-state.json` at the switch so the 30-day write counter carried over) |
 
 ### Deploy (once)
@@ -198,11 +198,12 @@ Total spent: **1.228652 TAO** (balance 22.000000 → 20.771348; the deploy cap i
 ### Run
 
 ```sh
-docker compose --profile testnet up -d      # the deployed release: 9 demo miners and the validator
-docker compose --profile testnet logs -f validator-testnet
+bash subnet/scripts/live.sh up      # the deployed release: 9 demo miners and the validator
+bash subnet/scripts/live.sh logs -f validator-testnet
 ```
 
-With no release on this machine yet, `up` stops with an error; make one first (next section).
+On a new machine, make and deploy a release first (next section). Always use `live.sh` for these two
+services: plain `docker compose --profile testnet up` refuses to start them (`No such image`).
 
 - Axons: all 9 demo miners run in one container on this host and advertise
   `172.29.16.10:8091-8099`, a fixed address on the `qs-testnet` bridge network
@@ -223,45 +224,62 @@ With no release on this machine yet, `up` stops with an error; make one first (n
 - Both containers have `restart: unless-stopped`: they come back with Docker after a reboot, unless
   you stopped them. Docker Desktop itself must start at sign-in (Settings → General → "Start
   Docker Desktop when you sign in to your computer").
-- Back to the local chain: stop `validator-testnet` and `miners-testnet` first, then
+- Back to the local chain: `bash subnet/scripts/live.sh stop validator-testnet miners-testnet` first, then
   `docker compose --profile run up -d miners validator`. Never run both validators at once: they
   share the Blob store and its write budget.
 
 ### Releases
 
-Both testnet services run a **release**: an image built from a git commit, plus a copy of the
-withheld pack. Edits in `subnet/` never reach them. A restart, a reboot, `up -d` and even
-`up -d --build` keep the same code. Only `live.sh deploy` changes it. (`up -d` does read the current
-`docker-compose.yml` and `.env`; a restart or a reboot does not.)
+Both testnet services run a **release**: an image built from a git commit, that commit's
+`docker-compose.yml`, and a copy of the withheld pack. Edits in the folder never reach them. A restart
+or a reboot needs no command and keeps the same release. Only `live.sh deploy` changes it. `.env` is not
+part of a release: `live.sh up` and `deploy` read the current one, a restart or a reboot does not.
 
-**Release new code.** Commit first. The code and the `docker-compose.yml` of a release both come from
-the commit you name, so it is safe while someone else is editing the folder: uncommitted changes are
-listed in a warning and left out.
+**Release new code.** Commit first. Everything comes from the commit you name, so it is safe while someone
+else is editing the folder: uncommitted changes are listed in a warning and left out. Only the pack is
+copied from the folder, because it is not in git.
 
 ```sh
 bash subnet/scripts/live.sh release <commit>   # default HEAD; prints the release name; nothing live changes
-bash subnet/scripts/live.sh deploy <release>   # switches image and pack, recreates both containers
+bash subnet/scripts/live.sh deploy <release>   # recreates both containers, checks them, shows the status
 ```
 
 - The name is `<commit>-<hash of the pack>`, so an edit to the pack alone is also a new release.
-- `deploy` refuses if the validator state file is missing, or if a round started in the last 15 minutes
-  (a restart would lose it; `--force` skips only this check).
+- `deploy` refuses if anything of the release is missing or damaged, if the validator state file is
+  missing, or if a round started in the last 15 minutes (a restart would lose it; `--force` skips only
+  this check).
+- If a container does not start or keeps restarting (checked after 15 s), or you interrupt it, `deploy`
+  starts the previous release again and exits with an error.
 - The state file is not part of a release. The new container reads the same one and waits until the
   next round is due.
 
-**See what is live:** `bash subnet/scripts/live.sh status` shows the commit of each running container,
-the last deployments and every release on this machine. Each process also logs `code version: <commit>`
-when it starts.
+**See what is live:** `bash subnet/scripts/live.sh status` shows the deployed release, the release and state
+of each container (with a warning if they differ), the last deployments and the releases on this machine.
+Each process also logs `code version: <commit>` when it starts. After a deploy that was killed or cut off
+by a power failure, `status` shows the difference; `live.sh up` starts the deployed release again (if a
+`.wallets/live/lock` directory is left, remove it).
 
-**Roll back:** deploy an older release from that list. Its image and its pack come back together:
+**Roll back:** deploy an older release from that list. Its image, compose file and pack come back together:
 
 ```sh
 bash subnet/scripts/live.sh deploy <older release>
 ```
 
 Old releases stay until you remove them (`docker image rm quantsnare-subnet:live-<release>`, and
-`.wallets/live/releases/<release>`). `docker image prune -a` deletes every release
+`.wallets/live/releases/<release>`). `docker image prune -a` deletes the image of every release
 that is not running, and with them the roll-back.
+
+**Plain `docker compose`** cannot start the two live services. Their image tag needs a release name, and
+`deploy` writes a gitignored `docker-compose.override.yml` that blocks them even if an older
+`docker-compose.yml` is checked out. Do not get around it with `-f`.
+
+**Back to the setup before releases** (only if the first deploy fails). The validator then runs the working
+tree again, and a later `live.sh deploy` ends that:
+
+```sh
+git show fde401a:docker-compose.yml | sed 's/quantsnare-subnet:dev/quantsnare-subnet:before-live/' \
+  | docker compose -p app --project-directory . -f - --profile testnet up -d --no-build validator-testnet miners-testnet
+```
 
 ### Restarts and forcing a round
 
@@ -286,18 +304,18 @@ full), the round fails before it spends anything.
 service first: the two would share the state file and the Blob counter.
 
 ```sh
-docker compose --profile testnet stop validator-testnet
-docker compose --profile testnet run --rm --no-deps -T validator-testnet uv run --no-sync quantsnare validator --once </dev/null
-docker compose --profile testnet up -d validator-testnet   # always: a stopped service stays down after a reboot
+bash subnet/scripts/live.sh stop validator-testnet
+bash subnet/scripts/live.sh run --rm --no-deps -T validator-testnet uv run --no-sync quantsnare validator --once </dev/null
+bash subnet/scripts/live.sh up   # always: a stopped service stays down after a reboot
 ```
 
-`docker compose run` containers have no restart policy, so the forced round cannot repeat, and the
+`run` containers have no restart policy, so the forced round cannot repeat, and the
 service then counts from it. Never put `--once` in the service command: every automatic restart
 would run a paid round.
 
 A refused start (missing or placeholder secret) exits before it touches the wallet, the chain, the
 store or the state file. Docker retries it with a growing delay, up to 1 minute. Check with
-`docker compose --profile testnet logs --tail 20 validator-testnet`.
+`bash subnet/scripts/live.sh logs --tail 20 validator-testnet`.
 
 ### If the public index cannot be read
 

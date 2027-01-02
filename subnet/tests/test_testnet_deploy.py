@@ -319,14 +319,16 @@ def _sources(svc):
     """{container path: (host path, read-only)} of a service's mounts."""
     out = {}
     for v in svc.get("volumes", []):
-        source, target = v.removesuffix(":ro").rsplit(":", 1)
+        source, target = v.removesuffix(":ro").rsplit(":", 1)  # the source may hold ${VAR:-x}
         out[target] = (source, v.endswith(":ro"))
     return out
 
 
 def test_testnet_services_run_the_released_image_never_the_working_tree(compose):
     for svc in _testnet_services(compose).values():
-        assert svc["image"] == "quantsnare-subnet:live"  # moved only by scripts/live.sh
+        # scripts/live.sh names the release; without it the tag does not exist, so nothing starts
+        assert svc["image"] == ("quantsnare-subnet:live-"
+                                "${QS_LIVE_RELEASE:-none-use-subnet-scripts-live.sh}")
         assert "build" not in svc and svc["pull_policy"] == "never"  # `up --build` bakes nothing
         assert not [s for s, _ in _sources(svc).values() if s.startswith("./subnet")]
     others = {n: s["image"] for n, s in compose["services"].items()
@@ -345,7 +347,7 @@ def test_testnet_validator_keeps_its_state_directory(compose):
 def test_only_the_testnet_validator_mounts_the_withheld_pack_read_only(compose):
     svcs = compose["services"]
     assert _sources(svcs["validator-testnet"])["/app/subnet/quantsnare/_withheld"] == (
-        "./.wallets/live/withheld", True)
+        "./.wallets/live/releases/${QS_LIVE_RELEASE:-none}/withheld", True)
     for name in ("miners", "miners-testnet"):
         mounts = _sources(svcs[name])
         assert not [t for t in mounts if t.startswith("/app")]
