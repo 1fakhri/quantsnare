@@ -1,32 +1,26 @@
 """Timelock (drand quicknet) sealing of miner verdict vectors.
 
-Nobody, including the validator, can open a sealed verdict before its reveal round is published.
+Nobody, including the validator, can open a sealed verdict before its reveal round is published: it
+takes that round's beacon signature (beacon.py).
 """
 
 from __future__ import annotations
 
-import asyncio
 import struct
 import time
-from collections.abc import Callable
 
+import bittensor_core
 from bittensor import timelock
 
+from .beacon import Signature
 from .protocol import MAX_VERDICT_BYTES
 from .untrusted import brief
 
-# Cap on one beacon fetch inside decrypt (the SDK default grace is 30 s).
-_FETCH_TIMEOUT_S = 6.0
-MAX_ROUND = 2**32  # published in the year 2431; rounds far past that have no datetime
 _GCM_TAG, _GCM_NONCE = 16, 12
 
 
 class SealError(ValueError):
-    """The ciphertext is malformed; retrying will never help."""
-
-
-class NotYetRevealed(Exception):
-    """The reveal round is not published (or the beacon is unreachable) yet."""
+    """The ciphertext is malformed, or sealed to another round."""
 
 
 def seal(verdicts_bytes: bytes, reveal_round: int) -> str:
@@ -68,41 +62,19 @@ def _check_envelope(ct: bytes) -> None:
         raise SealError("not laid out like a sealed verdict")
 
 
-def open_sealed(sealed_hex: str) -> bytes:
-    """Decrypt once the reveal round exists. Raises NotYetRevealed early, SealError if malformed."""
+def open_sealed(sealed_hex: str, signature: Signature) -> bytes:
+    """Decrypt a verdict sealed to `signature.round`. `signature` is known to be right, so every
+    failure is the ciphertext's: SealError."""
     try:
         sealed = timelock.Timelocked.parse(sealed_hex)
-        _check_envelope(sealed.ciphertext)
     except timelock.TimelockError as exc:
         raise SealError(str(exc)) from exc
-    if not 0 < sealed.reveal_round < MAX_ROUND:
-        raise SealError("no such reveal round")
+    _check_envelope(sealed.ciphertext)
+    if sealed.reveal_round != signature.round:
+        raise SealError(f"sealed to round {sealed.reveal_round}, not {signature.round}")
     try:
-        return timelock.decrypt(sealed, timeout=_FETCH_TIMEOUT_S)
-    except timelock.TimelockNotReady as exc:
-        raise NotYetRevealed(str(exc)) from exc
-    except timelock.TimelockError as exc:  # beacon lag or unreachable after the reveal time
-        raise NotYetRevealed(str(exc)) from exc
+        return bittensor_core.decrypt_with_signature(sealed.ciphertext, signature.hex)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:  # a Rust panic derives from BaseException
-        raise SealError(f"native decryption failed ({brief(exc)})") from None
-
-
-async def open_when_ready(
-    sealed_hex: str,
-    deadline_s: float,
-    *,
-    poll_s: float = 3.0,
-    opener: Callable[[str], bytes] = open_sealed,
-) -> bytes:
-    """Poll until the payload opens; raise NotYetRevealed after `deadline_s`. Never partial."""
-    end = time.monotonic() + deadline_s
-    while True:
-        try:
-            return await asyncio.to_thread(opener, sealed_hex)
-        except NotYetRevealed:
-            remaining = end - time.monotonic()
-            if remaining <= 0:
-                raise
-            await asyncio.sleep(min(poll_s, remaining))
+        raise SealError(f"does not decrypt ({brief(exc)})") from None

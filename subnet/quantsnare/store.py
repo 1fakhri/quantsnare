@@ -18,7 +18,7 @@ locks the store for 30 days past that). A normal round makes exactly 4 PUTs (Tas
   3. index.json         the round's entry becomes "revealed" (sealed details dropped)
   4. verdicts/latest.json
 start_round / record_plan_commit / record_incentive / abort_round only change memory. A round
-aborted for credit writes 1 (index.json). Every HTTP attempt (retries included) is charged to a
+aborted for credit writes 1 (index.json), one failed for the beacon 2 (index.json twice). Every HTTP attempt (retries included) is charged to a
 rolling 30-day WriteBudget; past its cap, writes raise BlobBudgetExhausted and nothing is sent.
 No list or delete calls are made by the round loop.
 
@@ -51,7 +51,9 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
                           revealed       the full reveal document was written
                           paused_credit  aborted unscored: OpenRouter credit ran out
                           failed         aborted by any other error, or its reveal document
-                                         could not be written; no round document exists. A
+                                         could not be written; no round document exists.
+                                         "reason": "beacon_unreachable" when no drand relay gave
+                                         the signature that opens the verdicts. A
                                          sealed entry left by a previous process is marked
                                          failed on load (rounds are never resumed).
                         A round whose sealed verdicts all failed to open has headline null and
@@ -509,7 +511,14 @@ class Store:
             series.append({"round_id": round_id, "value": round(float(value), 6)})
             self._incentive[kind] = series[-MAX_ROUNDS:]
 
-    def abort_round(self) -> None:
+    async def fail_round(self, reason: str) -> None:
+        """Publish the staged round as "failed", with the reason in its index entry (one write)."""
+        assert self._doc is not None, "start_round first"
+        self.abort_round(reason)
+        await self._put_index()
+        await self._ping_web(self._doc["id"])
+
+    def abort_round(self, reason: str | None = None) -> None:
         """The staged round failed (not for credit): mark its index entry "failed", in memory
         only; the next index write publishes it. A revealed or paused round is left alone."""
         if self._doc is None or self._doc["status"] != "sealed":
@@ -517,7 +526,8 @@ class Store:
         self._doc["status"] = "failed"
         if any(r["id"] == self._doc["id"] for r in self._rounds):
             self._set_entry({"id": self._doc["id"], "status": "failed",
-                             "started_at": self._doc["started_at"]})
+                             "started_at": self._doc["started_at"],
+                             **({"reason": reason} if reason else {})})
 
     async def reveal_round(
         self,

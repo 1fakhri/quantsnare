@@ -14,7 +14,8 @@ One round, in order:
   5. run          every unique probe once per endpoint, through its family wrapper (<= 6 at once)
   6. responses    POST /responses (results only: text, tokens, logprobs); collect the sealed
                   verdicts and publish their sha256 before the reveal round
-  7. open         all sealed verdicts concurrently once the drand reveal round is out
+  7. open         all sealed verdicts concurrently once the drand reveal round is out, with its
+                  signature, fetched once from the first good relay (beacon.py)
   8. score  9. set weights  10. publish the reveal (Blob store)
 Chain incentive is read at the start of the next round and recorded for the previous one
 (commit-reveal weights need a reveal and an epoch before they move incentive).
@@ -53,6 +54,12 @@ _first_round_in), never before QS_STARTUP_GRACE_SECONDS. A restart loop therefor
 one round per interval, also when the round itself kills the process.
 A public index that cannot be read (store.load) skips the round before any spend, write or recorded
 start: the round stays due and is tried again after INDEX_RETRY_S, doubling to INDEX_RETRY_MAX_S.
+So does a drand beacon that no relay can serve (beacon.check), since the round could not be opened.
+
+Beacon lost during a round: the signature is asked for again for up to BEACON_WAIT_S. Without it no
+verdict can be judged, so nobody is: the round is published as "failed", EMA and weights stay as
+they were. Whether the beacon answered never depends on a miner: a signature is checked against our own
+canary, and with a good one, a verdict that doesn't open is its miner's 0.
 
 A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
 run_forever from starting new rounds (the process stays alive). Any other per-miner or
@@ -83,6 +90,7 @@ from bittensor import timelock
 
 from . import auth, scoring
 from .axon_policy import AxonPolicy
+from .beacon import Beacon, BeaconUnreachable, Signature
 from .config import Settings
 from .openrouter import (
     CreditExhausted,
@@ -100,7 +108,7 @@ from .protocol import (
     Verdicts,
     decode_verdicts,
 )
-from .sealing import NotYetRevealed, SealError, open_when_ready, reveal_round_after
+from .sealing import SealError, open_sealed, reveal_round_after
 from .store import (
     BlobBudgetExhausted,
     IndexUnreadable,
@@ -121,13 +129,18 @@ PROBE_BUDGET_S = 240.0  # hard cap on the provider phase; late calls become Unav
 MARGIN_S = 15.0
 EXTRA_DRAND_ROUNDS = 2
 MAX_REVEAL_AHEAD_S = 30 * 60
-OPEN_GRACE_S = 60.0
+# No signature at the reveal: how long to keep asking, and how often (the gap doubles). Everything is
+# paid for by then, so waiting is cheap, and an hour outlasts a relay restart or a short network
+# outage. It is at most half the round spacing, so the next round is never late; and with rounds
+# every 1,800 blocks, 300 more stay under the 2,500-block keep-alive, which runs during the wait anyway.
+BEACON_WAIT_S = 3600.0
+BEACON_POLL_S, BEACON_POLL_MAX_S = 3.0, 60.0
 WEIGHTS_RATE_LIMIT_BLOCKS = 100
 WEIGHTS_ATTEMPTS = 3
 STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5
 KEEPALIVE_POLL_S = 12.0
-# a round skipped because the public index is unreadable: next try, doubling up to the maximum
+# a round skipped because the public index or the beacon is unreadable: next try, doubling up to the maximum
 INDEX_RETRY_S = 300.0
 INDEX_RETRY_MAX_S = 3600.0
 EXTERNAL = "external"
@@ -138,7 +151,7 @@ HEALTH_CONCURRENCY = 8
 # Declared quantizations that may stand in for a reference that failed its health check.
 REFERENCE_STAND_IN_QUANTS = ("fp16", "bf16")
 
-Opener = Callable[[str, float], Awaitable[bytes]]
+Opener = Callable[[str, Signature], Awaitable[bytes]]
 ProbeKey = tuple[str, int]  # (canonical {messages, max_tokens}, occurrence within the suite)
 
 
@@ -173,7 +186,7 @@ def healthy_pool(registry: list[ProviderInfo], dropped: set[str],
 @dataclass
 class RoundOutcome:
     round_id: int
-    status: str  # revealed | paused_credit (other failures raise)
+    status: str  # revealed | paused_credit | failed (no beacon signature); other failures raise
     reveal_round: int = 0
     plan_hash: str = ""
     scores: dict[str, float] = field(default_factory=dict)
@@ -278,8 +291,8 @@ def _sent(exc: BaseException) -> bool:
     return not (isinstance(exc, ValueError) or type(exc) is OpenRouterError)
 
 
-async def _default_opener(sealed_hex: str, deadline_s: float) -> bytes:
-    return await open_when_ready(sealed_hex, deadline_s)
+async def _default_opener(sealed_hex: str, signature: Signature) -> bytes:
+    return await asyncio.to_thread(open_sealed, sealed_hex, signature)
 
 
 def has_axon(n: Neuron) -> bool:
@@ -370,6 +383,7 @@ class Validator:
         http,
         *,
         opener: Opener = _default_opener,
+        beacon: Beacon | None = None,
         state_path: str | os.PathLike | None = None,
         rng: random.Random | None = None,
         model: str = MODEL,
@@ -390,6 +404,7 @@ class Validator:
         self.http = http
         self.axon_policy = AxonPolicy.for_settings(settings)
         self.opener = opener
+        self.beacon = beacon or Beacon()
         self.rng = rng or random.SystemRandom()
         self.model = model
         self.miner_timeout_s = miner_timeout_s
@@ -415,7 +430,7 @@ class Validator:
         self.paused = False
         self.plan: RoundPlan | None = None
         self._store_loaded = False
-        self._index_failures = 0  # rounds in a row skipped for an unreadable index
+        self._skips = 0  # tries in a row skipped for an unreadable index or beacon
 
     # ---- helpers ----------------------------------------------------------------------
 
@@ -516,10 +531,28 @@ class Validator:
             log.warning("miner uid %s: no usable sealed verdict (%s)", miner.uid, brief(exc))
             return None
 
-    async def _open(self, hotkey: str, sealed: str, round_id: int, deadline_s: float):
+    async def _reveal_signature(self, reveal_round: int) -> Signature | None:
+        """The beacon signature that opens this round's verdicts, or None after BEACON_WAIT_S
+        without one. Keeps the weights alive meanwhile."""
+        end, delay, interval = None, BEACON_POLL_S, 0
+        while (signature := await self.beacon.signature(reveal_round)) is None:
+            now = self.clock()
+            if end is None:
+                wait = min(BEACON_WAIT_S, self.settings.round_seconds / 2)
+                end, interval = now + wait, await self._keepalive_interval()
+                log.warning("no drand relay has the signature of round %d; asking again for up to "
+                            "%.0f s", reveal_round, wait)
+            if now >= end:
+                return None
+            await self.keep_alive(interval)
+            await self.sleep(min(delay, end - now))
+            delay = min(delay * 2, BEACON_POLL_MAX_S)
+        return signature
+
+    async def _open(self, hotkey: str, sealed: str, round_id: int, signature: Signature):
         try:
-            v = decode_verdicts(await self.opener(sealed, deadline_s))
-        except (NotYetRevealed, SealError, ValueError) as exc:
+            v = decode_verdicts(await self.opener(sealed, signature))
+        except (SealError, ValueError) as exc:
             log.warning("verdict of %s unusable (%s)", hotkey[:8], brief(exc))
             return None
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
@@ -857,7 +890,8 @@ class Validator:
         previous = max(self.state.last_round_id, self.store.last_round_id)
         if self.state.last_round_id < max(1, self.store.last_round_id):
             await self.store.ensure_unpublished(previous + 1)  # new or lost local state
-        self._index_failures = 0
+        await self.beacon.check()  # before anything is paid: could this round be opened?
+        self._skips = 0
         if previous and previous > self.store.foreign_last_round_id:
             await self._record_incentive(previous)
         registry = [p for p in await self.router.fetch_registry(self.model) if p.supports_logprobs]
@@ -992,10 +1026,21 @@ class Validator:
         await self._publish("sealed hashes", self.store.record_sealed(
             {hk: hashlib.sha256(bytes.fromhex(s)).hexdigest() for hk, s in sealed.items()}))
 
-        deadline = max(0.0, timelock.reveal_time(reveal_round).timestamp() - time.time())
-        deadline += OPEN_GRACE_S
-        opened = await asyncio.gather(*(self._open(hk, s, round_id, deadline)
-                                        for hk, s in sealed.items()))
+        opened: list[Verdicts | None] = []
+        if sealed:
+            signature = await self._reveal_signature(reveal_round)
+            if signature is None:
+                log.error("round %d failed: the drand beacon is unreachable, so no verdict can be "
+                          "opened. No miner is scored; EMA and weights stay as they were ($%.4f "
+                          "spent)", round_id, cost)
+                await self._publish("failed status", self.store.fail_round("beacon_unreachable"))
+                return RoundOutcome(round_id, "failed", reveal_round, digest,
+                                    ema=dict(self.state.ema), cost_usd=cost,
+                                    unavailable=unavailable, spend=spend, unprobed=unprobed,
+                                    kinds={hk: kind for hk, (_uid, kind) in meta.items()},
+                                    health=dict(health or {}))
+            opened = await asyncio.gather(*(self._open(hk, s, round_id, signature)
+                                            for hk, s in sealed.items()))
         # unprobed miners are left out of scoring entirely (not zeroed)
         verdicts: dict[str, Verdicts | None] = {hk: None for hk in meta if hk not in unprobed}
         verdicts.update(zip(sealed, opened, strict=True))
@@ -1147,12 +1192,13 @@ class Validator:
             self.state.save()
         return started + self.settings.round_seconds - now
 
-    async def _wait_for_index(self, exc: IndexUnreadable) -> None:
+    async def _wait_to_retry(self, exc: IndexUnreadable | BeaconUnreachable) -> None:
         """After a skipped round: keep the weights alive until the next try."""
-        self._store_loaded = False  # what was read is not trusted either: read it again
-        delay = min(INDEX_RETRY_S * 2 ** min(self._index_failures, 20), INDEX_RETRY_MAX_S,
+        if isinstance(exc, IndexUnreadable):
+            self._store_loaded = False  # what was read is not trusted either: read it again
+        delay = min(INDEX_RETRY_S * 2 ** min(self._skips, 20), INDEX_RETRY_MAX_S,
                     self.settings.round_seconds)
-        self._index_failures += 1
+        self._skips += 1
         log.error("round skipped, nothing spent or written: %s. It stays due; next try in %.0f s",
                   exc, delay)
         await self.between_rounds(self.clock() + delay)
@@ -1163,7 +1209,7 @@ class Validator:
                 due_in = await self._first_round_in()
                 break
             except IndexUnreadable as exc:
-                await self._wait_for_index(exc)
+                await self._wait_to_retry(exc)
         grace = self.settings.startup_grace_s
         log.info("first round in %.0f s", max(due_in, grace))
         if due_in > grace:
@@ -1185,8 +1231,8 @@ class Validator:
                     await self.run_round()
                 except asyncio.CancelledError:
                     raise
-                except IndexUnreadable as exc:
-                    await self._wait_for_index(exc)
+                except (IndexUnreadable, BeaconUnreachable) as exc:
+                    await self._wait_to_retry(exc)
                     continue
                 except Exception:
                     log.exception("round failed; next round after the usual spacing")

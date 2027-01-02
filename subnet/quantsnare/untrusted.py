@@ -21,8 +21,13 @@ def miner_client() -> httpx.AsyncClient:
       miner's cookies would pile up for the life of the process: this jar accepts none;
     - it opens at most 100 connections, so stalling miners would keep the others waiting."""
     return httpx.AsyncClient(
-        cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+        cookies=no_cookies(),
         limits=httpx.Limits(max_connections=MAX_CONNECTIONS, max_keepalive_connections=20))
+
+
+def no_cookies() -> CookieJar:
+    """A jar that accepts no cookie from anyone."""
+    return CookieJar(DefaultCookiePolicy(allowed_domains=[]))
 
 
 class BodyRefused(Exception):

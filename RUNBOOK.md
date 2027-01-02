@@ -338,6 +338,35 @@ saved `https://quantsnare.vercel.app/data/index.json`, or one rebuilt from the `
 documents, which are never deleted). Only to start an empty history on purpose: set
 `"published_rounds": null` in the state file while the validator is stopped.
 
+### If the drand beacon cannot be reached
+
+Sealed verdicts open only with the signature that drand publishes for the reveal round. The validator
+fetches it once per round and tries five public relays in turn (`quantsnare/beacon.py`; Cloudflare's
+first). It checks each answer against a payload it sealed itself, so a false signature is skipped like a
+dead relay.
+
+- **Before a round:** if no relay returns the round of 30 s ago, the round is skipped like one with an
+  unreadable index: nothing spent or written, tries after 5 min, doubling up to 1 h, keep-alives go on. The
+  log says `round skipped, nothing spent or written: no drand relay returned a recent round`.
+- **At the reveal:** it asks again for up to 1 h (never more than half of `QS_ROUND_SECONDS`), with
+  keep-alives. Without a signature the round is published as `failed` (`"reason": "beacon_unreachable"`
+  in its `index.json` entry), nobody is scored, and EMA and weights stay as they were. The round's
+  OpenRouter spend is lost; the next round starts on time. Don't restart or deploy during this wait: that
+  loses the round. `live.sh deploy` only checks the first 15 minutes of a round.
+- A malformed verdict, or one sealed to another round, still scores 0. Miners can't cause either case above.
+
+Test the relays from this PC (free, no keys):
+
+```sh
+docker compose run --rm -T --no-deps dev uv run --no-sync pytest -q -s -m live tests/integration/test_beacon_live.py
+```
+
+### `testnet_deploy.py` and mainnet, and the memory limit
+
+- `testnet_deploy.py` accepts only `test` and its known endpoint. Anything else needs
+  `--allow-mainnet-and-spend-real-tao`.
+- `validator-testnet` may use 2 GB of memory; past that Docker restarts it, and the round in progress is lost.
+
 ### Verify a testnet round
 
 ```sh

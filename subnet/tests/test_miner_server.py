@@ -14,6 +14,7 @@ from bittensor import timelock
 from fastapi.testclient import TestClient
 
 from quantsnare import auth, sealing
+from quantsnare.beacon import Signature
 from quantsnare.miner import server as srv
 from quantsnare.protocol import (
     EndpointResponses,
@@ -23,6 +24,7 @@ from quantsnare.protocol import (
     decode_verdicts,
 )
 from quantsnare.types import Neuron
+from tests.sealed_sample import ROUND, SIGNATURE
 
 CALIBRATION = Path(__file__).resolve().parents[1] / "scripts" / "calibration_data" / "round_02.json.gz"
 
@@ -334,13 +336,12 @@ def test_realistic_reference_responses_body_is_accepted(env):
 # ---- /responses ----------------------------------------------------------------------------
 
 
-async def test_responses_returns_sealed_verdicts(env, drand):
-    reveal = timelock.current_round() + 2
-    body = _responses_body(reveal)
-    r = await asyncio.to_thread(env.post, "/responses", body)
+def test_responses_returns_sealed_verdicts(env, monkeypatch):
+    """Sealed to a round whose signature we have, as if it were still to come."""
+    monkeypatch.setattr(timelock, "current_round", lambda at=None: ROUND - 5)
+    r = env.post("/responses", _responses_body(ROUND))
     assert r.status_code == 200
-    plain = await sealing.open_when_ready(r.json()["sealed"], deadline_s=30, poll_s=1.0)
-    v = decode_verdicts(plain)
+    v = decode_verdicts(sealing.open_sealed(r.json()["sealed"], Signature(ROUND, SIGNATURE)))
     assert v.round_id == 7
     assert v.p == {"ep-01": 0.9, "ep-02": 0.1}
 

@@ -19,6 +19,7 @@ from bittensor.sp_core import Keypair
 
 from quantsnare import auth, cli, scoring
 from quantsnare import validator as vmod
+from quantsnare.beacon import BeaconUnreachable, Signature
 from quantsnare.config import Settings
 from quantsnare.mutations import load_families
 from quantsnare.openrouter import CreditExhausted, EndpointUnavailable
@@ -49,7 +50,30 @@ def fake_seal(v: Verdicts) -> str:
     return (FAKE_SEAL + encode_verdicts(v)).hex()
 
 
-async def fake_opener(sealed_hex: str, deadline_s: float) -> bytes:
+class FakeBeacon:
+    """Answers at once, for every round. `down`: no relay before the round; `missing`: that many
+    requests for a reveal signature get none."""
+
+    def __init__(self, now):
+        self.now = now
+        self.down, self.missing = False, 0
+        self.checks: list[float] = []
+        self.asked_at: list[float] = []
+
+    async def check(self):
+        self.checks.append(self.now())
+        if self.down:
+            raise BeaconUnreachable("no drand relay returned a recent round")
+
+    async def signature(self, round_):
+        self.asked_at.append(self.now())
+        if self.missing:
+            self.missing -= 1
+            return None
+        return Signature(round_, "ab" * 48)
+
+
+async def fake_opener(sealed_hex: str, signature: Signature) -> bytes:
     raw = bytes.fromhex(sealed_hex)
     if not raw.startswith(FAKE_SEAL):
         raise SealError("not a fake seal")
@@ -281,6 +305,7 @@ class Env:
         self.router = FakeRouter(self.events, fail_slugs, credit_after, call_cost, registry,
                                  router_delay)
         self.blob = FakeBlob()
+        self.beacon = FakeBeacon(lambda: self.validator.wall())
         kinds_path = tmp_path / "kinds.json"
         kinds_path.write_text(json.dumps(kinds or {}))
         self.settings = Settings(
@@ -315,14 +340,14 @@ class Env:
             "allow_private_axons": network.startswith("ws://")})
         return vmod.Validator(
             settings, self.chain, self.router, load_families(include_withheld=False),
-            store, self.http, opener=self.opener, state_path=self.state_path,
+            store, self.http, opener=self.opener, beacon=self.beacon, state_path=self.state_path,
             rng=random.Random(self.seed), miner_timeout_s=0.5, probe_budget_s=5, margin_s=1,
             weights_retry_s=0,
         )
 
-    async def opener(self, sealed_hex, deadline_s):
+    async def opener(self, sealed_hex, signature):
         self.events.append(("open", sealed_hex))
-        return await fake_opener(sealed_hex, deadline_s)
+        return await fake_opener(sealed_hex, signature)
 
     async def route(self, req: httpx.Request) -> httpx.Response:
         host = req.url.host

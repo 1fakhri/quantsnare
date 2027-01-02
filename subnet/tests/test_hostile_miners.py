@@ -126,10 +126,10 @@ async def test_a_native_panic_while_opening_costs_only_its_sender(tmp_path, wall
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2), "undecryptable")])
     opener = env.opener
 
-    async def panics(sealed_hex, deadline_s):
+    async def panics(sealed_hex, signature):
         if sealed_hex == "ab" * 40:
             raise Panic("index out of bounds")
-        return await opener(sealed_hex, deadline_s)
+        return await opener(sealed_hex, signature)
 
     env.validator.opener = panics
     assert_only_sender_loses(await env.validator.run_round(), hk(2))

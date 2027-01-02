@@ -1,4 +1,4 @@
-"""Timelock sealing. Real seal/open tests need the drand quicknet; they skip (loudly) without it."""
+"""Timelock sealing, offline: opening uses a recorded drand signature (sealed_sample.py)."""
 
 import json
 import struct
@@ -10,8 +10,8 @@ import pytest
 from bittensor import timelock
 
 from quantsnare import sealing
-from quantsnare.sealing import NotYetRevealed
-from tests.sealed_sample import SEALED, SIGNATURE
+from quantsnare.beacon import Signature
+from tests.sealed_sample import ROUND, SEALED, SIGNATURE
 
 
 def test_seal_returns_hex_str():
@@ -20,22 +20,9 @@ def test_seal_returns_hex_str():
     bytes.fromhex(sealed)
 
 
-async def test_seal_open_after_reveal(drand):
-    # timelock.encrypt refuses rounds already published, so seal to the next round and wait for it.
-    payload = b'{"ep-01":0.91,"ep-02":0.05}'
-    sealed = sealing.seal(payload, timelock.current_round() + 1)
-    assert await sealing.open_when_ready(sealed, deadline_s=30, poll_s=1.0) == payload
-
-
-def test_open_before_reveal_raises():
-    sealed = sealing.seal(b"secret", timelock.current_round() + 100)
-    with pytest.raises(NotYetRevealed):
-        sealing.open_sealed(sealed)
-
-
-def test_malformed_ciphertext_is_not_retryable():
+def test_malformed_ciphertext_is_a_seal_error():
     with pytest.raises(sealing.SealError):
-        sealing.open_sealed("zz-not-hex")
+        sealing.open_sealed("zz-not-hex", GOOD)
 
 
 def test_reveal_round_after_is_in_future():
@@ -44,39 +31,10 @@ def test_reveal_round_after_is_in_future():
     assert sealing.reveal_round_after(0) >= now
 
 
-async def test_open_when_ready_never_partial():
-    payload = b"full payload"
-    calls = []
+# ---- hostile ciphertexts, through the real native code -----------------------------------
 
-    def opener(_hex):
-        calls.append(1)
-        if len(calls) < 3:
-            raise NotYetRevealed("not yet")
-        return payload
-
-    out = await sealing.open_when_ready("00", deadline_s=5, poll_s=0.01, opener=opener)
-    assert out == payload
-    assert len(calls) == 3
-
-
-async def test_open_when_ready_raises_at_deadline():
-    def opener(_hex):
-        raise NotYetRevealed("never")
-
-    with pytest.raises(NotYetRevealed):
-        await sealing.open_when_ready("00", deadline_s=0.05, poll_s=0.01, opener=opener)
-
-
-# ---- hostile ciphertexts, through the real native code (offline: a recorded drand signature) ------
-
-@pytest.fixture
-def native(monkeypatch):
-    """timelock.decrypt with the recorded signature instead of a beacon fetch, and no retries."""
-    core = timelock._core
-    monkeypatch.setattr(core, "decrypt",
-                        lambda ct, _no_errors: core.decrypt_with_signature(ct, SIGNATURE))
-    monkeypatch.setattr(sealing, "_FETCH_TIMEOUT_S", 0)
-    return core
+GOOD = Signature(ROUND, SIGNATURE)
+core = sealing.bittensor_core
 
 
 def envelope(*, v=None, w=None, body=None, trailer=None) -> bytes:
@@ -91,20 +49,20 @@ def envelope(*, v=None, w=None, body=None, trailer=None) -> bytes:
     return prefix + inner + (raw[-8:] if trailer is None else trailer)
 
 
-def test_the_sample_opens(native):
+def test_the_sample_opens():
     assert envelope().hex() == SEALED
-    assert json.loads(sealing.open_sealed(SEALED))["p"]["ep-20"] == 0.123
+    assert json.loads(sealing.open_sealed(SEALED, GOOD))["p"]["ep-20"] == 0.123
 
 
 @pytest.mark.parametrize("n", [0, 1, 31, 33, 64, 5000])
-def test_a_wrong_header_length_never_reaches_the_native_code(native, n):
+def test_a_wrong_header_length_never_reaches_the_native_code(n):
     """It panics on these, and a panic is not an Exception."""
     bad = envelope(v=b"x" * n)
     with pytest.raises(BaseException) as err:
-        native.decrypt_with_signature(bad, SIGNATURE)
+        core.decrypt_with_signature(bad, SIGNATURE)
     assert not isinstance(err.value, Exception)  # if this fails, the SDK fixed it
     with pytest.raises(sealing.SealError):
-        sealing.open_sealed(bad.hex())
+        sealing.open_sealed(bad.hex(), GOOD)
 
 
 @pytest.mark.parametrize("bad", [
@@ -114,31 +72,29 @@ def test_a_wrong_header_length_never_reaches_the_native_code(native, n):
     b"AES_GCM_" + bytes(8),
 ], ids=["w", "no-body", "oversized", "round-overflow", "round-no-date", "round-0",
         "round-garbage", "trailer-only"])
-def test_malformed_envelopes_are_final(native, bad):
+def test_malformed_envelopes_are_final(bad):
     with pytest.raises(sealing.SealError):
-        sealing.open_sealed(bad.hex())
+        sealing.open_sealed(bad.hex(), GOOD)
 
 
-def test_a_native_panic_is_a_seal_error(native, monkeypatch):
+def test_a_native_panic_is_a_seal_error(monkeypatch):
     class Panic(BaseException):
         pass
 
     def panic(*_a):
         raise Panic("boom")
 
-    monkeypatch.setattr(native, "decrypt", panic)
+    monkeypatch.setattr(core, "decrypt_with_signature", panic)
     with pytest.raises(sealing.SealError):
-        sealing.open_sealed(SEALED)
+        sealing.open_sealed(SEALED, GOOD)
 
 
 FUZZ = """
 import random, struct, sys
-from bittensor import timelock
 from quantsnare import sealing
-from tests.sealed_sample import SEALED, SIGNATURE
-core = timelock._core
-core.decrypt = lambda ct, _n: core.decrypt_with_signature(ct, SIGNATURE)
-sealing._FETCH_TIMEOUT_S = 0
+from quantsnare.beacon import Signature
+from tests.sealed_sample import ROUND, SEALED, SIGNATURE
+good = Signature(ROUND, SIGNATURE)
 raw, rnd, n, opened = bytes.fromhex(SEALED), random.Random(1), 0, 0
 def cases(total):
     for cut in range(len(raw)):
@@ -156,9 +112,9 @@ def cases(total):
 for case in cases(int(sys.argv[1])):
     n += 1
     try:
-        sealing.open_sealed(case.hex())
+        sealing.open_sealed(case.hex(), good)
         opened += 1
-    except (sealing.SealError, sealing.NotYetRevealed):
+    except sealing.SealError:
         pass
 import resource
 print(n, opened, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
