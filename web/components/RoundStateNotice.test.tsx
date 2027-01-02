@@ -32,6 +32,23 @@ describe("RoundStateNotice (UI gate 1, round minors)", () => {
     expect(container.textContent).not.toMatch(/paused_credit/i);
   });
 
+  const GENERIC = /It aborted after its plan was committed \(a provider, miner-set or chain error\)/;
+
+  it("failed for the beacon: a plain sentence saying why, never the raw reason", () => {
+    const { container } = render(<RoundStateNotice {...base} kind="failed" failedReason="beacon_unreachable" />);
+    expect(
+      screen.getByText("The drand beacon, which unlocks the sealed verdicts, couldn't be reached, so nobody was scored."),
+    ).toBeTruthy();
+    expect(container.textContent).not.toMatch(GENERIC);
+    expect(container.textContent).not.toContain("beacon_unreachable");
+  });
+
+  it.each([undefined, "", "disk_full", "<b>x</b>", "constructor"])("failed for reason %j: today's text, the reason never shown", (reason) => {
+    const { container } = render(<RoundStateNotice {...base} kind="failed" failedReason={reason} />);
+    expect(container.textContent).toMatch(GENERIC);
+    if (reason) expect(container.innerHTML).not.toContain(reason);
+  });
+
   it("older than the window: the CLI is a read-only command, not runnable prose", () => {
     const { container } = render(<RoundStateNotice {...base} roundId={12} kind="older_than_window" />);
     const readonly = container.querySelector("[data-readonly-command]")!;

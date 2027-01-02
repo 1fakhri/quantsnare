@@ -113,6 +113,7 @@ export default async function RoundPage({ params, searchParams }: PageProps<"/ro
         newestId={index?.rounds.length ? Math.max(...index.rounds.map((r) => r.id)) : null}
         latestRevealedId={latestRevealedId}
         startedAt={entry?.started_at ?? null}
+        failedReason={entry?.status === "failed" ? entry.reason : undefined}
       />
     );
   }

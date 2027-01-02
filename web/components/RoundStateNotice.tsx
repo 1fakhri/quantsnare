@@ -14,6 +14,8 @@ type Props = {
   latestRevealedId: number | null;
   /** The round's start, when the index lists it. */
   startedAt: string | null;
+  /** A failed round's `reason` from the index. Only known values change the text; it is never shown as is. */
+  failedReason?: string;
 };
 
 const COPY: Record<MissKind, { Icon: typeof XCircle; status: string; title: (n: number) => string; body: (p: Props) => string }> = {
@@ -21,8 +23,10 @@ const COPY: Record<MissKind, { Icon: typeof XCircle; status: string; title: (n: 
     Icon: XCircle,
     status: "failed",
     title: (n) => `Round ${n} failed`,
-    body: () =>
-      "It aborted after its plan was committed (a provider, miner-set or chain error), so it was never revealed or scored. No verdict from it counts toward weights or the buyer list.",
+    body: (p) =>
+      p.failedReason === "beacon_unreachable"
+        ? "The drand beacon, which unlocks the sealed verdicts, couldn't be reached, so nobody was scored."
+        : "It aborted after its plan was committed (a provider, miner-set or chain error), so it was never revealed or scored. No verdict from it counts toward weights or the buyer list.",
   },
   paused_credit: {
     Icon: PauseCircle,

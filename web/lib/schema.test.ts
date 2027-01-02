@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { RoundSchema } from "./schema";
+import { IndexSchema, RoundSchema } from "./schema";
 
 const round1 = JSON.parse(readFileSync(join(__dirname, "fixtures", "round-1-revealed.json"), "utf8"));
 
@@ -61,5 +61,31 @@ describe("RoundSchema: pre-round provider health check", () => {
   it("rejects a malformed health object", () => {
     expect(RoundSchema.safeParse({ ...round1, health: { checked: "9", dropped: [] } }).success).toBe(false);
     expect(RoundSchema.safeParse({ ...round1, health: { checked: 9, dropped: [1] } }).success).toBe(false);
+  });
+});
+
+describe("IndexSchema: a failed round's reason", () => {
+  const index = (entry: object) => ({
+    status: "running",
+    network: "test",
+    netuid: 803,
+    headline: null,
+    updated_at: "2027-01-02T10:00:00Z",
+    rounds: [{ id: 22, status: "failed", started_at: "2027-01-02T09:00:00Z", ...entry }],
+    incentive: {},
+  });
+
+  it("keeps the reason when there is one, known or not", () => {
+    for (const reason of ["beacon_unreachable", "something_new"]) {
+      expect(IndexSchema.parse(index({ reason })).rounds[0]).toMatchObject({ status: "failed", reason });
+    }
+  });
+
+  it("no reason, or one that isn't text, never costs the whole index", () => {
+    for (const entry of [{}, { reason: null }, { reason: 7 }, { reason: { a: 1 } }]) {
+      const [round] = IndexSchema.parse(index(entry)).rounds;
+      expect(round.status).toBe("failed");
+      expect("reason" in round ? round.reason : undefined).toBeUndefined();
+    }
   });
 });

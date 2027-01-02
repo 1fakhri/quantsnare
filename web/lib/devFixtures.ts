@@ -21,6 +21,8 @@ export const FIXTURE_NAMES = [
   "local",
   "paused",
   "failed",
+  // a failed round whose index entry says why ("reason": "beacon_unreachable")
+  "failed-beacon",
   "stale",
   "no-valid",
   "no-fp4",

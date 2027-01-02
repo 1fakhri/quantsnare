@@ -136,6 +136,7 @@ test.describe("round view", () => {
   for (const [path, title, name] of [
     ["/rounds/4?fixture=stale", /Round 4/, "stale"],
     ["/rounds/4?fixture=failed", /Round 4 failed/, "failed"],
+    ["/rounds/4?fixture=failed-beacon", /Round 4 failed/, "failed-beacon"],
     ["/rounds/4?fixture=paused", /Round 4 was paused/, "paused"],
     ["/rounds/99?fixture=revealed", /No round 99/, "not-found"],
     ["/rounds/12?fixture=window", /older than the 50-round window/, "older"],
@@ -151,7 +152,11 @@ test.describe("round view", () => {
       await shot(page, `desktop-${name}`);
       await page.setViewportSize({ width: 390, height: 844 });
       await noHorizontalScroll(page);
-      if (name === "failed") await shot(page, "mobile-failed");
+      if (name.startsWith("failed")) await shot(page, `mobile-${name}`);
+      // the reason is a sentence for the known one, today's text otherwise, and never the raw string
+      if (name === "failed-beacon") await expect(page.getByText(/^The drand beacon, .* so nobody was scored\.$/)).toBeVisible();
+      if (name === "failed") await expect(page.getByText(/^It aborted after its plan was committed/)).toBeVisible();
+      await expect(page.locator("body")).not.toContainText("beacon_unreachable");
     });
   }
 

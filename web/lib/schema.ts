@@ -54,6 +54,8 @@ const AbortedEntrySchema = z.object({
   id: RoundId,
   status: z.enum(["paused_credit", "failed"]),
   started_at: Timestamp,
+  /** Why it failed, when the validator says (RoundStateNotice has the wording). Anything odd reads as absent. */
+  reason: z.string().optional().catch(undefined),
 });
 
 const IndexEntrySchema = z.discriminatedUnion("status", [

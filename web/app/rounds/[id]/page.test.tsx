@@ -196,6 +196,7 @@ describe("/rounds/[id]: every state (dev fixtures)", () => {
 
   it.each([
     ["4", "failed", /Round 4 failed/],
+    ["4", "failed-beacon", /Round 4 failed/],
     ["4", "paused", /Round 4 was paused/],
     ["12", "window", /older than the 50-round window/],
     ["2", "unreadable", /Round 2 can.t be read/],
@@ -207,6 +208,12 @@ describe("/rounds/[id]: every state (dev fixtures)", () => {
     expect(screen.getByRole("link", { name: /latest revealed round/i }).className).toContain("bg-accent");
     expect(screen.queryByRole("button", { name: "Verify plan hash" })).toBeNull();
     expect(document.body.textContent).not.toMatch(/paused_credit/i);
+  });
+
+  it("failed-beacon: the index entry's reason reaches the notice as a sentence, never raw", async () => {
+    await renderState("4", "failed-beacon");
+    expect(screen.getByText(/^The drand beacon, .* couldn't be reached, so nobody was scored\.$/)).toBeTruthy();
+    expect(document.documentElement.outerHTML).not.toContain("beacon_unreachable");
   });
 
   it("tampered fixture: what is shown is the published plan_canonical", async () => {
