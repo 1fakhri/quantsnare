@@ -17,7 +17,9 @@ compared with the N_REFS best-agreeing other labels and every such feature is a 
 
 P(mutated) = logistic(bias + sum_k w_k * (x_k - mean_k) / scale_k) over features.FEATURES, with
 coefficients fitted by scripts/calibrate_reference.py into reference_coeffs.json (format version
-COEFFS_VERSION; v2 added the top-level "version" key). "Mutated" follows the B2 ruling: serving
+COEFFS_VERSION; v2 added the top-level "version" key). Since detector v3 the weights and the bias
+include a recalibration that spreads the middle of the scale (fit.recalibration in that file; fitted
+on documented families only). "Mutated" follows the B2 ruling: serving
 below the model's reference grade, so a declared fp4 endpoint counts as degraded in calibration.
 A logprob feature that cannot be computed (no logprobs; or, for the reference-relative features,
 fewer than 3 usable labels) takes its `neutral` value: the median of that feature over clean

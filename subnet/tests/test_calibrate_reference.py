@@ -242,3 +242,87 @@ async def test_collect_passes_the_excluded_clean_providers_to_make_plan(cal, fak
     for f in tmp_path.glob("round_*.json.gz"):
         meta = json.loads(gzip.decompress(f.read_bytes()))["meta"]
         assert all(m["role"] == "target" for m in meta.values() if m["provider_slug"] == "b/fp8")
+
+
+# --- detector v3: recalibrated probability, public families only ----------------------------------
+
+def _rec(rd, kind, x, slug="a/fp8", quant="fp8", suite=0):
+    """A row whose single informative feature is `x`."""
+    from quantsnare.miner import features as F
+    f = {n: 0.0 for n in F.FEATURES} | {"lp_div": x}
+    return {"round": rd, "suite": suite, "label": f"{kind}{x}", "kind": kind, "y": float(kind != "control"),
+            "w": 3.0 if kind == "control" else 1.0, "role": kind, "family": None, "slug": slug, "quant": quant, "f": f}
+
+
+def test_scored_pool_keeps_only_controls_the_validator_can_draw(cal, monkeypatch):
+    monkeypatch.delenv("QS_EXCLUDED_CLEAN_PROVIDERS", raising=False)
+    keep = [_rec(0, "control", 0.0), _rec(0, "control", 0.0, "c/fp16", "fp16"),
+            _rec(0, "plant", 0.0, "wafer/fp8"), _rec(0, "plant", 0.0, "m", "unknown"),
+            _rec(0, "low_bit", 0.0, "d/fp4", "fp4")]
+    drop = [_rec(0, "control", 0.0, "wafer/fp8"), _rec(0, "control", 0.0, "m", "unknown")]
+    assert cal.scored_pool(keep + drop) == keep
+
+
+def test_recalibration_recovers_a_known_slope_and_intercept(cal):
+    import math
+    # at each logit x, rows of both classes weighted by the true probability sigmoid(2x + 1)
+    rs, ps = [], []
+    for x in (-3.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0):
+        q = 1 / (1 + math.exp(-(2 * x + 1)))
+        for y, w in ((1.0, q), (0.0, 1 - q)):
+            rs.append({"round": 0, "suite": 0, "y": y, "w": w})
+            ps.append(1 / (1 + math.exp(-x)))
+    slope, intercept = cal.fit_recalibration(rs, ps)
+    assert (slope, intercept) == (pytest.approx(2.0, abs=1e-6), pytest.approx(1.0, abs=1e-6))
+
+
+def test_fold_is_the_same_map_on_the_final_probability(cal):
+    """The recalibration lives in the coefficients: the miner's code does not change."""
+    import math
+
+    from quantsnare.miner.reference import load_coeffs, p_mutated
+    c = load_coeffs()
+    new = cal.fold(c, 1.7, 0.9)
+    for feats in ({}, {"lp_div": -1.5, "lp_tail": -0.4}, {"off_argmax": 0.1, "lp_div_max": None}):
+        p = p_mutated(feats, c)
+        want = 1 / (1 + math.exp(-(1.7 * math.log(p / (1 - p)) + 0.9)))
+        assert p_mutated(feats, new) == pytest.approx(want, abs=1e-9)
+    assert (new.neutral, new.mean, new.scale) == (c.neutral, c.mean, c.scale)
+
+
+def test_held_out_round_never_shapes_its_own_recalibration(cal):
+    rs = [_rec(rd, k, x) for rd in range(4) for k, x in (("control", 0.0), ("plant", 1.0), ("control", 0.6),
+                                                         ("plant", 0.4))]
+    ps = [0.1 + 0.05 * rd + 0.5 * r["f"]["lp_div"] for rd in range(4) for r in rs[:4]]
+    a = cal.loro_recalibrated(rs, ps)
+    flipped = [dict(r, y=1.0 - r["y"]) if r["round"] == 2 else r for r in rs]
+    b = cal.loro_recalibrated(flipped, ps)
+    for i, r in enumerate(rs):
+        if r["round"] == 2:
+            assert a[i] == b[i]
+    assert a != b  # the other rounds' maps did see round 2
+
+
+def test_refit_refuses_rounds_with_an_undocumented_family(cal):
+    """The detector is never trained on the withheld family."""
+    ok = {"round_index": 0, "suite": 0, "meta": {"ep-01": {"family": "sampling"}, "ep-02": {"family": None}}}
+    cal.check_public([ok])
+    with pytest.raises(SystemExit):
+        cal.check_public([ok, {**ok, "meta": {"ep-01": {"family": "hidden_family"}}}])
+
+
+def test_committed_coefficients_are_the_refit_of_the_committed_public_rounds(cal, tmp_path, monkeypatch):
+    committed = json.loads(cal.COEFFS_PATH.read_text("utf-8"))
+    monkeypatch.delenv("QS_EXCLUDED_CLEAN_PROVIDERS", raising=False)
+    monkeypatch.setattr(cal, "COEFFS_PATH", tmp_path / "coeffs.json")
+    monkeypatch.setattr(cal, "FIXTURE", tmp_path / "fixture.json")
+    cal.refit(cal.parser().parse_args(["--refit"]))
+    got = json.loads((tmp_path / "coeffs.json").read_text("utf-8"))
+    assert got["weights"] == pytest.approx(committed["weights"], rel=1e-6)
+    assert got["bias"] == pytest.approx(committed["bias"], rel=1e-6)
+    rep = committed["fit"]
+    assert rep["detector"] == 3
+    assert rep["recalibration"]["slope"] > 0  # monotone: the order of endpoints never changes
+    before, after = rep["leave_one_round_out"]["before"], rep["leave_one_round_out"]["after"]
+    assert after["weighted_brier"] < before["weighted_brier"]
+    assert after["false_accusation_at_0.6"].startswith("0/")

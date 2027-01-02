@@ -28,6 +28,14 @@ picked (never below LAMBDA_FLOOR) by leave-one-round-out weighted Brier (every s
 is held out together), and the reported LORO metrics come from that same LORO run; lambda,
 N_REFS and the feature set were all chosen on that LORO, so its numbers are optimistic (no
 nested CV): a --blind set collected after the code is frozen is the honest estimate.
+Recalibration (v3): that fit is too timid in the middle. The L2 penalty flattens it, and its
+training controls include providers that are no longer drawn as controls (wafer/fp8, which reads as
+degraded, and undeclared ones). So a second step fits p' = sigmoid(slope * logit(p) + intercept) on
+the leave-one-round-out p of the rows the validator scores today (`scored_pool`), with the same
+weights. In the report, `after` recalibrates each round with the map of the other rounds (the p that
+map is fitted on still come from fits that saw the round). The map is folded into the weights and
+the bias (`fold`), so the miner's code is unchanged, and it never changes the order of endpoints.
+Only documented families are ever fitted: refit refuses rounds holding any other (`check_public`).
 Writes quantsnare/miner/reference_coeffs.json and tests/fixtures/responses_round.json.
 """
 
@@ -62,7 +70,7 @@ from quantsnare.miner.reference import (
     p_mutated,
 )
 from quantsnare.mutations import load_families
-from quantsnare.plan import MODEL, make_plan
+from quantsnare.plan import CLEAN_QUANTS, MODEL, make_plan
 from quantsnare.protocol import EndpointResponses, ProbeResult, Unavailable
 
 DATA = ROOT / "scripts" / "calibration_data"
@@ -75,6 +83,7 @@ CONCURRENCY = 8
 LAMBDA_FLOOR = 0.01
 LAMBDAS = (0.01, 0.03, 0.1, 0.3, 1.0)
 CONTROL_WEIGHT = 3.0
+DETECTOR = 3  # v3 = v2's features and fit, recalibrated
 KEYLIKE = re.compile(r"sk-or-|sk-[A-Za-z0-9]{20,}|Bearer\s")
 
 
@@ -361,6 +370,73 @@ def loro(data: list[dict], lam: float, names=None, train: list[dict] | None = No
     return ps
 
 
+def check_public(rounds: list[dict]) -> None:
+    """Training rounds may hold documented families only: the withheld family is never fitted."""
+    known = {f.name for f in load_families(include_withheld=False)}
+    for d in rounds:
+        if any(m["family"] is not None and m["family"] not in known for m in d["meta"].values()):
+            sys.exit(f"round {d['round_index']} suite {d['suite']} holds an undocumented family: "
+                     "evaluate it with --blind, never fit it")
+
+
+def scored_pool(rs: list[dict]) -> list[dict]:
+    """`rs` without the controls the validator can no longer draw (owner-excluded or undeclared)."""
+    excluded = Settings().excluded_clean_slugs
+    return [r for r in rs if r["kind"] != "control"
+            or (r["slug"] not in excluded and r["quant"] in CLEAN_QUANTS)]
+
+
+def _logit(p: float) -> float:
+    return math.log(p / (1 - p))
+
+
+def _sigmoid(z: float) -> float:
+    return 1 / (1 + math.exp(-max(-30.0, min(30.0, z))))
+
+
+def fit_recalibration(rs: list[dict], ps: list[float]) -> tuple[float, float]:
+    """(slope, intercept) of p' = sigmoid(slope * logit(p) + intercept): weighted logistic
+    regression with the same row weights as `fit`."""
+    suites: dict[int, set] = {}
+    for r in rs:
+        suites.setdefault(r["round"], set()).add(r["suite"])
+    xs = [_logit(p) for p in ps]
+    ws = [r["w"] / len(suites[r["round"]]) for r in rs]
+    beta = [0.0, 1.0]  # intercept, slope
+    for _ in range(100):
+        grad, hess = [0.0, 0.0], [[1e-12, 0.0], [0.0, 1e-12]]
+        for r, x, w in zip(rs, xs, ws):
+            q = _sigmoid(beta[1] * x + beta[0])
+            z = (1.0, x)
+            for a in range(2):
+                grad[a] += w * (q - r["y"]) * z[a]
+                for c in range(2):
+                    hess[a][c] += w * q * (1 - q) * z[a] * z[c]
+        step = _solve(hess, grad)
+        beta = [b - s for b, s in zip(beta, step)]
+        if max(abs(s) for s in step) < 1e-10:
+            break
+    return beta[1], beta[0]
+
+
+def fold(model: Coeffs, slope: float, intercept: float) -> Coeffs:
+    """The coefficients whose p is the recalibrated p of `model`."""
+    return model.model_copy(update={"weights": [slope * w for w in model.weights],
+                                    "bias": slope * model.bias + intercept})
+
+
+def loro_recalibrated(rs: list[dict], ps: list[float]) -> list[float]:
+    """Each round recalibrated with the map fitted on the other rounds. `ps` are `loro` predictions."""
+    out = [0.0] * len(rs)
+    for rd in sorted({r["round"] for r in rs}):
+        idx = [i for i, r in enumerate(rs) if r["round"] != rd]
+        slope, intercept = fit_recalibration([rs[i] for i in idx], [ps[i] for i in idx])
+        for i, r in enumerate(rs):
+            if r["round"] == rd:
+                out[i] = _sigmoid(slope * _logit(ps[i]) + intercept)
+    return out
+
+
 def _choose_lambda(data: list[dict], names) -> tuple[float, dict]:
     cv = {lam: metrics(data, loro(data, lam, names))["weighted_brier"] for lam in LAMBDAS}
     return min(LAMBDAS, key=lambda x: (cv[x], -x)), cv
@@ -370,19 +446,23 @@ def refit(args) -> None:
     rounds = load_rounds(DATA)
     if not rounds:
         sys.exit(f"no calibration rounds in {DATA}")
+    check_public(rounds)
     data = rows(rounds)
-    multi = len({r["round"] for r in data}) > 1
-    cv = {}
-    if multi:
-        lam, cv = _choose_lambda(data, F.FEATURES)
-    else:
-        lam = 0.1
-    model = fit(data, lam)
-    ins = metrics(data, [p_mutated(r["f"], model) for r in data])
-    lp = loro(data, lam) if multi else [None] * len(data)
-    out = metrics(data, lp) if multi else None
-    report = {"rounds": len({d["round_index"] for d in rounds}), "suite_runs": len(rounds),
-              "lambda": lam, "cv_weighted_brier_by_lambda": cv, "in_sample": ins, "leave_one_round_out": out,
+    if len({r["round"] for r in data}) < 2:
+        sys.exit("leave-one-round-out needs at least 2 calibration rounds")
+    lam, cv = _choose_lambda(data, F.FEATURES)
+    pool = scored_pool(data)
+    raw = loro(pool, lam, train=data)
+    slope, intercept = fit_recalibration(pool, raw)
+    model = fold(fit(data, lam), slope, intercept)
+    lp = loro_recalibrated(pool, raw)
+    controls = [p for r, p in zip(pool, lp) if r["kind"] == "control"]
+    report = {"detector": DETECTOR, "rounds": len({d["round_index"] for d in rounds}), "suite_runs": len(rounds),
+              "lambda": lam, "cv_weighted_brier_by_lambda": cv,
+              "recalibration": {"slope": slope, "intercept": intercept, "rows": len(pool)},
+              "in_sample": metrics(pool, [p_mutated(r["f"], model) for r in pool]),
+              "leave_one_round_out": {"before": metrics(pool, raw), "after": metrics(pool, lp),
+                                      "worst_control_after": round(max(controls), 4)},
               "cost_usd": round(sum(d["cost_usd"] for d in rounds), 4)}
     COEFFS_PATH.write_text(json.dumps({**model.model_dump(), "fit": report}, indent=2) + "\n", "utf-8")
     print(json.dumps(report, indent=2))
@@ -394,11 +474,11 @@ def refit(args) -> None:
     print("weights:", {n: round(w, 3) for n, w in zip(model.features, model.weights)}, "bias", round(model.bias, 3))
     if args.verbose:
         print("\nper-endpoint (in-sample P | LORO P):")
-        for r, q in zip(data, lp):
+        for r, q in zip(pool, lp):
             p = p_mutated(r["f"], model)
             fs = " ".join(f"{k}={'-' if v is None else round(v, 3)}" for k, v in r["f"].items())
             print(f"  r{r['round']}s{r['suite']} {r['label']} {r['kind']:7s} {r['family']!s:16s} {r['slug']:20s} "
-                  f"P={p:.2f} cv={'-' if q is None else round(q, 2)} {fs}")
+                  f"P={p:.2f} cv={q:.2f} {fs}")
     write_fixture(rounds)
 
 
