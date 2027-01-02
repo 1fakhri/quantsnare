@@ -372,8 +372,9 @@ comes after the usual interval.
 
 - If Blob is out of reach too, the `failed` entry is written later: tries after 5 min, doubling up to 1 h.
 - With fewer than 7 plants or 2 controls available, "all clean" or "all flagged" would win, so the round is `failed`
-  too (`too_few_scorable`). An endpoint counts as unavailable only if every miner's probes (sets of 2 or
-  more) failed there, so hostile prompts can't cause this while an honest set is probed in the same round.
+  too (`too_few_scorable`). Only the validator's own canary calls decide which endpoints are available: up to 5
+  one-token calls per endpoint, spread over the probes, about $0.001 a round and never more than $0.008.
+  Miners' calls have no say, and each probe set has its own share of the provider calls.
 - The live test above also shows which of the checked hosts answer.
 
 ### `testnet_deploy.py` and mainnet, and the memory limit

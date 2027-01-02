@@ -104,6 +104,9 @@ class FakeRouter:
         self.health_cost = 0.0
         self.health_delay = 0.0
         self.health_inflight = self.health_max_inflight = 0
+        # canaries are kept apart too. They fail with `fail_slugs` and `dead`, never for a prompt.
+        self.canary_calls: list[dict] = []
+        self.canary_cost = 0.0
 
     async def fetch_registry(self, model):
         self.registry_calls += 1
@@ -114,6 +117,13 @@ class FakeRouter:
         probe = getattr(vmod, "HEALTH_MESSAGES", None)
         return probe is not None and [dict(m) for m in messages] == [dict(m) for m in probe] \
             and max_tokens == vmod.HEALTH_MAX_TOKENS
+
+    @staticmethod
+    def is_canary(messages, max_tokens) -> bool:
+        """Also when a family cut its start off or put a system prompt before it."""
+        text = str(messages[-1]["content"])
+        return (max_tokens == vmod.CANARY_MAX_TOKENS and re.search(r"\d{6}$", text) is not None
+                and vmod.CANARY_TEXT.format(int(text[-6:])).endswith(text))
 
     async def _health(self, slug, model, messages, max_tokens, temperature, top_p, extra):
         self.events.append(("health", slug))
@@ -146,6 +156,12 @@ class FakeRouter:
         if self.is_health(messages, max_tokens):
             return await self._health(slug, model, messages, max_tokens, temperature, top_p,
                                       extra)
+        if self.is_canary(messages, max_tokens):
+            self.canary_calls.append({"slug": slug, "model": model, "messages": messages})
+            if slug in self.fail_slugs or slug in self.dead:
+                raise EndpointUnavailable("down")
+            return ChatResult(text="1", tokens=["1"], logprobs=[[("1", -0.1)]],
+                              cost_usd=self.canary_cost)
         self.events.append(("chat", slug))
         self.calls.append({"slug": slug, "model": model, "messages": messages,
                            "max_tokens": max_tokens, "prices": prices})
@@ -348,7 +364,7 @@ class Env:
                           transport=httpx.MockTransport(self.uplink_answer)),
             state_path=self.state_path,
             rng=random.Random(self.seed), miner_timeout_s=0.5, probe_budget_s=5, margin_s=1,
-            weights_retry_s=0,
+            weights_retry_s=0, fail_pace_s=0,
         )
 
     def uplink_answer(self, req):
@@ -1394,7 +1410,7 @@ async def test_reordered_suite_is_the_same_set(tmp_path, wallet):
                            Probe(id="2", messages=[{"role": "user", "content": "two"}], max_tokens=8)])
     b = ProbeSuite(probes=list(reversed(a.probes)))
     env = spend_env(tmp_path, wallet, [FakeMiner(hk(1), suite=a), FakeMiner(hk(2), suite=b)],
-                    round_cap=0.02)  # max_sets = 1: as two sets, one miner would go unprobed
+                    set_cap=0.05, round_cap=0.09)  # max_sets = 1: as two sets, one miner would go unprobed
     out = await env.validator.run_round()
     assert out.spend["sets_total"] == 1 and out.unprobed == set()
     assert len(env.router.calls) == 40
@@ -1419,7 +1435,7 @@ async def test_spend_never_makes_an_endpoint_unavailable(tmp_path, wallet):
     """A budget too small for any probe: every probe is refused whole, yet no endpoint is
     unavailable and every plant and control is still scored (missing p counts as 0.5)."""
     env = spend_env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2), suite=COSTLY)],
-                    set_cap=0.001, round_cap=0.002)
+                    set_cap=0.001, round_cap=0.05)
     out = await env.validator.run_round()
     assert env.router.calls == []
     assert out.spend["sets_refused_calls"] == 2
@@ -1500,7 +1516,7 @@ async def test_round_start_logs_an_error_when_a_reference_probe_cannot_fit(tmp_p
     registry's prices is an ERROR (every such probe would be refused)."""
     pricey = [dataclasses.replace(p, price_in=5e-5, price_out=5e-5) for p in REGISTRY]
     env = spend_env(tmp_path, wallet, [FakeMiner(hk(1))], registry=pricey, set_cap=0.1,
-                    round_cap=0.3)
+                    round_cap=1)
     with caplog.at_level("ERROR", logger="quantsnare.validator"):
         await env.validator.run_round()
     assert any(r.levelname == "ERROR" and "reference" in r.getMessage() for r in caplog.records)
@@ -1659,7 +1675,7 @@ async def test_health_spend_counts_in_cost_usd(tmp_path, wallet):
 async def test_health_spend_counts_in_the_round_cap(tmp_path, wallet):
     """The health check's held total starts the round-level held total: a probe that fits the
     round cap alone is refused once the health spend is in."""
-    env = spend_env(tmp_path, wallet, [], set_cap=0.02, round_cap=0.02)
+    env = spend_env(tmp_path, wallet, [], set_cap=0.02, round_cap=0.06)
     v = env.validator
     plan = make_plan(1, PRICED, random.Random(1), v.families)
     suite = ProbeSuite(probes=[Probe(id="a", messages=[{"role": "user", "content": "s"}],
@@ -1673,7 +1689,7 @@ async def test_health_spend_counts_in_the_round_cap(tmp_path, wallet):
     _r, cost, refused, _s, _rej = await v._run_probes(plan, PRICED, unique, keys)
     assert not refused and cost > 0
     _r, cost, refused, _s, _rej = await v._run_probes(plan, PRICED, unique, keys,
-                                                held_before=0.02 - whole / 2)
+                                                held_before=0.06 - whole / 2)
     assert len(refused) == 20 and cost == 0
 
     # and the round passes its measured health spend in as that starting total

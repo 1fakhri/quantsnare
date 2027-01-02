@@ -57,7 +57,7 @@ class SimRouter:
 
     async def chat(self, slug, model, messages, *, max_tokens, temperature=0, top_p=None,
                    extra=None, api_key, prices=None):
-        self.calls += 1
+        self.calls += max_tokens > 1  # miners' probes, not the health check or the canaries
         system = "\n".join(m["content"] for m in messages if m["role"] == "system")
         user = messages[-1]["content"]
         if (m := CANARY.search(user)) is not None:

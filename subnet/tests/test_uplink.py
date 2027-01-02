@@ -227,6 +227,7 @@ class Net:
         self.only_openrouter = only_openrouter  # its answer while down; everything else stays up
         self.from_ = None
         self.paid_at: list[float] = []
+        self.canary_at: list[float] = []
         self.phase_at: dict[str, float] = {}
         v = env.validator
         v.miner_timeout_s, v.probe_budget_s, v.margin_s = 10.0, 240.0, 15.0
@@ -241,8 +242,9 @@ class Net:
         async def provider(slug, model, messages, **kw):
             if not env.router.is_health(messages, kw["max_tokens"]):
                 self.enter("probes")
-                self.paid_at.append(now())
-                await asyncio.sleep(call_s)
+                canary = env.router.is_canary(messages, kw["max_tokens"])
+                (self.canary_at if canary else self.paid_at).append(now())
+                await asyncio.sleep(min(call_s, 1) if canary else call_s)
                 if self.down():
                     if self.only_openrouter in (None, DEAD):
                         raise NotConnected("transport error: ConnectError")
@@ -496,32 +498,25 @@ def test_one_missed_look_at_openrouter_fails_nothing(tmp_path, wallet):  # noqa:
 
 
 def dead_when(net, dead) -> None:
-    """Provider calls fail with a 5xx when dead(endpoint, prompt); OpenRouter's free check answers."""
-    run_probes, chat = net.env.validator._run_probes, net.env.router.chat
+    """Every call to the endpoints with dead(endpoint) fails, canaries too. The router does not see labels,
+    so the results are changed here; test_canaries.py has the canaries' own tests."""
+    run_probes = net.env.validator._run_probes
 
-    async def failing(slug, model, messages, **kw):
-        res = await chat(slug, model, messages, **kw)
-        if not net.env.router.is_health(messages, kw["max_tokens"]) and dead(None, messages[-1]["content"]):
-            raise EndpointUnavailable("HTTP 502")
-        return res
+    async def probes(plan, *a, **kw):
+        results, cost, refused, n, unavailable = await run_probes(plan, *a, **kw)
+        out = {e.label for e in plan.endpoints if dead(e)}
+        results = {c: Unavailable() if c[0] in out else r for c, r in results.items()}
+        return results, cost, refused, n, unavailable | out
 
-    async def probes(plan, *a, **kw):  # the router does not see labels: fail those here
-        results, *rest = await run_probes(plan, *a, **kw)
-        eps = {e.label: e for e in plan.endpoints}
-        for (label, pk) in results:
-            if dead(eps[label], json.loads(pk[0])["messages"][-1]["content"]):
-                results[(label, pk)] = Unavailable()
-        return results, *rest
-
-    net.env.router.chat, net.env.validator._run_probes = failing, probes
+    net.env.validator._run_probes = probes
 
 
 @pytest.mark.parametrize("call_s", [0.01, 5])
-def test_when_every_probe_set_fails_nobody_is_scored(tmp_path, wallet, call_s):  # noqa: F811
-    """OpenRouter answers the free check, so this is no outage. Nothing was measured either way."""
+def test_when_every_endpoint_is_down_nobody_is_scored(tmp_path, wallet, call_s):  # noqa: F811
+    """OpenRouter answers the free check, so this is no outage of OpenRouter itself."""
     net = Net(tmp_path, wallet, call_s=call_s, miners=[
         FakeMiner(hk(i), "ok", suite(f"evil-{i}", 8)) for i in (1, 2, 3)])
-    dead_when(net, lambda _ep, _text: True)
+    dead_when(net, lambda _ep: True)
     out = net.run()
     assert len(out.unavailable) == 20 and "/responses" not in net.phase_at
     net.assert_failed(out, "too_few_scorable", turn_used=True)
@@ -532,8 +527,8 @@ def first(plan_role, n):
     """dead(): the first n endpoints of a role, for every prompt."""
     seen: list[str] = []
 
-    def dead(ep, _text):
-        if ep is None or ep.role != plan_role:
+    def dead(ep):
+        if ep.role != plan_role:
             return False
         if ep.label not in seen:
             seen.append(ep.label)
