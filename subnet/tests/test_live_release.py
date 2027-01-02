@@ -13,12 +13,14 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "live.sh"
+COMPOSE = "services: {a: {image: x}}\n#    image: quantsnare-subnet:live\n"
 GIT_ENV = {f"GIT_{who}_{what}": v for who in ("AUTHOR", "COMMITTER")
            for what, v in (("NAME", "t"), ("EMAIL", "t@example.invalid"))}
 STUB = """#!/usr/bin/env bash
 echo "$*" >> "$STUB_DIR/calls"
 case "$1 ${2:-}" in
   build*) cat > "$STUB_DIR/context.tar" ;;
+  compose*) case "$*" in *" -f - "*) cat > "$STUB_DIR/compose.yml" ;; esac ;;
   "image inspect") grep -q -- "-t $3 " "$STUB_DIR/calls" ;;
 esac
 """
@@ -75,7 +77,7 @@ def live(tmp_path):
     (stub / "docker").write_text(STUB)
     (stub / "docker").chmod(0o755)
     (root / ".gitignore").write_text(".wallets/\nsubnet/quantsnare/_withheld/\n")
-    (root / "docker-compose.yml").write_text("services: {}\n")
+    (root / "docker-compose.yml").write_text(COMPOSE)
     (root / "subnet/quantsnare/code.py").write_text("v1\n")
     lv = Live(root, stub)
     lv.pack.write_text("pack v1\n")
@@ -136,8 +138,8 @@ def test_deploy_and_roll_back_move_the_image_and_the_pack_together(live):
         assert {p.name: p.read_text() for p in live.mounted.iterdir()} == files
         tag, up = [c for c in live.calls() if c.startswith("tag") or " up " in c][-2:]
         assert tag == f"tag quantsnare-subnet:live-{name} quantsnare-subnet:live"
-        assert up == ("compose --profile testnet up -d --no-build "
-                      "validator-testnet miners-testnet")
+        assert up == ("compose -p app --project-directory . -f - --profile testnet up -d "
+                      "--no-build validator-testnet miners-testnet")
     log = (live.root / ".wallets/live/deployments.log").read_text().split()
     assert log[1::2] == [second, first]
 
@@ -170,8 +172,27 @@ def test_deploy_refuses_during_a_round_unless_forced(live):
     assert live.run("deploy", name, "--force").returncode == 0
 
 
-def test_deploy_refuses_an_unknown_release_and_a_dirty_compose_file(live):
-    name = live.release()
+def test_deploy_refuses_an_unknown_release(live):
     _refused(live, "no image", "0123456789ab-00000000")
-    (live.root / "docker-compose.yml").write_text("services: {x: {}}\n")
-    _refused(live, "uncommitted", name)
+
+
+def test_a_named_commit_is_released_whole_while_others_edit_the_folder(live):
+    """Code and docker-compose.yml both come from the commit, not from HEAD or the folder."""
+    wanted = live.git("rev-parse", "HEAD")
+    (live.root / "subnet/quantsnare/code.py").write_text("v2\n")
+    (live.root / "docker-compose.yml").write_text(COMPOSE + "# committed later\n")
+    live.git("commit", "-qam", "two")
+    (live.root / "subnet/quantsnare/code.py").write_text("half-finished\n")
+    (live.root / "docker-compose.yml").write_text("half-finished\n")
+    name = live.release(wanted[:10])
+    assert name.startswith(wanted[:12]) and live.context()["quantsnare/code.py"] == "v1\n"
+    res = live.run("deploy", name)
+    assert res.returncode == 0, res.stderr
+    assert (live.stub / "compose.yml").read_text().strip() == COMPOSE.strip()
+
+
+def test_a_commit_from_before_releases_is_refused(live):
+    (live.root / "docker-compose.yml").write_text("services: {}\n")
+    live.git("commit", "-qam", "no live image")
+    res = live.run("release")
+    assert res.returncode != 0 and "before releases" in res.stderr and not live.calls()

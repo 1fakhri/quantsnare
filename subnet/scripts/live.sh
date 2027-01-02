@@ -6,8 +6,10 @@
 #   bash subnet/scripts/live.sh status                    what runs now, and the releases to choose from
 #
 # A release is an image built from a git commit (never from the working tree) plus a copy of the
-# withheld mutation pack, which is not in git and must not be in the image: the miners run the same
-# image. Its name is <commit>-<hash of the pack>. Packs are kept under .wallets/live (gitignored).
+# withheld mutation pack. Deploying it also uses that commit's docker-compose.yml, so uncommitted
+# edits in this folder never block a release or leak into it. The pack is not in git and must
+# not be in the image: the miners run the same one. A release is named <commit>-<hash of the pack>.
+# Packs are kept under .wallets/live (gitignored).
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 # Git Bash must not rewrite container paths
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -26,6 +28,8 @@ pack_hash() { pack_files "$1" | (cd "$1" && while IFS= read -r f; do echo "$f"; 
 release() {
   local commit name image dirty
   commit=$(git rev-parse --verify --quiet "${1:-HEAD}^{commit}") || die "unknown commit: ${1:-HEAD}"
+  git show "$commit:docker-compose.yml" | grep "image: $REPO:live" >/dev/null \
+    || die "commit ${commit:0:12} is from before releases: its compose file does not use $REPO:live"
   [ -f "$PACK/__init__.py" ] || die "no withheld pack at $PACK; the live validator needs it"
   dirty=$(git status --porcelain -- subnet docker-compose.yml)
   if [ -n "$dirty" ]; then
@@ -55,12 +59,12 @@ copy_pack() { # make $2 hold exactly the files of $1, in place ($2 may be mounte
 }
 
 deploy() {
-  local name="${1:-}" force="${2:-}" started now
+  local name="${1:-}" force="${2:-}" started now compose
   [ -n "$name" ] || die "which release? see: live.sh status"
   docker image inspect "$REPO:live-$name" >/dev/null 2>&1 || die "no image $REPO:live-$name; see: live.sh status"
   [ -f "$LIVE/releases/$name/withheld/__init__.py" ] || die "release $name has no withheld pack"
-  [ -z "$(git status --porcelain -- docker-compose.yml)" ] || die "docker-compose.yml has uncommitted changes"
-  # without its state file the validator starts a paid round at once, with no scores
+  compose=$(git show "${name%%-*}:docker-compose.yml") || die "release $name: its commit is not in this repo"
+  # without it the validator starts with no scores, no revealed-round list and no Blob write count
   [ -s "$STATE" ] || die "validator state file $STATE is missing or empty"
   started=$(sed -n 's/.*"last_round_started_at": *\([0-9]\{1,\}\).*/\1/p' "$STATE")
   now=$(date +%s)
@@ -70,7 +74,7 @@ deploy() {
   mkdir -p "$LIVE/withheld"
   docker tag "$REPO:live-$name" "$REPO:live"
   copy_pack "$LIVE/releases/$name/withheld" "$LIVE/withheld"
-  docker compose --profile testnet up -d --no-build "${SERVICES[@]}"
+  docker compose -p app --project-directory . -f - --profile testnet up -d --no-build "${SERVICES[@]}" <<<"$compose"
   echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $name" >>"$LIVE/deployments.log"
   status
 }

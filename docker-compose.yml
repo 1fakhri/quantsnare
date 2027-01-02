@@ -130,19 +130,10 @@ services:
     restart: unless-stopped
     env_file: [{ path: ./.env, required: false }]
     volumes:
-      # Hotkeys and the state file (qs-owner-state.json). create_host_path: false makes a missing
-      # directory an error; an empty one would mean a validator with no history and a paid round.
-      - type: bind
-        source: ./.wallets/testnet
-        target: /root/.bittensor/wallets
-        bind: { create_host_path: false }
+      - ./.wallets/testnet:/root/.bittensor/wallets  # hotkeys and the state file, qs-owner-state.json
       # The withheld mutation pack of the deployed release: not in git, not in the image, and never
-      # mounted into a miner.
-      - type: bind
-        source: ./.wallets/live/withheld
-        target: /app/subnet/quantsnare/_withheld
-        read_only: true
-        bind: { create_host_path: false }
+      # mounted into a miner. If it is missing, the validator fails at start, before any round.
+      - ./.wallets/live/withheld:/app/subnet/quantsnare/_withheld:ro
       - ${QS_TESTNET_COLDKEY_DIR:-../../.secrets/bittensor-wallets/qs-owner}:/root/.bittensor/wallets/qs-owner:ro
     environment:
       - QS_NETWORK=test

@@ -234,18 +234,18 @@ withheld pack. Edits in `subnet/` never reach them. A restart, a reboot, `up -d`
 `up -d --build` keep the same code. Only `live.sh deploy` changes it. (`up -d` does read the current
 `docker-compose.yml` and `.env`; a restart or a reboot does not.)
 
-**Release new code.** Commit first: the image is built from the commit, and uncommitted changes are
+**Release new code.** Commit first. The code and the `docker-compose.yml` of a release both come from
+the commit you name, so it is safe while someone else is editing the folder: uncommitted changes are
 listed in a warning and left out.
 
 ```sh
-bash subnet/scripts/live.sh release            # builds HEAD, prints the release name; nothing live changes
+bash subnet/scripts/live.sh release <commit>   # default HEAD; prints the release name; nothing live changes
 bash subnet/scripts/live.sh deploy <release>   # switches image and pack, recreates both containers
 ```
 
 - The name is `<commit>-<hash of the pack>`, so an edit to the pack alone is also a new release.
-- `deploy` refuses if the validator state file is missing, if `docker-compose.yml` has uncommitted
-  changes, or if a round started in the last 15 minutes (a restart would lose it; `--force` skips only
-  this check).
+- `deploy` refuses if the validator state file is missing, or if a round started in the last 15 minutes
+  (a restart would lose it; `--force` skips only this check).
 - The state file is not part of a release. The new container reads the same one and waits until the
   next round is due.
 

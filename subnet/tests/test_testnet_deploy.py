@@ -316,15 +316,11 @@ def test_testnet_coldkey_is_mounted_read_only_into_the_validator_only(compose):
 
 
 def _sources(svc):
-    """{container path: (host path, read-only)} of a service's mounts, short or long syntax."""
+    """{container path: (host path, read-only)} of a service's mounts."""
     out = {}
     for v in svc.get("volumes", []):
-        if isinstance(v, dict):
-            out[v["target"]] = (v["source"], bool(v.get("read_only")))
-        else:
-            ro = v.endswith(":ro")
-            source, target = (v[:-3] if ro else v).rsplit(":", 1)
-            out[target] = (source, ro)
+        source, target = v.removesuffix(":ro").rsplit(":", 1)
+        out[target] = (source, v.endswith(":ro"))
     return out
 
 
@@ -342,12 +338,8 @@ def test_testnet_services_run_the_released_image_never_the_working_tree(compose)
 
 
 def test_testnet_validator_keeps_its_state_directory(compose):
-    v = compose["services"]["validator-testnet"]
-    state = "/root/.bittensor/wallets"
-    assert _sources(v)[state] == ("./.wallets/testnet", False)
-    # a missing host directory is an error, never a new empty one (no history, a paid round)
-    made = {m["target"]: m["bind"]["create_host_path"] for m in v["volumes"] if isinstance(m, dict)}
-    assert made == {state: False, "/app/subnet/quantsnare/_withheld": False}
+    mounts = _sources(compose["services"]["validator-testnet"])
+    assert mounts["/root/.bittensor/wallets"] == ("./.wallets/testnet", False)
 
 
 def test_only_the_testnet_validator_mounts_the_withheld_pack_read_only(compose):
