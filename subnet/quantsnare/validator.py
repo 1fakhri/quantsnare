@@ -59,9 +59,11 @@ and a provider registry that cannot be read.
 
 Our own connection lost while asking (steps 4 to 6): that would look like every provider and miner
 failing, so it is watched separately (uplink.py), by a check no miner can influence. Two misses in a row
-stop the paid calls, and the round is published as "failed" (validator_offline). The same happens when
-the reveal is too close for miners to seal (too_late_to_seal). EMA, weights and the probe rotation stay
-as they were. Endpoints or miners being unavailable never fails a round: hostile miners can cause that.
+stop the paid calls, and the round is published as "failed" (validator_offline). So does OpenRouter itself
+being down while paid calls are made, since all of them go through it (provider_unreachable; no longer once
+the provider answers are in), and a reveal too close for miners to seal (too_late_to_seal). EMA, weights and
+the probe rotation stay as they were. Endpoints or miners being unavailable never fails a round: hostile
+miners can cause that.
 
 Beacon lost during a round: the signature is asked for again for up to BEACON_WAIT_S. Without it no
 verdict can be judged, so nobody is: the round is published as "failed", EMA and weights stay as
@@ -148,7 +150,7 @@ WEIGHTS_ATTEMPTS = 3
 STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5
 KEEPALIVE_POLL_S = 12.0
-STOP_POLL_S = 0.5  # how soon the provider phase notices that our connection is lost
+STOP_POLL_S = 0.5  # how soon the provider phase notices that it must stop (uplink.py)
 # a round skipped because the public index, the beacon or the registry is unreadable, or a failed round whose
 # index write failed: next try, doubling up to the maximum
 INDEX_RETRY_S = 300.0
@@ -157,6 +159,7 @@ EXTERNAL = "external"
 # why a round was published as "failed" (`reason` in its index entry; the website knows these strings)
 BEACON_UNREACHABLE = "beacon_unreachable"
 VALIDATOR_OFFLINE = "validator_offline"
+PROVIDER_UNREACHABLE = "provider_unreachable"
 TOO_LATE_TO_SEAL = "too_late_to_seal"
 # Pre-round provider health check: the same request for every endpoint, before any plan exists.
 HEALTH_MESSAGES: tuple[dict[str, str], ...] = ({"role": "user", "content": "Hi"},)
@@ -897,7 +900,7 @@ class Validator:
                 await asyncio.wait(pending, timeout=5.0)
         if pending:
             log.warning("probes cut short (%s): %d calls marked unavailable",
-                        "our connection is lost" if stop is not None and stop.is_set()
+                        "no connection" if stop is not None and stop.is_set()
                         else f"{self.probe_budget_s:.0f} s budget", len(pending))
         for t in pending:
             results[tasks[t]] = Unavailable()
@@ -1038,8 +1041,12 @@ class Validator:
                 for pk, probe in zip(keys_of[hk], suite.probes, strict=True):
                     unique.setdefault(pk, ([m.model_dump() for m in probe.messages], probe.max_tokens))
             probe_sets = [order_of[canon] for canon in members if canon in picked]
+            net.start_paid_calls()
             results, probe_cost, refused, refused_sets, rejected = await self._run_probes(
-                plan, registry, unique, probe_sets, held_before=health_cost, stop=net.lost)
+                plan, registry, unique, probe_sets, held_before=health_cost, stop=net.stop)
+            await net.end_paid_calls(confirm=any(
+                isinstance(r, Unavailable) and call not in refused and call not in rejected
+                for call, r in results.items()))
             cost = health_cost + probe_cost
             spend = {"per_set_cap": self.settings.set_spend_cap_usd,
                      "round_cap": self.settings.round_spend_cap_usd, "sets_total": len(members),
@@ -1060,10 +1067,12 @@ class Validator:
             left = timelock.reveal_time(reveal_round).timestamp() - self.wall()
             late = left < self.miner_timeout_s
             sealed: dict[str, str] = {}
-            if not late and not net.lost.is_set():
+            if not late and not net.stop.is_set():
                 sealed = {hk: s for hk, s in await asyncio.gather(*(respond(hk) for hk in probed))
                           if s is not None}
-            reason = (VALIDATOR_OFFLINE if await net.settle() else TOO_LATE_TO_SEAL if late else None)
+            reason = (VALIDATOR_OFFLINE if await net.settle()
+                      else PROVIDER_UNREACHABLE if net.provider_lost
+                      else TOO_LATE_TO_SEAL if late else None)
 
         async def fail(reason: str, why: str) -> RoundOutcome:
             log.error("round %d failed: %s. No miner is scored; EMA and weights stay as they were "
@@ -1077,9 +1086,10 @@ class Validator:
         if reason is not None:
             self.state.rotation = rotation  # nobody was scored, so nobody used up their turn
             self.state.save()
-            return await fail(reason, "our own connection was lost while asking miners and providers"
-                              if reason == VALIDATOR_OFFLINE else
-                              f"only {left:.0f} s were left before the reveal, too late to seal")
+            return await fail(reason, {
+                VALIDATOR_OFFLINE: "our own connection was lost while asking miners and providers",
+                PROVIDER_UNREACHABLE: "OpenRouter was down while the probes ran",
+                TOO_LATE_TO_SEAL: f"{left:.0f} s left before the reveal, too late to seal"}[reason])
         await self._publish("sealed hashes", self.store.record_sealed(
             {hk: hashlib.sha256(bytes.fromhex(s)).hexdigest() for hk, s in sealed.items()}))
 

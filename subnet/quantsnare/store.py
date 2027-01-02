@@ -19,7 +19,7 @@ locks the store for 30 days past that). A normal round makes exactly 4 PUTs (Tas
   4. verdicts/latest.json
 start_round / record_plan_commit / record_incentive / abort_round only change memory. A round
 aborted for credit writes 1 (index.json), one failed for the beacon 2 (index.json twice), one failed
-because we were offline or late 1. Every HTTP attempt (retries included) is charged to a
+before anything was sealed 1. Every HTTP attempt (retries included) is charged to a
 rolling 30-day WriteBudget; past its cap, writes raise BlobBudgetExhausted and nothing is sent.
 No list or delete calls are made by the round loop.
 
@@ -56,8 +56,9 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
                                          "reason" when known: "beacon_unreachable" (no drand
                                          relay gave the signature that opens the verdicts),
                                          "validator_offline" (our own connection was lost while
-                                         asking) or "too_late_to_seal" (no time left to seal
-                                         before the reveal). A sealed entry left by a previous process is marked
+                                         asking), "provider_unreachable" (OpenRouter was down
+                                         while the probes ran) or "too_late_to_seal" (no time
+                                         left to seal before the reveal). A sealed entry left by a previous process is marked
                                          failed on load (rounds are never resumed).
                         A round whose sealed verdicts all failed to open has headline null and
                         "no_valid_verdicts": true (doc and entry), never a "caught 0%".

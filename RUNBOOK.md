@@ -359,18 +359,20 @@ Test the relays from this PC (free, no keys):
 docker compose run --rm -T --no-deps dev uv run --no-sync pytest -q -s -m live tests/integration/test_beacon_live.py
 ```
 
-### If our own connection drops during a round
+### If our own connection or OpenRouter drops during a round
 
 From the first `/probes` request to the last `/responses` reply, the validator checks its own connection every
-5 s: one free HEAD request to OpenRouter and two drand relays (`quantsnare/uplink.py`). Any HTTP answer counts
+5 s: one free GET request to OpenRouter and two drand relays (`quantsnare/uplink.py`). Any HTTP answer counts
 as online. After two misses in a row it stops the paid calls and publishes the round as `failed` with
 `"reason": "validator_offline"`. If the reveal is too close for miners to seal (a stalled chain read, a suspended
-PC), the reason is `too_late_to_seal`. Nobody is scored, EMA and weights stay as they were, and the next round
+PC), the reason is `too_late_to_seal`. If OpenRouter's own free check gets no answer or a 5xx twice in a row
+while the probes run, the reason is `provider_unreachable`; after the probes it no longer matters. Nobody is
+scored, EMA and weights stay as they were, and the next round
 comes after the usual interval.
 
 - If Blob is out of reach too, the `failed` entry is written later: tries after 5 min, doubling up to 1 h.
-- Endpoints or miners being unavailable never fails a round, because hostile miners can cause that. So an
-  outage at OpenRouter alone is still scored.
+- Endpoints or miners being unavailable never fails a round, because hostile miners can cause that. If
+  OpenRouter answers the free check, failed calls are scored as usual.
 - The live test above also shows which of the checked hosts answer.
 
 ### `testnet_deploy.py` and mainnet, and the memory limit

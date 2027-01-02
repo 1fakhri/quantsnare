@@ -25,3 +25,4 @@ async def test_the_uplink_check_gets_an_answer():
     up = [httpx.URL(h).host for h in uplink.HOSTS if await uplink.Uplink((h,)).check()]
     print("uplink hosts that answer now:", up)
     assert len(up) >= 2
+    assert (await uplink.Uplink().look(provider=True)).provider  # OpenRouter's own check

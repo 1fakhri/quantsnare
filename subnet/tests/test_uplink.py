@@ -1,5 +1,5 @@
-"""Our own connection drops, or we are late, while a round asks miners and providers: the round fails
-and nobody's score moves. Miners can't cause either. Whole rounds run on a simulated clock."""
+"""Our own connection or OpenRouter drops, or we are late, while a round asks miners and providers: the
+round fails and nobody's score moves. Miners can't cause any of it. Whole rounds run on a simulated clock."""
 
 import asyncio
 import json
@@ -13,7 +13,7 @@ from quantsnare.protocol import Probe, ProbeSuite
 from quantsnare.uplink import Uplink
 from tests.test_validator import Env, FakeMiner, hk, wallet  # noqa: F401
 
-HOSTS = ("https://one.example", "https://two.example")
+HOSTS = ("https://one.example", "https://two.example")  # the first one stands for OpenRouter
 START = 1_800_000_000.0
 
 
@@ -99,11 +99,28 @@ def test_the_check_is_free_and_sends_nothing_of_ours():
         await up.check()
 
     sim(twice())
-    assert all(r.method == "HEAD" and r.content == b"" for r in seen)
+    assert all(r.method == "GET" and r.content == b"" for r in seen)
     assert not any("cookie" in r.headers or "authorization" in r.headers for r in seen)
     hosts = {httpx.URL(h).host for h in umod.HOSTS}
-    assert "openrouter.ai" in hosts and len(hosts) >= 2
+    assert httpx.URL(umod.HOSTS[0]).host == "openrouter.ai" and len(hosts) >= 2
     assert all(h.startswith("https://") and "completions" not in h for h in umod.HOSTS)
+
+
+@pytest.mark.parametrize("first, second, online, provider", [
+    (httpx.Response(200), DEAD, True, True),
+    (httpx.Response(404), DEAD, True, True),
+    (httpx.Response(429), _hang, True, True),  # it may be our own volume, which miners drive
+    (httpx.Response(500), DEAD, True, False),
+    (httpx.Response(502), httpx.Response(200), True, False),
+    (httpx.Response(521), _hang, True, False),
+    (DEAD, httpx.Response(200), True, False),
+    (_hang, httpx.Response(503), True, False),
+    (DEAD, DEAD, False, False),
+    (_hang, _hang, False, False),
+])
+def test_what_one_look_says_about_openrouter(first, second, online, provider):
+    look = sim(uplink(first, second)[0].look(provider=True))
+    assert (look.online, look.provider) == (online, provider)
 
 
 # ---- watching ---------------------------------------------------------------------------------
@@ -200,11 +217,12 @@ class Net:
     seconds) for `lasts` seconds. Times as in production: 10 s per miner, 240 s of probes."""
 
     def __init__(self, tmp_path, wallet, down_at=None, *, after=0.0, lasts=10**9, miners=None,  # noqa: F811
-                 call_s=5.0):
+                 call_s=5.0, only_openrouter=None):
         self.env = env = Env(tmp_path, wallet, miners or [
             FakeMiner(hk(1), "oracle"), FakeMiner(hk(2), "oracle", suite("z", 4)),
             FakeMiner(hk(3), "oracle", suite("q", 4))], **CAPS)
         self.down_at, self.after, self.lasts = down_at, after, lasts
+        self.only_openrouter = only_openrouter  # its answer while down; everything else stays up
         self.from_ = None
         self.paid_at: list[float] = []
         self.phase_at: dict[str, float] = {}
@@ -240,19 +258,26 @@ class Net:
     def down(self):
         return self.from_ is not None and self.from_ <= now() < self.from_ + self.lasts
 
-    async def check(self, _req):
-        if self.down():
+    def all_down(self):
+        return self.down() and self.only_openrouter is None
+
+    async def check(self, req):
+        if self.all_down():
             raise DEAD
+        if self.down() and HOSTS[0].endswith(req.url.host):
+            if isinstance(self.only_openrouter, Exception):
+                raise self.only_openrouter
+            return await _hang() if self.only_openrouter is _hang else self.only_openrouter
         return httpx.Response(200)
 
     def blob(self, handler, req):
-        if self.down():
+        if self.all_down():
             raise DEAD
         return handler(req)
 
     async def miner(self, req):
         self.enter(req.url.path)
-        if self.down() and req.url.host != "10.0.0.3":
+        if self.all_down() and req.url.host != "10.0.0.3":
             await asyncio.sleep(3)
             raise httpx.ConnectTimeout("net down")
         return await self.route(req)
@@ -347,12 +372,92 @@ def test_miners_that_are_all_unreachable_are_scored_not_excused(tmp_path, wallet
     assert out.ema[hk(1)] == pytest.approx(0.7 * EMA[hk(1)])
 
 
-@pytest.mark.parametrize("dead", HOSTS)
-def test_an_outage_at_one_checked_host_fails_nothing(tmp_path, wallet, dead):  # noqa: F811
+OUTAGE = pytest.mark.parametrize("answer", [DEAD, _hang, httpx.Response(502)],
+                                 ids=["refused", "hangs", "502"])
+
+
+@OUTAGE
+@pytest.mark.parametrize("after, call_s", [(0, 5), (11, 5), (90, 5), (0, 0.01), (1, 0.05)])
+def test_an_openrouter_outage_during_the_probes_moves_no_score(tmp_path, wallet, answer, after, call_s):  # noqa: F811
+    """Also when every remaining call fails at once, so that the probes end before a second look."""
+    net = Net(tmp_path, wallet, "probes", after=after, call_s=call_s, only_openrouter=answer)
+    net.assert_failed(net.run(), "provider_unreachable")
+    entry = net.env.blob.doc("index.json")["rounds"][0]
+    assert (entry["id"], entry["status"], entry["reason"]) == (7, "failed", "provider_unreachable")
+    assert "/responses" not in net.phase_at
+    if call_s == 5:
+        assert max(net.paid_at) <= net.from_ + 2 * (umod.POLL_S + umod.CHECK_TIMEOUT_S)
+
+
+@OUTAGE
+@pytest.mark.parametrize("hostile", [False, True])
+def test_an_openrouter_outage_after_the_last_answer_does_not_matter(tmp_path, wallet, answer, hostile):  # noqa: F811
+    net = (hostile_env if hostile else Net)(tmp_path, wallet, down_at="/responses", only_openrouter=answer)
+    route = net.route
+
+    async def slow(req):  # the outage is looked at several times before the last reply
+        await asyncio.sleep(9.5)
+        return await route(req)
+
+    net.route = slow
+    out = net.run()
+    assert out.status == "revealed" and out.scores[hk(1)] > 0.3 and out.weights_set
+
+
+def test_openrouter_first_and_then_everything_is_our_own_outage(tmp_path, wallet):  # noqa: F811
+    net = Net(tmp_path, wallet, "probes", after=11, only_openrouter=DEAD)
+    check = net.check
+
+    async def worse(req):
+        if net.down() and now() >= net.from_ + 5:
+            raise DEAD
+        return await check(req)
+
+    net.env.validator.uplink = Uplink(HOSTS, transport=httpx.MockTransport(worse))
+    net.assert_failed(net.run(), "validator_offline")
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 429])
+def test_openrouter_refusing_the_free_check_is_not_an_outage(tmp_path, wallet, status):  # noqa: F811
+    net = Net(tmp_path, wallet)
+
+    async def check(_req):
+        return httpx.Response(status)
+
+    net.env.validator.uplink = Uplink(HOSTS, transport=httpx.MockTransport(check))
+    assert net.run().status == "revealed"
+
+
+def test_one_missed_look_at_openrouter_fails_nothing(tmp_path, wallet):  # noqa: F811
+    net = Net(tmp_path, wallet, "probes", after=29, lasts=3, only_openrouter=httpx.Response(503))
+    assert net.run().status == "revealed"
+
+
+@pytest.mark.parametrize("call_s", [0.01, 5])
+def test_hostile_probes_that_fail_every_call_do_not_cancel_the_round(tmp_path, wallet, call_s):  # noqa: F811
+    """OpenRouter answers the free check, so it is the prompts: scored, as with fewer dead endpoints."""
+    net = Net(tmp_path, wallet, call_s=call_s, miners=[
+        FakeMiner(hk(i), "ok", suite(f"evil-{i}", 8)) for i in (1, 2, 3)])
+    chat = net.env.router.chat
+
+    async def failing(slug, model, messages, **kw):
+        res = await chat(slug, model, messages, **kw)
+        if net.env.router.is_health(messages, kw["max_tokens"]):
+            return res
+        raise EndpointUnavailable("HTTP 502")
+
+    net.env.router.chat = failing
+    out = net.run()
+    assert len(out.unavailable) == 20 and out.status == "revealed"
+    assert set(out.scores.values()) == {0.0}
+    assert out.ema == pytest.approx({h: 0.7 * e for h, e in EMA.items()})
+
+
+def test_an_outage_at_a_drand_relay_fails_nothing(tmp_path, wallet):  # noqa: F811
     net = Net(tmp_path, wallet)
 
     async def check(req):
-        if dead.endswith(req.url.host):
+        if HOSTS[1].endswith(req.url.host):
             raise DEAD
         return httpx.Response(200)
 
