@@ -12,7 +12,7 @@ import json
 import httpx
 
 from quantsnare.types import ChatResult, ProviderInfo
-from quantsnare.untrusted import NO_COMPRESSION, BodyRefused, read_body
+from quantsnare.untrusted import NO_COMPRESSION, BodyRefused, no_cookies, read_body
 
 BASE_URL = "https://openrouter.ai/api/v1"
 REFERENCE_PROVIDER = "Cerebras"
@@ -89,7 +89,8 @@ def _headers(api_key: str) -> dict[str, str]:
 
 
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=_transport, timeout=TIMEOUT_S, headers=NO_COMPRESSION)
+    return httpx.AsyncClient(transport=_transport, timeout=TIMEOUT_S, headers=NO_COMPRESSION,
+                             cookies=no_cookies())
 
 
 async def _send(client: httpx.AsyncClient, method: str, url: str,

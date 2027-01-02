@@ -18,7 +18,8 @@ locks the store for 30 days past that). A normal round makes exactly 4 PUTs (Tas
   3. index.json         the round's entry becomes "revealed" (sealed details dropped)
   4. verdicts/latest.json
 start_round / record_plan_commit / record_incentive / abort_round only change memory. A round
-aborted for credit writes 1 (index.json), one failed for the beacon 2 (index.json twice). Every HTTP attempt (retries included) is charged to a
+aborted for credit writes 1 (index.json), one failed for the beacon 2 (index.json twice), one failed
+because we were offline or late 1. Every HTTP attempt (retries included) is charged to a
 rolling 30-day WriteBudget; past its cap, writes raise BlobBudgetExhausted and nothing is sent.
 No list or delete calls are made by the round loop.
 
@@ -52,12 +53,15 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
                           paused_credit  aborted unscored: OpenRouter credit ran out
                           failed         aborted by any other error, or its reveal document
                                          could not be written; no round document exists.
-                                         "reason": "beacon_unreachable" when no drand relay gave
-                                         the signature that opens the verdicts. A
-                                         sealed entry left by a previous process is marked
+                                         "reason" when known: "beacon_unreachable" (no drand
+                                         relay gave the signature that opens the verdicts),
+                                         "validator_offline" (our own connection was lost while
+                                         asking) or "too_late_to_seal" (no time left to seal
+                                         before the reveal). A sealed entry left by a previous process is marked
                                          failed on load (rounds are never resumed).
                         A round whose sealed verdicts all failed to open has headline null and
                         "no_valid_verdicts": true (doc and entry), never a "caught 0%".
+                        Headline null alone: every planted endpoint was down.
                         incentive[kind] = [{round_id, value}]: chain incentive summed per kind,
                         read at the START of round round_id + 1 (lagged: round round_id's
                         commit-reveal weights need a reveal and an epoch to show up)
@@ -313,6 +317,7 @@ class Store:
         self._incentive: dict[str, list[dict]] = {}
         self._registered: list[str] | None = None
         self._doc: dict | None = None
+        self.failure_unpublished = False  # the last fail_round is not in the public index yet
         self.published: list[int] | None = None  # see attach_published
         self._on_published: Callable[[list[int]], None] | None = None
         # newest round id loaded from an index another chain (network or netuid) wrote: its
@@ -455,6 +460,7 @@ class Store:
         if self._registered is not None:
             index["registered_hotkeys"] = self._registered
         await self._blob.put_json("index.json", index)
+        self.failure_unpublished = False
         self._record_published(rounds)
 
     def _set_entry(self, entry: dict) -> None:
@@ -512,9 +518,15 @@ class Store:
             self._incentive[kind] = series[-MAX_ROUNDS:]
 
     async def fail_round(self, reason: str) -> None:
-        """Publish the staged round as "failed", with the reason in its index entry (one write)."""
+        """Publish the staged round as "failed", with the reason in its index entry (one write). If
+        that write fails, failure_unpublished stays set: call publish_failure later."""
         assert self._doc is not None, "start_round first"
         self.abort_round(reason)
+        self.failure_unpublished = True
+        await self.publish_failure()
+
+    async def publish_failure(self) -> None:
+        """The index write of fail_round."""
         await self._put_index()
         await self._ping_web(self._doc["id"])
 
@@ -549,8 +561,9 @@ class Store:
     ) -> None:
         """Overwrite rounds/<id>.json with the full reveal, then index.json and the buyer list.
 
-        `headline` None means no sealed verdict opened: the round publishes headline null and
-        no_valid_verdicts true, and the index headline keeps the last valid one. The entry
+        `headline` None means nothing was measured: no sealed verdict opened (the round then also
+        publishes no_valid_verdicts true), or no planted endpoint was left to catch. The round
+        publishes headline null, and the index headline keeps the last valid one. The entry
         becomes "revealed" only once the round document is written; if that write fails it
         becomes "failed" and the error propagates (no index or buyer-list write).
 
@@ -597,7 +610,7 @@ class Store:
         )
         entry = {"id": plan.round_id, "status": "revealed", "started_at": doc["started_at"],
                  "headline": head, "cost_usd": cost}
-        if head is None:
+        if head is None and not any(verdicts.values()):
             doc["no_valid_verdicts"] = entry["no_valid_verdicts"] = True
         if spend is not None:
             doc["spend"] = dict(spend)

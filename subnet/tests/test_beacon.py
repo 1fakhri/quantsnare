@@ -168,6 +168,7 @@ async def test_real_verdicts_open_through_the_second_relay(tmp_path, wallet, mon
     v = env.validator
     v.state.last_round_id, v.state.published_rounds = 20, None  # the sample is a verdict of round 21
     monkeypatch.setattr(v, "_reveal_round", lambda: ROUND)
+    v.wall = lambda: PUBLISHED - 60
     v.opener = vmod._default_opener
     real, seen = relays(answer(signature=NEXT_SIGNATURE), answer())
     monkeypatch.setattr(v.beacon, "signature", real.signature)

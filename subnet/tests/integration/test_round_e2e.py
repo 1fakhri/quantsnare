@@ -24,6 +24,7 @@ from quantsnare.config import Settings
 from quantsnare.mutations import load_families
 from quantsnare.store import Store
 from quantsnare.types import ChatResult, ProviderInfo
+from quantsnare.uplink import Uplink
 from quantsnare.validator import STALE_DRAND, Validator
 from tests.integration.test_chain import _set_weights_respecting_rate_limit
 from tests.integration.test_localnet import NETWORK, _load_bootstrap
@@ -148,7 +149,8 @@ async def test_round_e2e(tmp_path):
         async with httpx.AsyncClient() as http:
             v = Validator(settings, chain, router, load_families(include_withheld=False), store,
                           http, state_path=tmp_path / "state.json", probe_budget_s=15,
-                          margin_s=5)
+                          margin_s=5, uplink=Uplink(("https://up.example",), transport=(
+                              httpx.MockTransport(lambda _req: httpx.Response(200)))))
             out = await v.run_round()
 
         assert out.status == "revealed", out

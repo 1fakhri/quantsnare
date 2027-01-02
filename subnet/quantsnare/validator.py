@@ -54,7 +54,14 @@ _first_round_in), never before QS_STARTUP_GRACE_SECONDS. A restart loop therefor
 one round per interval, also when the round itself kills the process.
 A public index that cannot be read (store.load) skips the round before any spend, write or recorded
 start: the round stays due and is tried again after INDEX_RETRY_S, doubling to INDEX_RETRY_MAX_S.
-So does a drand beacon that no relay can serve (beacon.check), since the round could not be opened.
+So does a drand beacon that no relay can serve (beacon.check), since the round could not be opened,
+and a provider registry that cannot be read.
+
+Our own connection lost while asking (steps 4 to 6): that would look like every provider and miner
+failing, so it is watched separately (uplink.py), by a check no miner can influence. Two misses in a row
+stop the paid calls, and the round is published as "failed" (validator_offline). The same happens when
+the reveal is too close for miners to seal (too_late_to_seal). EMA, weights and the probe rotation stay
+as they were. Endpoints or miners being unavailable never fails a round: hostile miners can cause that.
 
 Beacon lost during a round: the signature is asked for again for up to BEACON_WAIT_S. Without it no
 verdict can be judged, so nobody is: the round is published as "failed", EMA and weights stay as
@@ -119,6 +126,7 @@ from .store import (
 )
 from .types import ChatResult, MutationFamily, Neuron, ProviderInfo
 from .untrusted import NO_COMPRESSION, BodyRefused, brief, read_body
+from .uplink import Uplink
 
 log = logging.getLogger("quantsnare.validator")
 
@@ -140,10 +148,16 @@ WEIGHTS_ATTEMPTS = 3
 STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5
 KEEPALIVE_POLL_S = 12.0
-# a round skipped because the public index or the beacon is unreadable: next try, doubling up to the maximum
+STOP_POLL_S = 0.5  # how soon the provider phase notices that our connection is lost
+# a round skipped because the public index, the beacon or the registry is unreadable, or a failed round whose
+# index write failed: next try, doubling up to the maximum
 INDEX_RETRY_S = 300.0
 INDEX_RETRY_MAX_S = 3600.0
 EXTERNAL = "external"
+# why a round was published as "failed" (`reason` in its index entry; the website knows these strings)
+BEACON_UNREACHABLE = "beacon_unreachable"
+VALIDATOR_OFFLINE = "validator_offline"
+TOO_LATE_TO_SEAL = "too_late_to_seal"
 # Pre-round provider health check: the same request for every endpoint, before any plan exists.
 HEALTH_MESSAGES: tuple[dict[str, str], ...] = ({"role": "user", "content": "Hi"},)
 HEALTH_MAX_TOKENS = 1
@@ -157,6 +171,10 @@ ProbeKey = tuple[str, int]  # (canonical {messages, max_tokens}, occurrence with
 
 class MinerError(Exception):
     """A miner answered badly (status, size, timeout, shape). Never fatal to the round."""
+
+
+class RegistryUnreadable(Exception):
+    """The provider registry could not be read, before anything was paid."""
 
 
 class ReferenceUnavailable(ValueError):
@@ -186,7 +204,7 @@ def healthy_pool(registry: list[ProviderInfo], dropped: set[str],
 @dataclass
 class RoundOutcome:
     round_id: int
-    status: str  # revealed | paused_credit | failed (no beacon signature); other failures raise
+    status: str  # revealed | paused_credit | failed (with a published reason); other failures raise
     reveal_round: int = 0
     plan_hash: str = ""
     scores: dict[str, float] = field(default_factory=dict)
@@ -384,6 +402,7 @@ class Validator:
         *,
         opener: Opener = _default_opener,
         beacon: Beacon | None = None,
+        uplink: Uplink | None = None,
         state_path: str | os.PathLike | None = None,
         rng: random.Random | None = None,
         model: str = MODEL,
@@ -405,6 +424,7 @@ class Validator:
         self.axon_policy = AxonPolicy.for_settings(settings)
         self.opener = opener
         self.beacon = beacon or Beacon()
+        self.uplink = uplink or Uplink()
         self.rng = rng or random.SystemRandom()
         self.model = model
         self.miner_timeout_s = miner_timeout_s
@@ -430,7 +450,8 @@ class Validator:
         self.paused = False
         self.plan: RoundPlan | None = None
         self._store_loaded = False
-        self._skips = 0  # tries in a row skipped for an unreadable index or beacon
+        self._skips = 0  # tries in a row skipped for an unreadable index, beacon or registry
+        self._weights_held = False  # the last round's weights hit the chain's rate limit
 
     # ---- helpers ----------------------------------------------------------------------
 
@@ -476,8 +497,8 @@ class Validator:
 
     def _reveal_round(self) -> int:
         seconds = self.miner_timeout_s + self.probe_budget_s + self.miner_timeout_s + self.margin_s
-        rr = reveal_round_after(seconds) + EXTRA_DRAND_ROUNDS
-        if rr > timelock.round_at(time.time() + MAX_REVEAL_AHEAD_S):
+        rr = reveal_round_after(seconds, now=self.wall()) + EXTRA_DRAND_ROUNDS
+        if rr > timelock.round_at(self.wall() + MAX_REVEAL_AHEAD_S):
             raise ValueError("reveal round would be more than 30 minutes ahead")
         return rr
 
@@ -682,12 +703,16 @@ class Validator:
     async def _run_probes(
         self, plan: RoundPlan, registry: list[ProviderInfo], unique: dict[ProbeKey, tuple],
         probe_sets: list[list[ProbeKey]] | None = None, *, held_before: float = 0.0,
+        stop: asyncio.Event | None = None,
     ) -> tuple[dict[Call, ProbeResult | Unavailable], float, set[Call], int, set[Call]]:
         """(results, probe spend in USD, calls refused for spend, sets with a refused probe, calls
         that count against the probe: see unavailable_labels).
 
         `held_before` is what the round already holds before any probe (the settled health
         check): the round-level held total starts from it, so the hard round cap covers both.
+
+        Once `stop` is set no call starts, and the running ones are cancelled: Unavailable, like calls
+        past the time budget.
 
         Spend cap (security review L-1). Each probe set has a fixed budget, set_spend_cap_usd.
         A probe is admitted or refused WHOLE, on all endpoints at once, when its first call is
@@ -761,6 +786,8 @@ class Validator:
             nonlocal cost
             messages, max_tokens = unique[pk]
             async with sem:
+                if stop is not None and stop.is_set():
+                    return Unavailable()
                 try:
                     payer = admit(pk)
                 except Exception as exc:  # before anything is reserved: refuse this probe only
@@ -850,9 +877,9 @@ class Validator:
         try:
             while pending:
                 remaining = end - loop.time()
-                if remaining <= 0:
+                if remaining <= 0 or (stop is not None and stop.is_set()):
                     break
-                done, pending = await asyncio.wait(pending, timeout=remaining,
+                done, pending = await asyncio.wait(pending, timeout=min(remaining, STOP_POLL_S),
                                                    return_when=asyncio.FIRST_EXCEPTION)
                 failed: BaseException | None = None
                 for t in done:  # retrieve every outcome, so no exception goes unobserved
@@ -869,8 +896,9 @@ class Validator:
             if pending:  # let cancelled calls run their spend accounting (kept reservations)
                 await asyncio.wait(pending, timeout=5.0)
         if pending:
-            log.warning("probe budget of %.0f s ran out: %d calls marked unavailable",
-                        self.probe_budget_s, len(pending))
+            log.warning("probes cut short (%s): %d calls marked unavailable",
+                        "our connection is lost" if stop is not None and stop.is_set()
+                        else f"{self.probe_budget_s:.0f} s budget", len(pending))
         for t in pending:
             results[tasks[t]] = Unavailable()
         if refused:
@@ -891,10 +919,14 @@ class Validator:
         if self.state.last_round_id < max(1, self.store.last_round_id):
             await self.store.ensure_unpublished(previous + 1)  # new or lost local state
         await self.beacon.check()  # before anything is paid: could this round be opened?
-        self._skips = 0
         if previous and previous > self.store.foreign_last_round_id:
             await self._record_incentive(previous)
-        registry = [p for p in await self.router.fetch_registry(self.model) if p.supports_logprobs]
+        try:
+            listed = await self.router.fetch_registry(self.model)
+        except Exception as exc:
+            raise RegistryUnreadable(f"OpenRouter's registry is unreadable ({brief(exc)})") from exc
+        self._skips = 0
+        registry = [p for p in listed if p.supports_logprobs]
         round_id = previous + 1
         self._check_reference_fits(registry, round_id)
         # On disk before the first paid call, so a round that dies midway is not paid for again on
@@ -979,50 +1011,75 @@ class Validator:
         kinds = self._kinds()
         meta = {n.hotkey: (n.uid, kinds.get(n.hotkey, EXTERNAL)) for n in miners}
 
-        suites = await asyncio.gather(*(self._get_suite(n, round_id, reveal_round)
-                                        for n in miners))
-        asked = {n.hotkey: (n, s) for n, s in zip(miners, suites, strict=True) if s is not None}
-        keys_of = {hk: probe_keys(suite) for hk, (_n, suite) in asked.items()}
+        rotation = dict(self.state.rotation)
+        async with self.uplink.watch() as net:  # until the last reply is in
+            suites = await asyncio.gather(*(self._get_suite(n, round_id, reveal_round)
+                                            for n in miners))
+            asked = {n.hotkey: (n, s) for n, s in zip(miners, suites, strict=True) if s is not None}
+            keys_of = {hk: probe_keys(suite) for hk, (_n, suite) in asked.items()}
 
-        # Probe sets: identical suites (Sybil copies) are one set with one budget, whatever the
-        # probe order (keys sorted). At most max_probed_sets are probed, by fair rotation; the
-        # miners of the others are not scored this round (no score, EMA untouched).
-        members: dict[tuple, list[str]] = {}
-        order_of: dict[tuple, list[ProbeKey]] = {}  # dispatch order: the first member's own
-        for hk, keys in keys_of.items():
-            canon = tuple(sorted(keys))
-            members.setdefault(canon, []).append(hk)
-            order_of.setdefault(canon, list(keys))
-        picked = self._pick_sets(members, round_id, registered=set(meta))
-        unprobed = {hk for canon, hks in members.items() if canon not in picked for hk in hks}
-        if unprobed:
-            log.warning("round %d: %d probe sets, only %d probed; %d miners not scored this round",
-                        round_id, len(members), len(picked), len(unprobed))
-        probed = {hk: v for hk, v in asked.items() if hk not in unprobed}
-        unique: dict[ProbeKey, tuple] = {}
-        for hk, (_n, suite) in probed.items():
-            for pk, probe in zip(keys_of[hk], suite.probes, strict=True):
-                unique.setdefault(pk, ([m.model_dump() for m in probe.messages], probe.max_tokens))
-        probe_sets = [order_of[canon] for canon in members if canon in picked]
-        results, probe_cost, refused, refused_sets, rejected = await self._run_probes(
-            plan, registry, unique, probe_sets, held_before=health_cost)
-        cost = health_cost + probe_cost
-        spend = {"per_set_cap": self.settings.set_spend_cap_usd,
-                 "round_cap": self.settings.round_spend_cap_usd, "sets_total": len(members),
-                 "sets_probed": len(probe_sets), "sets_refused_calls": refused_sets}
-        unavailable = unavailable_labels([e.label for e in plan.endpoints], probe_sets, results,
-                                         refused, rejected)
-        log.info("round %d: %d unique probes, %d calls, $%.4f, unavailable %s", round_id,
-                 len(unique), len(results), cost, sorted(unavailable))
+            # Probe sets: identical suites (Sybil copies) are one set with one budget, whatever the
+            # probe order (keys sorted). At most max_probed_sets are probed, by fair rotation; the
+            # miners of the others are not scored this round (no score, EMA untouched).
+            members: dict[tuple, list[str]] = {}
+            order_of: dict[tuple, list[ProbeKey]] = {}  # dispatch order: the first member's own
+            for hk, keys in keys_of.items():
+                canon = tuple(sorted(keys))
+                members.setdefault(canon, []).append(hk)
+                order_of.setdefault(canon, list(keys))
+            picked = self._pick_sets(members, round_id, registered=set(meta))
+            unprobed = {hk for canon, hks in members.items() if canon not in picked for hk in hks}
+            if unprobed:
+                log.warning("round %d: %d probe sets, only %d probed; %d miners not scored this round",
+                            round_id, len(members), len(picked), len(unprobed))
+            probed = {hk: v for hk, v in asked.items() if hk not in unprobed}
+            unique: dict[ProbeKey, tuple] = {}
+            for hk, (_n, suite) in probed.items():
+                for pk, probe in zip(keys_of[hk], suite.probes, strict=True):
+                    unique.setdefault(pk, ([m.model_dump() for m in probe.messages], probe.max_tokens))
+            probe_sets = [order_of[canon] for canon in members if canon in picked]
+            results, probe_cost, refused, refused_sets, rejected = await self._run_probes(
+                plan, registry, unique, probe_sets, held_before=health_cost, stop=net.lost)
+            cost = health_cost + probe_cost
+            spend = {"per_set_cap": self.settings.set_spend_cap_usd,
+                     "round_cap": self.settings.round_spend_cap_usd, "sets_total": len(members),
+                     "sets_probed": len(probe_sets), "sets_refused_calls": refused_sets}
+            unavailable = unavailable_labels([e.label for e in plan.endpoints], probe_sets, results,
+                                             refused, rejected)
+            log.info("round %d: %d unique probes, %d calls, $%.4f, unavailable %s", round_id,
+                     len(unique), len(results), cost, sorted(unavailable))
 
-        async def respond(hk):
-            n, _suite = probed[hk]
-            er = EndpointResponses(round_id=round_id, reveal_round=reveal_round, results={
-                e.label: [results[(e.label, pk)] for pk in keys_of[hk]] for e in plan.endpoints})
-            return hk, await self._get_sealed(n, er)
+            async def respond(hk):
+                n, _suite = probed[hk]
+                er = EndpointResponses(round_id=round_id, reveal_round=reveal_round, results={
+                    e.label: [results[(e.label, pk)] for pk in keys_of[hk]] for e in plan.endpoints})
+                return hk, await self._get_sealed(n, er)
 
-        sealed = {hk: s for hk, s in await asyncio.gather(*(respond(hk) for hk in probed))
-                  if s is not None}
+            # Miners need their whole time to seal before the reveal round is out. Their phases have
+            # fixed limits, so only a stall on our side (a slow chain read, a suspended PC) is late.
+            left = timelock.reveal_time(reveal_round).timestamp() - self.wall()
+            late = left < self.miner_timeout_s
+            sealed: dict[str, str] = {}
+            if not late and not net.lost.is_set():
+                sealed = {hk: s for hk, s in await asyncio.gather(*(respond(hk) for hk in probed))
+                          if s is not None}
+            reason = (VALIDATOR_OFFLINE if await net.settle() else TOO_LATE_TO_SEAL if late else None)
+
+        async def fail(reason: str, why: str) -> RoundOutcome:
+            log.error("round %d failed: %s. No miner is scored; EMA and weights stay as they were "
+                      "($%.4f spent)", round_id, why, cost)
+            await self._publish("failed status", self.store.fail_round(reason))
+            return RoundOutcome(round_id, "failed", reveal_round, digest, ema=dict(self.state.ema),
+                                cost_usd=cost, unavailable=unavailable, spend=spend,
+                                unprobed=unprobed, health=dict(health or {}),
+                                kinds={hk: kind for hk, (_uid, kind) in meta.items()})
+
+        if reason is not None:
+            self.state.rotation = rotation  # nobody was scored, so nobody used up their turn
+            self.state.save()
+            return await fail(reason, "our own connection was lost while asking miners and providers"
+                              if reason == VALIDATOR_OFFLINE else
+                              f"only {left:.0f} s were left before the reveal, too late to seal")
         await self._publish("sealed hashes", self.store.record_sealed(
             {hk: hashlib.sha256(bytes.fromhex(s)).hexdigest() for hk, s in sealed.items()}))
 
@@ -1030,15 +1087,8 @@ class Validator:
         if sealed:
             signature = await self._reveal_signature(reveal_round)
             if signature is None:
-                log.error("round %d failed: the drand beacon is unreachable, so no verdict can be "
-                          "opened. No miner is scored; EMA and weights stay as they were ($%.4f "
-                          "spent)", round_id, cost)
-                await self._publish("failed status", self.store.fail_round("beacon_unreachable"))
-                return RoundOutcome(round_id, "failed", reveal_round, digest,
-                                    ema=dict(self.state.ema), cost_usd=cost,
-                                    unavailable=unavailable, spend=spend, unprobed=unprobed,
-                                    kinds={hk: kind for hk, (_uid, kind) in meta.items()},
-                                    health=dict(health or {}))
+                return await fail(BEACON_UNREACHABLE, "the drand beacon is unreachable, so no verdict "
+                                                      "can be opened")
             opened = await asyncio.gather(*(self._open(hk, s, round_id, signature)
                                             for hk, s in sealed.items()))
         # unprobed miners are left out of scoring entirely (not zeroed)
@@ -1060,6 +1110,8 @@ class Validator:
         real = scoring.real_target_verdicts(available, verdicts, scores)
         valid = any(v is not None for v in verdicts.values())
         head = scoring.headline(plan, verdicts, scores, unavailable) if valid else None
+        if head is not None and not head.n_plants:
+            head = None  # every planted endpoint was down: "caught 0%" of nothing is no result
         signed = signed_verdict_list(self.wallet, model=plan.model, round_id=round_id,
                                      real_verdicts=real)
         await self._refresh_registered(netuid)
@@ -1068,8 +1120,8 @@ class Validator:
             miners=meta, ema=self.state.ema, weights=weights if weights_set else {},
             spend=spend, unprobed=unprobed, health=health))
         if head is None:
-            log.warning("round %d revealed with no valid verdicts (none opened), $%.4f",
-                        round_id, cost)
+            log.warning("round %d revealed without a headline (%s), $%.4f", round_id,
+                        "no planted endpoint was available" if valid else "no valid verdicts", cost)
         else:
             log.info("round %d revealed: caught %.1f%%, false accusations %.1f%%, $%.4f",
                      round_id, head.caught_pct, head.false_accusation_pct, cost)
@@ -1098,6 +1150,7 @@ class Validator:
             if last is not None and 0 <= head - last < WEIGHTS_RATE_LIMIT_BLOCKS:
                 log.info("weights rate limit: %d blocks since the last set; skipping",
                          head - last)
+                self._weights_held = True  # the keep-alive sends them as soon as the limit allows
                 return False
             for attempt in range(WEIGHTS_ATTEMPTS):
                 try:
@@ -1112,18 +1165,22 @@ class Validator:
         except Exception as exc:
             log.warning("set_weights failed (%s); continuing", brief(exc))
             return False
+        self._weights_held = False
         self.state.last_weights_block = head
         self.state.save()
         return True
 
     async def keep_alive(self, interval: int) -> bool:
-        """Re-submit the current EMA weights if `interval` blocks passed since the last set.
+        """Re-submit the current EMA weights if `interval` blocks passed since the last set, or as
+        soon as the rate limit allows when it refused the last round's own weights.
         Returns whether weights were set. Never raises.
 
         Backoff: after k consecutive failed submissions the next try waits keepalive_poll_s x
         2^(k-1) seconds (12 s, 24 s, 48 s, ...), capped at the keep-alive interval: once
         `interval` blocks have passed since the last failed try, it is tried again whatever
         the time. A successful set resets it."""
+        if self._weights_held:
+            interval = min(interval, WEIGHTS_RATE_LIMIT_BLOCKS + 5)
         try:
             head = await self.chain.block()
             last = self.state.last_weights_block
@@ -1164,11 +1221,21 @@ class Validator:
             return WEIGHTS_RATE_LIMIT_BLOCKS + 5
 
     async def between_rounds(self, until: float) -> None:
-        """Wait until self.clock() reaches `until`, keeping the weights alive."""
+        """Wait until self.clock() reaches `until`, keeping the weights alive. A failed round whose
+        index write failed (our outage takes Blob with it) is published here: tries after
+        INDEX_RETRY_S, doubling up to INDEX_RETRY_MAX_S. Each needs the connection to be back, as
+        every Blob attempt counts against the write budget."""
+        delay = INDEX_RETRY_S
+        publish_at = self.clock() + delay
         interval = await self._keepalive_interval()
         log.info("weights keep-alive every %d blocks until the next round", interval)
         while (left := until - self.clock()) > 0:
             await self.keep_alive(interval)
+            if self.store.failure_unpublished and self.clock() >= publish_at:
+                if await self.uplink.check():
+                    await self._publish("failed status", self.store.publish_failure())
+                delay = min(delay * 2, INDEX_RETRY_MAX_S)
+                publish_at = self.clock() + delay
             await self.sleep(min(left, self.keepalive_poll_s))
 
     async def _first_round_in(self) -> float:
@@ -1192,7 +1259,8 @@ class Validator:
             self.state.save()
         return started + self.settings.round_seconds - now
 
-    async def _wait_to_retry(self, exc: IndexUnreadable | BeaconUnreachable) -> None:
+    async def _wait_to_retry(self, exc: IndexUnreadable | BeaconUnreachable | RegistryUnreadable,
+                             ) -> None:
         """After a skipped round: keep the weights alive until the next try."""
         if isinstance(exc, IndexUnreadable):
             self._store_loaded = False  # what was read is not trusted either: read it again
@@ -1231,7 +1299,7 @@ class Validator:
                     await self.run_round()
                 except asyncio.CancelledError:
                     raise
-                except (IndexUnreadable, BeaconUnreachable) as exc:
+                except (IndexUnreadable, BeaconUnreachable, RegistryUnreadable) as exc:
                     await self._wait_to_retry(exc)
                     continue
                 except Exception:

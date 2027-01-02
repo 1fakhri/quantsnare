@@ -266,3 +266,17 @@ async def test_registry_parses_real_fixture(monkeypatch):
     assert by_slug["chutes/fp8"].supports_logprobs is False
     assert sum(not p.supports_logprobs for p in reg) == 5
     assert by_slug["modal"].declared_quant == "unknown"
+
+
+async def test_a_retry_sends_no_cookie_back(monkeypatch):
+    seen = []
+
+    def handler(req):
+        seen.append(req.headers.get("cookie"))
+        if len(seen) == 1:
+            return httpx.Response(429, headers={"set-cookie": "cf=1", "retry-after": "0"}, json={})
+        return ok_response()
+
+    use(monkeypatch, handler)
+    await chat("c", MODEL, MSGS, max_tokens=8)
+    assert seen == [None, None]

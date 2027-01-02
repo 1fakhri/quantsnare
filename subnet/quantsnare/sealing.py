@@ -32,9 +32,9 @@ def seal(verdicts_bytes: bytes, reveal_round: int) -> str:
     return timelock.encrypt(verdicts_bytes, reveal_round=reveal_round).hex()
 
 
-def reveal_round_after(seconds: float) -> int:
+def reveal_round_after(seconds: float, *, now: float | None = None) -> int:
     """First drand round published at least `seconds` from now."""
-    return timelock.round_at(time.time() + seconds)
+    return timelock.round_at((time.time() if now is None else now) + seconds)
 
 
 def _check_envelope(ct: bytes) -> None:

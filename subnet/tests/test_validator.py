@@ -28,6 +28,7 @@ from quantsnare.protocol import Probe, ProbeSuite, Verdicts, encode_verdicts
 from quantsnare.sealing import SealError
 from quantsnare.store import IndexUnreadable, Store
 from quantsnare.types import ChatResult, Neuron, ProviderInfo
+from quantsnare.uplink import Uplink
 from tests.test_store import BASE, TOKEN, FakeBlob
 
 REGISTRY = [
@@ -306,6 +307,8 @@ class Env:
                                  router_delay)
         self.blob = FakeBlob()
         self.beacon = FakeBeacon(lambda: self.validator.wall())
+        self.offline = False  # our own connection is down: the uplink check gets no answer
+        self.uplink_checks = 0
         kinds_path = tmp_path / "kinds.json"
         kinds_path.write_text(json.dumps(kinds or {}))
         self.settings = Settings(
@@ -340,10 +343,19 @@ class Env:
             "allow_private_axons": network.startswith("ws://")})
         return vmod.Validator(
             settings, self.chain, self.router, load_families(include_withheld=False),
-            store, self.http, opener=self.opener, beacon=self.beacon, state_path=self.state_path,
+            store, self.http, opener=self.opener, beacon=self.beacon,
+            uplink=Uplink(("https://up.example",),
+                          transport=httpx.MockTransport(self.uplink_answer)),
+            state_path=self.state_path,
             rng=random.Random(self.seed), miner_timeout_s=0.5, probe_budget_s=5, margin_s=1,
             weights_retry_s=0,
         )
+
+    def uplink_answer(self, req):
+        self.uplink_checks += 1
+        if self.offline:
+            raise httpx.ConnectError("network is unreachable")
+        return httpx.Response(200)
 
     async def opener(self, sealed_hex, signature):
         self.events.append(("open", sealed_hex))
@@ -2116,3 +2128,63 @@ async def test_forced_round_refuses_an_unreadable_index(tmp_path, wallet):
     with pytest.raises(IndexUnreadable):
         await v.run_round()
     assert host.env.router.health_calls == [] and host.env.blob.puts == []
+
+
+# ---- skipped and half-measured rounds -----------------------------------------------------------
+
+async def test_unreadable_registry_keeps_the_round_due(tmp_path, wallet, caplog):
+    """Nothing was paid yet, so it is a skipped round and not one that waits a full interval."""
+    state = saved_state(T0 - 25 * 3600)
+    host = Host(tmp_path, wallet, state)
+    registry, tries = host.env.router.fetch_registry, []
+
+    async def down(model):
+        tries.append(host.now - T0)
+        raise EndpointUnavailable("registry fetch returned HTTP 503")
+
+    host.env.router.fetch_registry = down
+    await host.run(6 * 3600)
+    assert_untouched(host, state)
+    assert 5 < len(tries) < 12 and tries[2] - tries[1] > 1.5 * (tries[1] - tries[0])
+    assert "round skipped, nothing spent or written: OpenRouter's registry" in caplog.text
+    host.env.router.fetch_registry = registry
+    again = host.now - T0
+    await host.run(3600)
+    assert host.paid == [again + GRACE_S]
+
+
+async def test_no_headline_when_every_plant_was_down(tmp_path, wallet, caplog):
+    """"Caught 0%" of nothing is no result: the last real headline stays."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    first = await env.validator.run_round()
+    env.chain.head += 500
+    chat = env.router.chat
+
+    async def plants_down(slug, model, messages, **kw):
+        if env.router.is_health(messages, kw["max_tokens"]):
+            return await chat(slug, model, messages, **kw)
+        raise EndpointUnavailable("HTTP 502")
+
+    env.router.chat = plants_down
+    out = await env.validator.run_round()
+    assert out.status == "revealed" and out.verdicts[hk(1)] is not None and out.headline is None
+    doc, index = env.blob.doc("rounds/2.json"), env.blob.doc("index.json")
+    assert doc["headline"] is None and "no_valid_verdicts" not in doc  # the verdicts were fine
+    assert index["rounds"][0]["headline"] is None
+    assert index["headline"]["caught_pct"] == first.headline.caught_pct
+    assert "no planted endpoint was available" in caplog.text
+
+
+async def test_weights_held_by_the_rate_limit_follow_soon(tmp_path, wallet):
+    """A keep-alive just before the reveal must not keep a round's own scores back for 2,500 blocks."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    v = env.validator
+    v.state.last_weights_block = 990  # the head is 1000
+    out = await v.run_round()
+    assert out.status == "revealed" and not out.weights_set and env.chain.weights == []
+    env.chain.head = 990 + 104
+    assert not await v.keep_alive(2500)
+    env.chain.head = 990 + 105
+    assert await v.keep_alive(2500) and env.chain.weights == [out.weights]
+    env.chain.head += 2499
+    assert not await v.keep_alive(2500)  # then the usual interval again
