@@ -261,7 +261,7 @@ async def test_copier_size_cap_is_the_cause(caplog):
     assert len(big) > A.MAX_DOC_BYTES
     with caplog.at_level("WARNING"):
         v = await Copier("http://store", http_client=_raw_store(big)).verdicts(_resp({"ep-01": [_ok()]}))
-    assert v.p == {"ep-01": 0.05} and "exceeds" in caplog.text
+    assert v.p == {"ep-01": 0.05} and "larger than" in caplog.text
     small = doc(A.MAX_DOC_BYTES - 1000)
     assert len(small) < A.MAX_DOC_BYTES
     v = await Copier("http://store", http_client=_raw_store(small)).verdicts(_resp({"ep-01": [_ok()]}))

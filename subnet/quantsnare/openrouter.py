@@ -7,10 +7,12 @@ provider (`allow_fallbacks: false`) so a silent re-route can never hide a mutati
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 
 from quantsnare.types import ChatResult, ProviderInfo
+from quantsnare.untrusted import NO_COMPRESSION, BodyRefused, read_body
 
 BASE_URL = "https://openrouter.ai/api/v1"
 REFERENCE_PROVIDER = "Cerebras"
@@ -18,6 +20,7 @@ MAX_TOKENS_CAP = 64
 TIMEOUT_S = 30.0
 REQUEST_DEADLINE_S = 30.0  # total wall-clock cap per HTTP attempt
 MAX_RETRY_AFTER_S = 10.0
+MAX_REPLY_BYTES = 2_000_000  # a 64-token reply with its top-5 logprobs is under 100 KB
 
 # Fields the caller's `extra` may never override.
 _PROTECTED = frozenset(
@@ -64,20 +67,33 @@ def _headers(api_key: str) -> dict[str, str]:
 
 
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=_transport, timeout=TIMEOUT_S)
+    return httpx.AsyncClient(transport=_transport, timeout=TIMEOUT_S, headers=NO_COMPRESSION)
+
+
+async def _send(client: httpx.AsyncClient, method: str, url: str,
+                **kw) -> tuple[httpx.Response, bytes]:
+    """(response, body of at most MAX_REPLY_BYTES); EndpointUnavailable for a body we refuse. An
+    error status keeps its meaning whatever its body."""
+    async with client.stream(method, url, **kw) as resp:
+        try:
+            return resp, await read_body(resp, MAX_REPLY_BYTES, allow_gzip=True)
+        except BodyRefused as exc:
+            if resp.status_code != 200:
+                return resp, b""
+            raise EndpointUnavailable(str(exc)) from exc
 
 
 async def fetch_registry(model: str) -> list[ProviderInfo]:
     """GET /models/{model}/endpoints (public) -> one ProviderInfo per serving endpoint."""
     try:
         async with _client() as client:
-            resp = await client.get(f"{BASE_URL}/models/{model}/endpoints")
+            resp, raw = await _send(client, "GET", f"{BASE_URL}/models/{model}/endpoints")
     except httpx.HTTPError as exc:
         raise EndpointUnavailable(f"registry fetch failed: {type(exc).__name__}") from exc
     if resp.status_code != 200:
         raise EndpointUnavailable(f"registry fetch returned HTTP {resp.status_code}")
     out: list[ProviderInfo] = []
-    for ep in resp.json()["data"]["endpoints"]:
+    for ep in json.loads(raw)["data"]["endpoints"]:
         pricing = ep.get("pricing") or {}
         info = ProviderInfo(
             slug=ep["tag"],  # endpoint tag, e.g. cerebras/fp16: what provider.order takes
@@ -187,8 +203,8 @@ async def chat(
         while True:
             try:
                 async with asyncio.timeout(REQUEST_DEADLINE_S):
-                    resp = await client.post(
-                        f"{BASE_URL}/chat/completions", json=body, headers=headers
+                    resp, raw = await _send(
+                        client, "POST", f"{BASE_URL}/chat/completions", json=body, headers=headers
                     )
             except (TimeoutError, httpx.TimeoutException) as exc:
                 raise EndpointUnavailable("timeout") from exc
@@ -198,7 +214,7 @@ async def chat(
             data: dict = {}
             if code == 200:
                 try:
-                    data = resp.json()
+                    data = json.loads(raw)
                 except ValueError as exc:
                     raise EndpointUnavailable("non-JSON response") from exc
                 if not isinstance(data, dict):
@@ -222,7 +238,8 @@ async def chat(
                 await asyncio.sleep(min(max(delay, 0.0), MAX_RETRY_AFTER_S))
                 continue
             if code != 200:
-                raise EndpointUnavailable(f"HTTP {code}: {resp.text[:300]}")
+                text = raw[:1200].decode("utf-8", "replace")[:300]
+                raise EndpointUnavailable(f"HTTP {code}: {text}")
             try:
                 return _parse_result(data, model, provider_slug, prices)
             except (ValueError, TypeError, AttributeError, IndexError) as exc:

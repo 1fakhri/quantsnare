@@ -34,6 +34,7 @@ import httpx
 from .axon_policy import AxonPolicy
 from .config import SITE_DATA_URL, WALLETS_DIR, Settings, is_local_chain_endpoint, load_settings
 from .store import MAX_ROUNDS
+from .untrusted import NO_COMPRESSION, BodyRefused, read_body
 
 log = logging.getLogger("quantsnare.cli")
 
@@ -51,16 +52,14 @@ VERIFY_POLL_S = 10.0
 
 async def _fetch_json(http: httpx.AsyncClient, url: str) -> tuple[int, object, str]:
     """(status code, parsed JSON or None, note). Network errors count as status 0. The size cap
-    is enforced while streaming, so an oversized document is never held in memory."""
+    is enforced while reading, so an oversized document is never held in memory."""
     try:
-        async with http.stream("GET", url, timeout=15.0) as resp:
+        async with http.stream("GET", url, timeout=15.0, headers=NO_COMPRESSION) as resp:
             if resp.status_code != 200:
                 return resp.status_code, None, f"HTTP {resp.status_code}"
-            body = bytearray()
-            async for chunk in resp.aiter_bytes():
-                body += chunk
-                if len(body) > MAX_DOC_BYTES:
-                    return 200, None, f"larger than {MAX_DOC_BYTES} bytes"
+            body = await read_body(resp, MAX_DOC_BYTES, allow_gzip=True)
+    except BodyRefused as exc:
+        return 200, None, str(exc)
     except httpx.HTTPError as exc:
         return 0, None, f"unreachable ({type(exc).__name__})"
     try:

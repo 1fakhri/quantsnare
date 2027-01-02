@@ -89,6 +89,7 @@ import httpx
 from .plan import RoundPlan, canonical_json
 from .protocol import Verdicts
 from .scoring import Headline
+from .untrusted import NO_COMPRESSION, BodyRefused, read_body
 
 log = logging.getLogger("quantsnare.store")
 
@@ -99,6 +100,7 @@ MAX_ROUNDS = 50
 MAX_ATTEMPTS = 3
 PING_TIMEOUT_S = 5.0
 READ_TIMEOUT_S = 20.0
+MAX_DOC_BYTES = 2_000_000  # of one public document read back (a few dozen KB today)
 INDEX_READ_DELAYS_S = (5.0, 15.0, 45.0)  # 65 s in all: longer than the CDN keeps an old index
 BUDGET_WINDOW_S = 30 * 86400
 FLAG_P, CLEAN_P = 0.6, 0.3
@@ -349,10 +351,14 @@ class Store:
         """(status, body, note) of one public read; status 0 when there was no answer."""
         try:
             async with asyncio.timeout(READ_TIMEOUT_S):
-                resp = await self._http.get(f"{self._base}/{pathname}", timeout=10.0)
+                async with self._http.stream("GET", f"{self._base}/{pathname}", timeout=10.0,
+                                             headers=NO_COMPRESSION) as resp:
+                    body = await read_body(resp, MAX_DOC_BYTES, allow_gzip=True)
+        except BodyRefused as exc:
+            return 0, b"", str(exc)
         except (httpx.HTTPError, TimeoutError) as exc:
             return 0, b"", type(exc).__name__
-        return resp.status_code, resp.content, f"HTTP {resp.status_code}"
+        return resp.status_code, body, f"HTTP {resp.status_code}"
 
     async def load(self, *, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
         """Continue the public history (rounds, incentive, headline) after a restart.

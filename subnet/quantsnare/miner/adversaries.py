@@ -37,6 +37,7 @@ from typing import Any
 import httpx
 
 from ..protocol import EndpointResponses, Message, Probe, ProbeResult, ProbeSuite, Verdicts
+from ..untrusted import NO_COMPRESSION, read_body
 from .reference import ReferenceStrategy, load_reference_secret
 from .server import MinerStrategy
 
@@ -107,14 +108,10 @@ class Copier:
         return _SUITE
 
     async def _get_json(self, client: httpx.AsyncClient, path: str) -> Any:
-        buf = bytearray()
-        async with client.stream("GET", f"{self._url}/{path}", timeout=FETCH_TIMEOUT_S) as r:
+        async with client.stream("GET", f"{self._url}/{path}", timeout=FETCH_TIMEOUT_S,
+                                 headers=NO_COMPRESSION) as r:
             r.raise_for_status()
-            async for chunk in r.aiter_bytes():
-                buf += chunk
-                if len(buf) > MAX_DOC_BYTES:
-                    raise ValueError(f"{path} exceeds {MAX_DOC_BYTES} bytes")
-        return json.loads(bytes(buf))
+            return json.loads(await read_body(r, MAX_DOC_BYTES, allow_gzip=True))
 
     async def _top_verdicts(self, client: httpx.AsyncClient) -> dict[str, float]:
         index = await self._get_json(client, "index.json")

@@ -102,6 +102,7 @@ from .store import (
     signed_verdict_list,
 )
 from .types import ChatResult, MutationFamily, Neuron, ProviderInfo
+from .untrusted import NO_COMPRESSION, BodyRefused, read_body
 
 log = logging.getLogger("quantsnare.validator")
 
@@ -430,28 +431,26 @@ class Validator:
         if ip is None:
             raise MinerError("axon address not allowed")
         headers = auth.sign_request(self.wallet, "POST", path, body, miner.hotkey)
-        headers["content-type"] = "application/json"
+        headers |= NO_COMPRESSION | {"content-type": "application/json"}
         host = f"[{ip}]" if ip.version == 6 else str(ip)  # the address the policy checked
         url = f"http://{host}:{miner.port}{path}"
-        buf = bytearray()
         try:
             async with asyncio.timeout(self.miner_timeout_s):
                 async with self.http.stream("POST", url, content=body, headers=headers,
                                             follow_redirects=False) as resp:
                     if resp.status_code != 200:
                         raise MinerError(f"HTTP {resp.status_code}")
-                    async for chunk in resp.aiter_bytes():
-                        buf += chunk
-                        if len(buf) > MAX_REPLY_BYTES:
-                            raise MinerError("reply over 64 KB")
+                    reply = await read_body(resp, MAX_REPLY_BYTES)  # never decompressed
         except TimeoutError as exc:
             raise MinerError("timeout") from exc
+        except BodyRefused as exc:
+            raise MinerError(str(exc)) from exc
         except MinerError:
             raise
         except Exception as exc:  # transport errors of any kind
             raise MinerError(type(exc).__name__) from exc
         try:
-            return json.loads(bytes(buf))
+            return json.loads(reply)
         except ValueError as exc:
             raise MinerError("reply is not JSON") from exc
 
