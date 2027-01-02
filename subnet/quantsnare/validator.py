@@ -109,6 +109,7 @@ from .config import Settings
 from .openrouter import (
     CreditExhausted,
     EndpointUnavailable,
+    NotConnected,
     OpenRouterError,
     PromptRejected,
     RateLimited,
@@ -141,7 +142,8 @@ MAX_REPLY_BYTES = 64 * 1024
 MINER_TIMEOUT_S = 10.0
 OPENROUTER_CONCURRENCY = 6
 PROBE_BUDGET_S = 240.0  # hard cap on the provider phase; late calls become Unavailable
-MARGIN_S = 15.0
+MARGIN_S = 20.0
+PUBLISH_S = 5.0  # of the margin: kept for publishing the sealed hashes before the reveal
 EXTRA_DRAND_ROUNDS = 2
 MAX_REVEAL_AHEAD_S = 30 * 60
 # No signature at the reveal: how long to keep asking, and how often (the gap doubles). Everything is
@@ -156,6 +158,7 @@ STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5
 VOTING_CALLS = 2  # calls a probe set needs at an endpoint to have a say: one call is no share
 KEEPALIVE_POLL_S = 12.0
+CONNECT_RETRY_S = 1.0  # between tries of a provider call that could not connect
 STOP_POLL_S = 0.5  # how soon the provider phase notices that it must stop (uplink.py)
 # a round skipped because the public index, the beacon or the registry is unreadable, or a failed round whose
 # index write failed: next try, doubling up to the maximum
@@ -320,8 +323,9 @@ def unavailable_labels(labels: list[str], probe_sets: list[list[ProbeKey]],
 
 def _sent(exc: BaseException) -> bool:
     """Whether a failed router call may have reached OpenRouter (and may be billed). Only body
-    validation (ValueError) and a missing key (a bare OpenRouterError) fail before sending."""
-    return not (isinstance(exc, ValueError) or type(exc) is OpenRouterError)
+    validation (ValueError), a missing key (a bare OpenRouterError) and a connection that never came
+    about (NotConnected) fail before sending."""
+    return not (isinstance(exc, (ValueError, NotConnected)) or type(exc) is OpenRouterError)
 
 
 async def _default_opener(sealed_hex: str, signature: Signature) -> bytes:
@@ -743,8 +747,13 @@ class Validator:
         Each call then settles its share of the reservation: to the measured cost when it
         returns, kept at the reservation when it fails after it may have been sent (timeouts,
         transport and provider errors, cancellation: OpenRouter may still bill it), refunded
-        only when it never left (body validation, missing key, never dispatched). Measured
+        only when it never left (body validation, missing key, no connection, never dispatched). Measured
         cost <= the uniform worst case, so a set never passes its budget.
+
+        A call that could not connect is made again every CONNECT_RETRY_S, in its slot and on the same
+        reservation, until `stop` or the time budget. In a drop of a few seconds every call fails at once,
+        and the rest of the round's calls would be gone before the connection is back. No prompt can cause
+        it, and only these calls are repeated: any other may have reached OpenRouter.
 
         Dispatch order: probe-major within each set (one probe on every endpoint before the
         next), round-robin across sets. Refused calls reach the miners as Unavailable and never
@@ -812,18 +821,30 @@ class Validator:
                     refused.add((ep.label, pk))  # the asking sets' own budgets; never sent
                     return Unavailable()
                 w = per_call[pk]
-                state = {"open": True}  # this call's share of the reservation is unsettled
+                # open: this call's share of the reservation is unsettled; waiting: to connect again
+                state = {"open": True, "waiting": False}
+                stopped = lambda: stop is not None and stop.is_set()
 
                 async def chat_fn(slug, model, messages, *, max_tokens, temperature=0,
                                   top_p=None, extra=None) -> ChatResult:
                     nonlocal cost
                     try:
-                        res = await self.router.chat(
-                            slug, model, messages, max_tokens=max_tokens,
-                            temperature=temperature, top_p=top_p, extra=extra, api_key=key,
-                            prices=prices.get(slug) if model == plan.model else None)
+                        while True:
+                            try:
+                                res = await self.router.chat(
+                                    slug, model, messages, max_tokens=max_tokens,
+                                    temperature=temperature, top_p=top_p, extra=extra, api_key=key,
+                                    prices=prices.get(slug) if model == plan.model else None)
+                                break
+                            except NotConnected:
+                                state["waiting"] = True
+                                if not stopped():
+                                    await asyncio.sleep(CONNECT_RETRY_S)
+                                if stopped():
+                                    raise
+                                state["waiting"] = False
                     except BaseException as exc:
-                        if state["open"] and _sent(exc):
+                        if state["open"] and not state["waiting"] and _sent(exc):
                             state["open"] = False  # may be billed: keep the reservation
                             cost += w
                         raise
@@ -1074,10 +1095,10 @@ class Validator:
                     e.label: [results[(e.label, pk)] for pk in keys_of[hk]] for e in plan.endpoints})
                 return hk, await self._get_sealed(n, er)
 
-            # Miners need their whole time to seal before the reveal round is out. Their phases have
-            # fixed limits, so only a stall on our side (a slow chain read, a suspended PC) is late.
+            # Miners need their whole time to seal before the reveal round is out, and then the hashes
+            # must be published before it too. Their phases have fixed limits, so only a stall on our side (a slow chain read, a suspended PC) is late.
             left = timelock.reveal_time(reveal_round).timestamp() - self.wall()
-            late = left < self.miner_timeout_s
+            late = left < self.miner_timeout_s + PUBLISH_S
             sealed: dict[str, str] = {}
             scorable = scoring.can_tell_detectors(plan, unavailable)
             if scorable and not late and not net.stop.is_set():

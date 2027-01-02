@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from quantsnare import uplink as umod
-from quantsnare.openrouter import CreditExhausted, EndpointUnavailable
+from quantsnare.openrouter import CreditExhausted, EndpointUnavailable, NotConnected
 from quantsnare.plan import N_CONTROLS, N_PLANTS, N_TARGETS
 from quantsnare.protocol import Probe, ProbeSuite, Unavailable, Verdicts
 from quantsnare.scoring import MIN_CONTROLS, MIN_PLANTS
@@ -244,7 +244,9 @@ class Net:
                 self.paid_at.append(now())
                 await asyncio.sleep(call_s)
                 if self.down():
-                    raise EndpointUnavailable("transport error: ConnectError")
+                    if self.only_openrouter in (None, DEAD):
+                        raise NotConnected("transport error: ConnectError")
+                    raise EndpointUnavailable("HTTP 502")
             return await chat(slug, model, messages, **kw)
 
         env.router.chat = provider
@@ -329,6 +331,62 @@ def test_paid_calls_stop_once_the_outage_is_noticed(tmp_path, wallet):  # noqa: 
     assert len(net.paid_at) < 200 / 2  # of 200 calls
     assert 0 < out.cost_usd < 0.1  # what was sent is still counted
     assert "/responses" not in net.phase_at
+
+
+@pytest.mark.parametrize("only_openrouter", [None, DEAD], ids=["network", "openrouter"])
+@pytest.mark.parametrize("call_s", [0.02, 2])
+@pytest.mark.parametrize("lasts", [1, 2, 4])
+def test_a_short_drop_during_the_probes_costs_nobody_anything(tmp_path, wallet, lasts, call_s,  # noqa: F811
+                                                              only_openrouter):
+    """Calls that never connected are made again, once each, and paid once."""
+    calm = Net(tmp_path / "calm", wallet, call_s=call_s)
+    expected = calm.run()
+    for i, after in enumerate((0, 0.1, 0.3, 0.5)):
+        net = Net(tmp_path / str(i), wallet, "probes", after=after, lasts=lasts, call_s=call_s,
+                  only_openrouter=only_openrouter)
+        out = net.run()
+        assert out.status == "revealed" and out.unavailable == set()
+        assert out.scores == expected.scores and out.ema == expected.ema
+        assert out.cost_usd == pytest.approx(expected.cost_usd)
+        assert len(net.env.router.calls) == len(calm.env.router.calls) == 200
+        assert len(net.paid_at) > 200 or call_s > 1  # there was something to make again
+        assert max(net.paid_at) < 200 / 6 * call_s + after + lasts + 2
+
+
+def test_calls_that_never_connect_hold_no_money_and_end_on_time(tmp_path, wallet):  # noqa: F811
+    """Only the free check gets through: the time budget ends the phase, and nothing was spent."""
+    net = Net(tmp_path, wallet, "probes", call_s=0.02)
+    net.env.validator.uplink = Uplink(HOSTS, transport=httpx.MockTransport(
+        lambda _req: httpx.Response(200)))
+    run_probes, seen = net.env.validator._run_probes, {}
+
+    async def timed(*a, **kw):
+        start = now()
+        res = await run_probes(*a, **kw)
+        seen.update(took=now() - start, cost=res[1], refused=res[2])
+        return res
+
+    net.env.validator._run_probes = timed
+    out = net.run()
+    assert out.status == "failed" and len(out.unavailable) == 20
+    assert 240 <= seen["took"] <= 241 and seen["cost"] == 0 and seen["refused"] == set()
+    assert len(net.paid_at) <= 6 * 240  # six at a time, a second apart
+
+
+def test_a_call_that_may_have_been_sent_is_not_made_again(tmp_path, wallet):  # noqa: F811
+    net = Net(tmp_path, wallet, call_s=0.02)
+    chat, failed = net.env.router.chat, []
+
+    async def once(slug, model, messages, **kw):
+        res = await chat(slug, model, messages, **kw)
+        if not net.env.router.is_health(messages, kw["max_tokens"]) and len(failed) < 3:
+            failed.append(1)
+            raise EndpointUnavailable("transport error: ReadError")
+        return res
+
+    net.env.router.chat = once
+    assert net.run().status == "revealed"
+    assert len(net.paid_at) == 200
 
 
 def test_a_round_on_a_good_connection_is_scored(tmp_path, wallet):  # noqa: F811
@@ -580,7 +638,7 @@ def stalled(tmp_path, wallet, seconds, **kw):  # noqa: F811
     return net
 
 
-@pytest.mark.parametrize("seconds", [275, 400])
+@pytest.mark.parametrize("seconds", [275, 400])  # the reveal is about 290 s ahead
 def test_too_close_to_the_reveal_nobody_is_asked_to_seal(tmp_path, wallet, seconds):  # noqa: F811
     net = stalled(tmp_path, wallet, seconds)
     out = net.run()

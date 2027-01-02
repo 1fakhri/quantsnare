@@ -11,9 +11,10 @@ of other operators, POLL_S apart:
 MISSES misses in a row mean an outage.
 
 Nothing else may count as a sign: miners choose how they answer, and their prompts can make provider calls
-fail. These requests carry no key and nothing of a miner's, so miners can't choose their answers. They
-can't fake misses by flooding us either: their replies are cut at 10 s, and two misses by timeout need
-2 x CHECK_TIMEOUT_S + POLL_S = 15 s without one answer.
+fail. These requests carry no key and nothing of a miner's, so miners can't choose their answers. Nor can
+their replies flood us for long enough: they are cut at 10 s, and two misses by timeout need
+2 x CHECK_TIMEOUT_S + POLL_S = 15 s without one answer. Known gap: what we send. With over a hundred
+copies of one maximal suite, our own /responses uploads could fill a slow uplink that long.
 """
 
 from __future__ import annotations

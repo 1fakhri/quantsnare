@@ -60,6 +60,10 @@ class EndpointUnavailable(OpenRouterError):
     """5xx, timeout, or the pinned provider refused (no fallback allowed)."""
 
 
+class NotConnected(EndpointUnavailable):
+    """No connection to OpenRouter came about, so nothing of this call was sent or can be billed."""
+
+
 class PromptRejected(EndpointUnavailable):
     """The provider answered, and refused this request's content: says nothing about its health."""
 
@@ -229,6 +233,10 @@ async def chat(
                     resp, raw = await _send(
                         client, "POST", f"{BASE_URL}/chat/completions", json=body, headers=headers
                     )
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # After a 429 the first try did reach OpenRouter, so that is no NotConnected.
+                kind = EndpointUnavailable if retried else NotConnected
+                raise kind(f"no connection: {type(exc).__name__}") from exc
             except (TimeoutError, httpx.TimeoutException) as exc:
                 raise EndpointUnavailable("timeout") from exc
             except httpx.HTTPError as exc:

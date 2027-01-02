@@ -268,6 +268,38 @@ async def test_registry_parses_real_fixture(monkeypatch):
     assert by_slug["modal"].declared_quant == "unknown"
 
 
+@pytest.mark.parametrize("exc, never_sent", [
+    (httpx.ConnectError("no route"), True), (httpx.ConnectTimeout("slow"), True),
+    (httpx.ReadTimeout("slow"), False), (httpx.ReadError("reset"), False),
+    (httpx.WriteError("reset"), False), (httpx.WriteTimeout("slow"), False),
+    (httpx.PoolTimeout("busy"), False), (httpx.RemoteProtocolError("closed"), False),
+], ids=lambda x: type(x).__name__)
+async def test_only_a_failed_connection_counts_as_never_sent(monkeypatch, exc, never_sent):
+    def handler(_req):
+        raise exc
+
+    use(monkeypatch, handler)
+    with pytest.raises(EndpointUnavailable) as err:
+        await chat("c", MODEL, MSGS, max_tokens=8)
+    assert isinstance(err.value, orr.NotConnected) is never_sent
+
+
+async def test_a_call_that_was_answered_once_is_not_never_sent(monkeypatch):
+    """A 429 came back, then the retry could not connect: the call did reach OpenRouter."""
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        if len(seen) == 1:
+            return httpx.Response(429, headers={"retry-after": "0"}, json={})
+        raise httpx.ConnectError("no route")
+
+    use(monkeypatch, handler)
+    with pytest.raises(EndpointUnavailable) as err:
+        await chat("c", MODEL, MSGS, max_tokens=8)
+    assert not isinstance(err.value, orr.NotConnected)
+
+
 async def test_a_retry_sends_no_cookie_back(monkeypatch):
     seen = []
 
