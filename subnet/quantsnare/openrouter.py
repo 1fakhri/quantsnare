@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 
 import httpx
 
@@ -53,7 +54,10 @@ class CreditExhausted(OpenRouterError):
 
 
 class RateLimited(OpenRouterError):
-    """HTTP 429 that persisted after one retry."""
+    """HTTP 429, after one retry unless the caller asked for none. Never billed. `retry_after`: the seconds
+    the reply asked for, if it did."""
+
+    retry_after: float | None = None
 
 
 class EndpointUnavailable(OpenRouterError):
@@ -84,6 +88,15 @@ def _error_of(raw: bytes) -> object:
     except (ValueError, RecursionError):
         return None
     return data.get("error") if isinstance(data, dict) else None
+
+
+def _retry_after(resp: httpx.Response) -> float | None:
+    """Retry-After in seconds; None when absent, a date, or nonsense."""
+    try:
+        seconds = float(resp.headers["Retry-After"])
+    except (KeyError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def _headers(api_key: str) -> dict[str, str]:
@@ -221,8 +234,10 @@ async def chat(
     extra: dict | None = None,
     api_key: str,
     prices: tuple[float, float] | None = None,
+    retry: bool = True,
 ) -> ChatResult:
-    """One pinned chat completion. Raises CreditExhausted, RateLimited or EndpointUnavailable."""
+    """One pinned chat completion. Raises CreditExhausted, RateLimited or EndpointUnavailable. A 429 is
+    tried once more after Retry-After (at most MAX_RETRY_AFTER_S), or not at all with `retry` False."""
     body = _build_body(provider_slug, model, messages, max_tokens, temperature, top_p, extra)
     headers = _headers(api_key)
     retried = False
@@ -260,14 +275,13 @@ async def chat(
             if code == 402:
                 raise CreditExhausted("OpenRouter credit exhausted (402)")
             if code == 429:
-                if retried:
-                    raise RateLimited("rate limited (429) after one retry")
+                delay = _retry_after(resp)
+                if retried or not retry:
+                    limited = RateLimited("rate limited (429)" + " after one retry" * retried)
+                    limited.retry_after = delay
+                    raise limited
                 retried = True
-                try:
-                    delay = float(resp.headers.get("Retry-After", "1"))
-                except ValueError:
-                    delay = 1.0
-                await asyncio.sleep(min(max(delay, 0.0), MAX_RETRY_AFTER_S))
+                await asyncio.sleep(min(1.0 if delay is None else delay, MAX_RETRY_AFTER_S))
                 continue
             if code != 200:
                 text = raw[:1200].decode("utf-8", "replace")[:300]

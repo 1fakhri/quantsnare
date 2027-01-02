@@ -106,6 +106,9 @@ class FakeRouter:
         self.health_inflight = self.health_max_inflight = 0
         # canaries are kept apart too. They fail with `fail_slugs` and `dead`, never for a prompt.
         self.canary_calls: list[dict] = []
+        # and so are the checks of the plants' second providers: {slug, model, max_tokens}
+        self.second_calls: list[dict] = []
+        self.second_fails = lambda slug, model, max_tokens: False
         self.canary_cost = 0.0
 
     async def fetch_registry(self, model):
@@ -116,7 +119,7 @@ class FakeRouter:
     def is_health(messages, max_tokens) -> bool:
         probe = getattr(vmod, "HEALTH_MESSAGES", None)
         return probe is not None and [dict(m) for m in messages] == [dict(m) for m in probe] \
-            and max_tokens == vmod.HEALTH_MAX_TOKENS
+            and max_tokens in (vmod.HEALTH_MAX_TOKENS, vmod.PROBE_CHECK_MAX_TOKENS)
 
     @staticmethod
     def is_canary(messages, max_tokens) -> bool:
@@ -126,6 +129,11 @@ class FakeRouter:
                 and vmod.CANARY_TEXT.format(int(text[-6:])).endswith(text))
 
     async def _health(self, slug, model, messages, max_tokens, temperature, top_p, extra):
+        if model != vmod.MODEL or max_tokens != vmod.HEALTH_MAX_TOKENS:
+            self.second_calls.append({"slug": slug, "model": model, "max_tokens": max_tokens})
+            if slug in self.dead or self.second_fails(slug, model, max_tokens):
+                raise EndpointUnavailable("refused")
+            return ChatResult(text="Hi", tokens=["Hi"], logprobs=[[("Hi", -0.1)]], cost_usd=0.0)
         self.events.append(("health", slug))
         self.health_calls.append({"slug": slug, "model": model, "messages": messages,
                                   "max_tokens": max_tokens, "temperature": temperature,
@@ -151,7 +159,7 @@ class FakeRouter:
             self.health_inflight -= 1
 
     async def chat(self, slug, model, messages, *, max_tokens, temperature=0, top_p=None,
-                   extra=None, api_key, prices=None):
+                   extra=None, api_key, prices=None, retry=True):
         assert api_key == "sk-or-test"
         if self.is_health(messages, max_tokens):
             return await self._health(slug, model, messages, max_tokens, temperature, top_p,
@@ -2182,3 +2190,75 @@ async def test_weights_held_by_the_rate_limit_follow_soon(tmp_path, wallet):
     assert await v.keep_alive(2500) and env.chain.weights == [out.weights]
     env.chain.head += 2499
     assert not await v.keep_alive(2500)  # then the usual interval again
+
+
+# ---- the providers that plants call besides their base -----------------------------------------------
+
+class TwoFaced:
+    """Sends part of its calls to one of two fp4 providers, like a real dilution."""
+    name, withheld = "two_faced", True
+
+    def sample_params(self, rng):
+        return {"fp4_slug": rng.choice(["deepinfra/fp4", "delisted/fp4"])}
+
+    async def call(self, chat_fn, provider_slug, model, messages, max_tokens, params, rng):
+        slug = params["fp4_slug"] if rng.random() < 0.5 else provider_slug
+        return await chat_fn(slug, model, messages, max_tokens=max_tokens)
+
+
+SIBLING = ("alibaba", "qwen/qwen3.8-flash")
+
+
+async def plants_of_rounds(tmp_path, wallet, n=12, **router):
+    """The plants of n rounds, and the last environment."""
+    found = []
+    for seed in range(n):
+        env = Env(tmp_path / str(seed), wallet, [FakeMiner(hk(1), "oracle")], seed=seed)
+        env.validator.families = [*env.validator.families, TwoFaced()]
+        for k, v in router.items():
+            setattr(env.router, k, v)
+        out = await env.validator.run_round()
+        assert out.status == "revealed"
+        found += [e for e in env.validator.plan.endpoints if e.role == "plant"]
+    return found, env
+
+
+async def test_second_providers_are_checked_before_the_plan(tmp_path, wallet):
+    found, env = await plants_of_rounds(tmp_path, wallet)
+    assert {(c["slug"], c["model"], c["max_tokens"]) for c in env.router.second_calls} == {
+        (*SIBLING, 1), (*SIBLING, 16), ("deepinfra/fp4", vmod.MODEL, 16)}
+    assert len(env.router.second_calls) == 3
+    # not in the registry: never asked, never used
+    assert {e.params["fp4_slug"] for e in found if e.family == "two_faced"} == {"deepinfra/fp4"}
+    assert any(e.family.startswith("sibling") for e in found)
+    assert all(c["slug"] != "delisted/fp4" for c in env.router.calls + env.router.canary_calls)
+
+
+@pytest.mark.parametrize("refused", [1, 16])
+async def test_a_second_provider_that_refuses_a_call_shape_is_not_used(tmp_path, wallet, refused, caplog):
+    found, _env = await plants_of_rounds(
+        tmp_path, wallet, second_fails=lambda slug, model, n: (slug, model) == SIBLING and n == refused)
+    assert not any(e.family.startswith("sibling") for e in found)
+    assert any(e.family == "two_faced" for e in found)
+    assert "no plant may use alibaba for qwen/qwen3.8-flash" in caplog.text
+
+
+async def test_a_second_provider_that_failed_the_health_check_is_not_used(tmp_path, wallet):
+    found, env = await plants_of_rounds(tmp_path, wallet, dead={"deepinfra/fp4"})
+    assert not any(e.family == "two_faced" for e in found)
+    assert all(c["slug"] != "deepinfra/fp4" for c in env.router.second_calls)  # no second try
+
+
+async def test_second_provider_checks_are_paid_and_counted(tmp_path, wallet):
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
+    chat = env.router.chat
+
+    async def dear(slug, model, messages, **kw):
+        res = await chat(slug, model, messages, **kw)
+        if model != vmod.MODEL and env.router.is_health(messages, kw["max_tokens"]):
+            res.cost_usd = 0.001
+        return res
+
+    env.router.chat = dear
+    out = await env.validator.run_round()
+    assert out.cost_usd == pytest.approx(0.002 + 0.0001 * len(env.router.calls))

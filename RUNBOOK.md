@@ -375,6 +375,11 @@ comes after the usual interval.
   too (`too_few_scorable`). Only the validator's own canary calls decide which endpoints are available: up to 5
   one-token calls per endpoint, spread over the probes, about $0.001 a round and never more than $0.008.
   Miners' calls have no say, and each probe set has its own share of the provider calls.
+- A provider's 429 is waited out (the call goes back in its queue for 10 s or more) and counts as no failure.
+- The other providers that plants call (fp4 endpoints, the sibling model) are checked before the plan. The log
+  says `no plant may use <slug> for <model> this round` when one fails, and other mutations are drawn.
+- `provider calls per set: ...` in the log gives each set's mean and worst call time and its probes cut short. With
+  three sets, an honest one keeps all its calls up to a mean of about 3 s even if the others hang.
 - The live test above also shows which of the checked hosts answer.
 
 ### `testnet_deploy.py` and mainnet, and the memory limit

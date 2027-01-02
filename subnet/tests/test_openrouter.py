@@ -312,3 +312,15 @@ async def test_a_retry_sends_no_cookie_back(monkeypatch):
     use(monkeypatch, handler)
     await chat("c", MODEL, MSGS, max_tokens=8)
     assert seen == [None, None]
+
+
+@pytest.mark.parametrize("header, seconds", [
+    ("7", 7), ("0", 0), ("2.5", 2.5), (None, None), ("Fri, 31 Dec 1999 23:59:59 GMT", None),
+    ("-1", None), ("nan", None), ("inf", None)])
+async def test_without_a_retry_a_429_is_raised_at_once_with_its_wait(monkeypatch, header, seconds):
+    calls = []
+    use(monkeypatch, lambda r: calls.append(1) or httpx.Response(
+        429, headers={"Retry-After": header} if header else {}))
+    with pytest.raises(RateLimited) as err:
+        await chat("c", MODEL, MSGS, max_tokens=8, retry=False)
+    assert len(calls) == 1 and err.value.retry_after == seconds

@@ -8,6 +8,8 @@ One round, in order:
                   round). A dead reference hands over to the next fp16/bf16 endpoint; with none,
                   the round fails before the commit (ReferenceUnavailable) and spends nothing
                   more. Health spend is in cost_usd and starts the round's held total.
+                  The other providers that mutations call get the same check, plus one of a probe's length:
+                  no plant uses one that fails it.
   2. plan         20 anonymised endpoints: targets, controls, planted mutations
   3. commit       sha256 of the canonical plan on chain, before any provider is called
   4. probes       POST /probes to every miner (parallel, 10 s, <= 64 KB reply)
@@ -67,8 +69,8 @@ the probe rotation stay as they were.
 
 Too few plants or controls available (scoring.MIN_PLANTS, MIN_CONTROLS): "all clean" or "all flagged" would be
 a winning answer, so the round is "failed" as well (too_few_scorable). Miners could want that, to freeze the
-scores, so they have no say in it: our own canary calls alone decide which endpoints are available, and every
-probe set has its own share of the provider calls (_run_probes). A miner whose probes fail at an available
+scores, so they have no say in it: our own canary calls alone decide which endpoints are available, a rate limit
+is waited out, and every probe set has its own share of the provider calls (_run_probes). A miner whose probes fail at an available
 endpoint is scored there like anyone else.
 
 Beacon lost during a round: the signature is asked for again for up to BEACON_WAIT_S. Without it no
@@ -108,6 +110,7 @@ from . import auth, scoring
 from .axon_policy import AxonPolicy
 from .beacon import Beacon, BeaconUnreachable, Signature
 from .config import Settings
+from .mutations import second_providers
 from .openrouter import (
     CreditExhausted,
     EndpointUnavailable,
@@ -115,7 +118,16 @@ from .openrouter import (
     OpenRouterError,
     RateLimited,
 )
-from .plan import MODEL, N_CONTROLS, N_PLANTS, N_TARGETS, RoundPlan, make_plan, plan_hash
+from .plan import (
+    CLEAN_QUANTS,
+    MODEL,
+    N_CONTROLS,
+    N_PLANTS,
+    N_TARGETS,
+    RoundPlan,
+    make_plan,
+    plan_hash,
+)
 from .protocol import (
     EndpointResponses,
     ProbeResult,
@@ -166,6 +178,7 @@ WEIGHTS_ATTEMPTS = 3
 STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5  # of an endpoint's canaries
 KEEPALIVE_POLL_S = 12.0
+RATE_LIMIT_WAIT_S = 10.0  # a call answered 429 goes back in its set's queue for at least this long
 FAIL_PACE_S = 1.0  # a failed probe call keeps its slot this long: a short 5xx burst can't burn a whole set
 CONNECT_RETRY_S = 1.0  # between tries of a provider call that could not connect
 STOP_POLL_S = 0.5  # how soon the provider phase notices that it must stop (uplink.py)
@@ -183,12 +196,20 @@ TOO_FEW_SCORABLE = "too_few_scorable"
 # Pre-round provider health check: the same request for every endpoint, before any plan exists.
 HEALTH_MESSAGES: tuple[dict[str, str], ...] = ({"role": "user", "content": "Hi"},)
 HEALTH_MAX_TOKENS = 1
+PROBE_CHECK_MAX_TOKENS = 16  # as the reference miner's shortest probes: some providers refuse one token, or more
 HEALTH_CONCURRENCY = 8
 # Declared quantizations that may stand in for a reference that failed its health check.
 REFERENCE_STAND_IN_QUANTS = ("fp16", "bf16")
 
 Opener = Callable[[str, Signature], Awaitable[bytes]]
 ProbeKey = tuple[str, int]  # (canonical {messages, max_tokens}, occurrence within the suite)
+
+
+@dataclass(frozen=True)
+class Later:
+    """The provider answered 429: make the call again in `seconds`."""
+
+    seconds: float
 
 
 class MinerError(Exception):
@@ -639,39 +660,14 @@ class Validator:
         messages = [dict(m) for m in HEALTH_MESSAGES]
         w = worst_case_usd(messages, HEALTH_MAX_TOKENS, p_in, p_out)
         cap = self.settings.round_spend_cap_usd
-        canaries = canary_budget_usd(p_in, p_out, max_family_overhead(self.families))
-        if w * len(registry) + canaries > cap:
-            raise ValueError(f"health check of {len(registry)} endpoints and the canaries would reserve "
-                             f"${w * len(registry) + canaries:.6f}, above the ${cap:.4f} round cap")
-        prices = {p.slug: (p.price_in, p.price_out) for p in registry}
-        key = self.settings.openrouter_api_key or ""
-        timeout = self.settings.health_timeout_s
-        sem = asyncio.Semaphore(HEALTH_CONCURRENCY)
-
-        async def check(p: ProviderInfo) -> tuple[float, str | None]:
-            """(settled cost, failure reason or None)."""
-            async with sem:
-                try:
-                    async with asyncio.timeout(timeout):
-                        res = await self.router.chat(
-                            p.slug, self.model, [dict(m) for m in messages],
-                            max_tokens=HEALTH_MAX_TOKENS, temperature=0, api_key=key,
-                            prices=prices.get(p.slug))
-                except CreditExhausted:
-                    raise
-                except Exception as exc:  # timeouts, transport and provider errors
-                    return (w if _sent(exc) else 0.0), brief(exc)
-            if res.cost_usd > w:
-                log.warning("health call to %s cost $%.6f, above its $%.6f reservation", p.slug,
-                            res.cost_usd, w)
-            if res.status != "ok" or not (res.text or res.tokens):
-                return res.cost_usd, "malformed reply (no content)"
-            return res.cost_usd, None
-
-        outcomes = await asyncio.gather(*(check(p) for p in registry), return_exceptions=True)
-        for o in outcomes:
-            if isinstance(o, BaseException):
-                raise o  # CreditExhausted (everything else is caught per endpoint)
+        later = (canary_budget_usd(p_in, p_out, max_family_overhead(self.families))
+                 + len(self._second_providers(registry))
+                 * (w + worst_case_usd(messages, PROBE_CHECK_MAX_TOKENS, p_in, p_out)))
+        if w * len(registry) + later > cap:
+            raise ValueError(f"health checks of {len(registry)} endpoints and the canaries would reserve "
+                             f"${w * len(registry) + later:.6f}, above the ${cap:.4f} round cap")
+        outcomes = await self._health_calls(
+            [(p.slug, self.model, HEALTH_MAX_TOKENS) for p in registry], registry)
         dropped: set[str] = set()
         cost = 0.0
         for p, (c, why) in zip(registry, outcomes, strict=True):
@@ -680,6 +676,65 @@ class Validator:
                 dropped.add(p.slug)
                 log.warning("health check: %s left out of this round (%s)", p.slug, why)
         return dropped, cost
+
+    def _second_providers(self, registry: list[ProviderInfo]) -> set[tuple[str, str]]:
+        """Every (slug, model) a plant of this registry may call besides its base."""
+        bases = [p.slug for p in registry if p.is_reference or p.declared_quant in CLEAN_QUANTS]
+        return second_providers(self.families, bases, self.model)
+
+    async def _check_second_providers(self, registry: list[ProviderInfo], dropped: set[str],
+                                      ) -> tuple[set[tuple[str, str]], float]:
+        """(the second providers that plants may use this round, spend in USD). One must pass two calls: one
+        token, as the canaries and the health check ask, and PROBE_CHECK_MAX_TOKENS, as probes do. For the
+        audited model it must also be in the registry and have passed the health check, which was the
+        first of the two. Like the health check, this runs before the plan and is the same for every round."""
+        listed = {p.slug for p in registry}
+        seconds = sorted(s for s in self._second_providers(registry)
+                         if s[1] != self.model or (s[0] in listed and s[0] not in dropped))
+        asks = [(slug, model, n) for slug, model in seconds
+                for n in (HEALTH_MAX_TOKENS, PROBE_CHECK_MAX_TOKENS)
+                if not (model == self.model and n == HEALTH_MAX_TOKENS)]
+        outcomes = await self._health_calls(asks, registry)
+        failed = {ask[:2]: why for ask, (_c, why) in zip(asks, outcomes, strict=True) if why is not None}
+        for (slug, model), why in failed.items():
+            log.warning("health check: no plant may use %s for %s this round (%s)", slug, model, why)
+        return set(seconds) - failed.keys(), sum(c for c, _why in outcomes)
+
+    async def _health_calls(self, asks: list[tuple[str, str, int]], registry: list[ProviderInfo],
+                            ) -> list[tuple[float, str | None]]:
+        """(settled cost, failure reason or None) for each (slug, model, max_tokens)."""
+        p_in, p_out = uniform_prices(registry, self.settings.fallback_price_per_1k_usd / 1000)
+        messages = [dict(m) for m in HEALTH_MESSAGES]
+        prices = {p.slug: (p.price_in, p.price_out) for p in registry}
+        key = self.settings.openrouter_api_key or ""
+        timeout = self.settings.health_timeout_s
+        sem = asyncio.Semaphore(HEALTH_CONCURRENCY)
+
+        async def check(slug: str, model: str, max_tokens: int) -> tuple[float, str | None]:
+            w = worst_case_usd(messages, max_tokens, p_in, p_out)
+            async with sem:
+                try:
+                    async with asyncio.timeout(timeout):
+                        res = await self.router.chat(
+                            slug, model, [dict(m) for m in messages],
+                            max_tokens=max_tokens, temperature=0, api_key=key,
+                            prices=prices.get(slug) if model == self.model else None)
+                except CreditExhausted:
+                    raise
+                except Exception as exc:  # timeouts, transport and provider errors
+                    return (w if _sent(exc) else 0.0), brief(exc)
+            if res.cost_usd > w:
+                log.warning("health call to %s cost $%.6f, above its $%.6f reservation", slug,
+                            res.cost_usd, w)
+            if res.status != "ok" or not (res.text or res.tokens):
+                return res.cost_usd, "malformed reply (no content)"
+            return res.cost_usd, None
+
+        outcomes = await asyncio.gather(*(check(*ask) for ask in asks), return_exceptions=True)
+        for o in outcomes:
+            if isinstance(o, BaseException):
+                raise o  # CreditExhausted (everything else is caught per endpoint)
+        return outcomes
 
     def _pick_sets(self, members: dict[tuple, list[str]], round_id: int, *,
                    registered: set[str]) -> set[tuple]:
@@ -731,9 +786,16 @@ class Validator:
         canaries failed (canaries_decide); one without any finished canary was never seen to work, and is
         out too. They run with the same provider, family and params as the probes of that label: a plant
         whose sibling model or second provider is down gives miners nothing, whatever its base does. Wave k
-        starts once k/CANARIES of the miners' calls, or of the time budget, is used up, so canaries
+        starts once k/CANARIES of the calls of the slowest set, or of the time budget, is used up, so canaries
         see the conditions the probes see. Their results stay here: nothing about them is sent or published
         but the unavailable labels, at the reveal. They have slots, a timeout and a reservation of their own.
+
+        Rate limits: a 429 is no answer yet, neither a failure nor a vote, since miners add to the load. The
+        call gives up its slot and goes back to the end of its queue, for RATE_LIMIT_WAIT_S or the reply's
+        Retry-After if that is longer, on the same reservation (a 429 is not billed). When there is no time
+        left for that, or the endpoint is out already, it stays Unavailable. A provider that answers 429 for
+        the whole phase has no finished canary, so it is out for everybody; the other endpoints lose nothing
+        by it. A limit that is reported as a 5xx still counts as a failure.
 
         Fair shares: PROBE_SLOTS are divided equally among the sets that still have calls to make. Slow
         calls fill only their own set's slots; a set that is done leaves its slots to the others.
@@ -828,7 +890,7 @@ class Validator:
         stopped = lambda: stop is not None and stop.is_set()
 
         async def call(ep, messages: list[dict], max_tokens: int, payer: int, w: float,
-                       timeout: float | None = None) -> ProbeResult | Unavailable:
+                       timeout: float | None = None) -> ProbeResult | Unavailable | Later:
             """One call to an endpoint, as its role demands, paid from held[payer], where `w` is reserved."""
             nonlocal cost
             # open: this call's share of the reservation is unsettled; waiting: to connect again
@@ -844,7 +906,8 @@ class Validator:
                                 res = await self.router.chat(
                                     slug, model, messages, max_tokens=max_tokens,
                                     temperature=temperature, top_p=top_p, extra=extra, api_key=key,
-                                    prices=prices.get(slug) if model == plan.model else None)
+                                    prices=prices.get(slug) if model == plan.model else None,
+                                    retry=False)
                             break
                         except NotConnected:
                             state["waiting"] = True
@@ -853,6 +916,9 @@ class Validator:
                             if stopped():
                                 raise
                             state["waiting"] = False
+                except RateLimited:
+                    state["open"] = False  # not billed, and the share stays reserved for the next try
+                    raise
                 except BaseException as exc:
                     if state["open"] and not state["waiting"] and _sent(exc):
                         state["open"] = False  # may be billed: keep the reservation
@@ -884,7 +950,9 @@ class Validator:
                 # logprob) fails here, for this call, and not at every miner.
                 sent = ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
                 return ProbeResult.model_validate_json(sent.model_dump_json())
-            except (EndpointUnavailable, RateLimited) as exc:
+            except RateLimited as exc:
+                return Later(max(RATE_LIMIT_WAIT_S, exc.retry_after or 0.0))
+            except EndpointUnavailable as exc:
                 log.info("%s unavailable for one call (%s)", ep.label, type(exc).__name__)
                 return Unavailable()
             except CreditExhausted:
@@ -897,7 +965,7 @@ class Validator:
                     state["open"] = False
                     settle(payer, -w)
 
-        async def probe(ep, pk: ProbeKey) -> ProbeResult | Unavailable:
+        async def probe(ep, pk: ProbeKey, seconds: list[float]) -> ProbeResult | Unavailable | Later:
             began = loop.time()
             try:
                 payer = admit(pk)
@@ -908,15 +976,18 @@ class Validator:
                 refused.add((ep.label, pk))  # the asking sets' own budgets; never sent
                 return Unavailable()
             result = await call(ep, *unique[pk], payer, per_call[pk])
+            seconds.append(loop.time() - began)
             if isinstance(result, Unavailable):
                 await asyncio.sleep(max(0.0, began + self.fail_pace_s - loop.time()))
             return result
 
-        async def canary(ep) -> bool:
+        async def canary(ep) -> bool | Later:
             number = self.rng.randrange(10**6)
             result = await call(ep, [{"role": "user", "content": CANARY_TEXT.format(number)}],
                                 CANARY_MAX_TOKENS, own, canary_w[ep.label], CANARY_TIMEOUT_S)
-            return isinstance(result, ProbeResult)
+            if isinstance(result, Later):
+                return result
+            return isinstance(result, ProbeResult) and bool(result.text or result.tokens)
 
         queues = [deque((ep, pk) for pk in dict.fromkeys(pks) for ep in plan.endpoints)
                   for pks in sets]
@@ -927,14 +998,28 @@ class Validator:
         waves = deque((wave, ep) for wave in range(CANARIES) for ep in plan.endpoints) if total else deque()
         answers: dict[str, list[bool]] = {ep.label: [] for ep in plan.endpoints}
         started: set[Call] = set()
-        finished = 0
-        running: dict[asyncio.Task, tuple[int, Any]] = {}  # task -> (set, call) or (own, label)
+        final: set[Call] = set()
+        sizes = [len(q) for q in queues]
+        seconds: list[list[float]] = [[] for _ in sets]  # how long each call took, for the log
+        later: list[tuple[float, int, Any, ProbeKey | None]] = []  # (not before, set or own, endpoint, probe)
+        running: dict[asyncio.Task, tuple[int, Any, ProbeKey | None]] = {}  # the same without the time
 
         def launch() -> None:
             """Fill every free slot that has a call for it."""
-            busy = [0] * (own + 1)
-            for lane, _what in running.values():
+            busy, waiting = [0] * (own + 1), [0] * (own + 1)
+            for lane, _ep, _pk in running.values():
                 busy[lane] += 1
+            for item in list(later):
+                ready, lane, ep, pk = item
+                if ready > loop.time():
+                    waiting[lane] += 1
+                    continue
+                later.remove(item)
+                if lane == own:
+                    waves.appendleft((0, ep))
+                else:
+                    started.discard((ep.label, pk))
+                    queues[lane].append((ep, pk))
             for q in queues:
                 while q and (q[0][0].label, q[0][1]) in started:
                     q.popleft()
@@ -946,38 +1031,55 @@ class Validator:
                     if (ep.label, pk) in started:
                         continue
                     started.add((ep.label, pk))
-                    running[asyncio.create_task(probe(ep, pk))] = (i, (ep.label, pk))
+                    running[asyncio.create_task(probe(ep, pk, seconds[i]))] = (i, ep, pk)
                     busy[i] += 1
-            used = 1.0 if not active else max(finished / total, 1 - (end - loop.time()) / self.probe_budget_s)
+            left = [(len(queues[i]) + busy[i] + waiting[i]) / sizes[i] for i in range(own) if sizes[i]]
+            slowest = 1 - max(left, default=0.0)
+            used = max(slowest, 1 - (end - loop.time()) / self.probe_budget_s)
             while waves and busy[own] < CANARY_SLOTS:
                 wave, ep = waves[0]
                 if canaries_decide(answers[ep.label]) is not None:
                     settle(own, -canary_w[ep.label])  # not needed any more
                 elif wave / CANARIES <= used:
-                    running[asyncio.create_task(canary(ep))] = (own, ep.label)
+                    running[asyncio.create_task(canary(ep))] = (own, ep, None)
                     busy[own] += 1
                 else:
                     break
                 waves.popleft()
 
+        def settle_result(lane: int, ep, pk: ProbeKey | None, result) -> None:
+            if isinstance(result, Later):
+                if result.seconds < end - loop.time() and canaries_decide(answers[ep.label]) is not False:
+                    later.append((loop.time() + result.seconds, lane, ep, pk))
+                elif pk is None:  # no time left, or no use: it won't be made, so its share is free
+                    settle(own, -canary_w[ep.label])
+                else:
+                    settle(payer_of[pk], -per_call[pk])
+            elif pk is None:
+                answers[ep.label].append(result)
+            else:
+                results[(ep.label, pk)] = result
+                final.add((ep.label, pk))
+
         try:
             while (remaining := end - loop.time()) > 0 and not stopped():
                 launch()
                 if not running:
-                    break
+                    if not later:
+                        break
+                    soonest = min(ready for ready, *_ in later) - loop.time()
+                    await asyncio.sleep(min(max(soonest, 0.0), remaining, STOP_POLL_S))
+                    continue
                 done, _ = await asyncio.wait(running, timeout=min(remaining, STOP_POLL_S),
                                              return_when=asyncio.FIRST_COMPLETED)
                 failed: BaseException | None = None
                 for t in done:  # retrieve every outcome, so no exception goes unobserved
-                    lane, what = running.pop(t)
+                    what = running.pop(t)
                     exc = t.exception()
                     if exc is not None:
                         failed = failed or exc
-                    elif lane == own:
-                        answers[what].append(t.result())
                     else:
-                        results[what] = t.result()
-                        finished += 1
+                        settle_result(*what, t.result())
                 if failed is not None:
                     raise failed
         finally:
@@ -985,10 +1087,19 @@ class Validator:
                 t.cancel()
             if running:  # let cancelled calls run their spend accounting (kept reservations)
                 await asyncio.wait(running, timeout=5.0)
-        if finished < total:
+        if len(final) < total:
             log.warning("probes cut short (%s): %d calls not made or not finished",
-                        "no connection" if stopped() else f"{self.probe_budget_s:.0f} s budget",
-                        total - finished)
+                        "stopped" if stopped() else f"{self.probe_budget_s:.0f} s budget",
+                        total - len(final))
+
+        def cut_short(pks: list[ProbeKey]) -> int:
+            return sum(any((ep.label, pk) not in final for ep in plan.endpoints) for pk in set(pks))
+
+        # Per set by number only: no prompts, labels or miners.
+        log.info("round %d, provider calls per set: %s", plan.round_id, "; ".join(
+            f"set {i + 1}: {len(s)} calls, mean {sum(s) / len(s) if s else 0:.1f} s, worst "
+            f"{max(s, default=0):.1f} s, {cut_short(sets[i])} probes cut short"
+            for i, s in enumerate(seconds)))
         unavailable = {label for label, seen in answers.items() if total
                        and (not seen or seen.count(False) >= UNAVAILABLE_SHARE * len(seen))}
         if refused:
@@ -1025,6 +1136,8 @@ class Validator:
         self.state.save()
         try:
             dropped, health_cost = await self._health_check(registry)
+            alive, second_cost = await self._check_second_providers(registry, dropped)
+            health_cost += second_cost
         except CreditExhausted:
             log.error("round %d: OpenRouter credit exhausted in the health check; pausing (no "
                       "new rounds)", round_id)
@@ -1050,7 +1163,7 @@ class Validator:
             # published with the reveal only (store.reveal_round), like the rest of health
             health["reference"] = reference
         plan = make_plan(round_id, pool, self.rng, self.families, model=self.model,
-                         excluded=self.settings.excluded_clean_slugs)
+                         excluded=self.settings.excluded_clean_slugs, alive=alive)
         self.plan = plan
         digest = plan_hash(plan)
         block = await self.chain.commit_plan_hash(netuid, digest)

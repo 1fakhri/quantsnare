@@ -28,6 +28,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StrictInt, StrictStr
 
+from quantsnare.mutations import PARAM_DRAWS, second_provider
 from quantsnare.types import MutationFamily, ProviderInfo
 
 MODEL = "qwen/qwen3.8-27b"
@@ -66,6 +67,7 @@ def make_plan(
     model: str = MODEL,
     nonce_hex: str | None = None,
     excluded: Collection[str] = frozenset(),
+    alive: Collection[tuple[str, str]] | None = None,
 ) -> RoundPlan:
     """Draw a plan. Use random.SystemRandom in production, a seeded Random in tests.
 
@@ -75,7 +77,13 @@ def make_plan(
     endpoint, excluded ones included. `excluded` (the owner's QS_EXCLUDED_CLEAN_PROVIDERS)
     removes an endpoint from both scored pools at once, so its name still says nothing about its
     role. ValueError if no non-reference endpoint is reference-grade and allowed, or if the
-    reference itself is excluded."""
+    reference itself is excluded.
+
+    `alive`: the (slug, model) second providers that work this round (None: all). A plant that also calls
+    a dead one would lose some answers, which miners can see, and only plants do. So its params are
+    drawn again; a family without a living second provider gives way to another one. The base is drawn
+    first and kept, so how often a provider is a plant doesn't depend on this. ValueError if no family
+    is left."""
     refs = [p for p in registry if p.is_reference]
     others = [p for p in registry if not p.is_reference]
     if len(refs) != 1 or not others:
@@ -95,12 +103,20 @@ def make_plan(
     ref = refs[0]
     plant_bases = [ref, *clean]  # the scored roles share one pool: identity reveals no label
 
-    def ep(p: ProviderInfo, role: str, fam: MutationFamily | None = None) -> Endpoint:
+    def ep(p: ProviderInfo, role: str, fam: MutationFamily | None = None,
+           params: dict[str, int | str] | None = None) -> Endpoint:
         return Endpoint(
             label="", provider_slug=p.slug, declared_quant=p.declared_quant, role=role,
-            family=fam.name if fam else None,
-            params=fam.sample_params(rng) if fam else None,
+            family=fam.name if fam else None, params=params,
         )
+
+    def params_for(fam: MutationFamily, slug: str) -> dict[str, int | str] | None:
+        for _ in range(PARAM_DRAWS):
+            params = fam.sample_params(rng)
+            other = second_provider(fam, slug, params, model)
+            if alive is None or other is None or other in alive:
+                return params
+        return None
 
     eps = [ep(ref, "control")]
     eps += [ep(rng.choice(clean), "control") for _ in range(N_CONTROLS - 1)]
@@ -110,10 +126,17 @@ def make_plan(
     for i in range(N_PLANTS):
         p = rng.choice(plant_bases)
         fam = rng.choice(families)
-        if withheld and i == N_PLANTS - 1 and not used_withheld:
-            fam = rng.choice(withheld)  # guarantee: at least one withheld plant per round
+        owed = withheld if i == N_PLANTS - 1 and not used_withheld else []
+        if owed:
+            fam = rng.choice(owed)  # guarantee: at least one withheld plant per round, if one works
+        left = [f for f in families if f is not fam]
+        while (params := params_for(fam, p.slug)) is None:
+            if not left:
+                raise ValueError("no mutation family has a working second provider")
+            fam = rng.choice([f for f in left if f in owed] or left)
+            left.remove(fam)
         used_withheld = used_withheld or fam in withheld
-        eps.append(ep(p, "plant", fam))
+        eps.append(ep(p, "plant", fam, params))
     rng.shuffle(eps)
     for i, e in enumerate(eps, 1):
         e.label = f"ep-{i:02d}"

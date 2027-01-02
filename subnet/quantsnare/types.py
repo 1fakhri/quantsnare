@@ -40,6 +40,9 @@ ChatFn = Callable[..., Awaitable[ChatResult]]
 
 
 class MutationFamily(Protocol):
+    """A family that also calls another provider says which (mutations.second_provider): with a method
+    `second_provider(provider_slug) -> (slug, model)`, or a param named `*_slug` (same model)."""
+
     name: str
     withheld: bool  # False for the documented families
 

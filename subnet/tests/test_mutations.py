@@ -147,3 +147,25 @@ def test_withheld_other_import_error_propagates(tmp_path, monkeypatch):
     with pytest.raises(ImportError):
         load_families(include_withheld=True)
     sys.modules.pop("quantsnare_bad", None)
+
+
+def test_second_providers_of_the_documented_families():
+    fams = {f.name: f for f in load_families(include_withheld=False)}
+    other = (SIBLING_FALLBACK_SLUG, SIBLING_MODEL)
+    for name, fam in fams.items():
+        params = fam.sample_params(random.Random(1))
+        found = mutations.second_provider(fam, "cerebras", params, MODEL)
+        assert found == (other if name.startswith("sibling") else None), name
+        rec = run(fam, params, seed=3)  # it is the one the family really calls
+        assert {(c["slug"], c["model"]) for c in rec.calls} <= {("cerebras", MODEL), found}
+    assert mutations.second_providers(fams.values(), ["cerebras", "alibaba/us-east-1"], MODEL) == {
+        other, ("alibaba/us-east-1", SIBLING_MODEL)}
+
+
+def test_a_slug_param_names_a_second_provider():
+    class Fam:
+        def sample_params(self, rng):
+            return {"n": 1, "fp4_slug": rng.choice(["a/fp4", "b/fp4"])}
+
+    assert mutations.second_provider(Fam(), "x", {"fp4_slug": "a/fp4"}, "m") == ("a/fp4", "m")
+    assert mutations.second_providers([Fam()], ["x"], "m") == {("a/fp4", "m"), ("b/fp4", "m")}

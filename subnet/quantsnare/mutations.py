@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import random
+from collections.abc import Collection
 from typing import Any
 
 from quantsnare.types import ChatFn, ChatResult, MutationFamily
@@ -16,6 +17,7 @@ SIBLING_MODEL = "qwen/qwen3.8-flash"
 SIBLING_SLUGS = {"alibaba", "alibaba/us-east-1"}  # providers serving flash with logprobs
 SIBLING_FALLBACK_SLUG = "alibaba"
 WITHHELD_MODULE = "quantsnare._withheld"
+PARAM_DRAWS = 64  # enough to see every choice a family makes between a few providers
 
 SYSTEM_PROMPTS = (
     "Answer concisely.",
@@ -97,6 +99,9 @@ class SiblingSwap:
     name = "sibling_swap"
     withheld = False
 
+    def second_provider(self, provider_slug: str) -> tuple[str, str]:
+        return _sibling_slug(provider_slug), SIBLING_MODEL
+
     def sample_params(self, rng: random.Random) -> dict[str, int | str]:
         return {}
 
@@ -109,6 +114,9 @@ class SiblingDilution:
     name = "sibling_dilution"
     withheld = False
 
+    def second_provider(self, provider_slug: str) -> tuple[str, str]:
+        return _sibling_slug(provider_slug), SIBLING_MODEL
+
     def sample_params(self, rng: random.Random) -> dict[str, int | str]:
         return {"sibling_permille": rng.randint(250, 600)}
 
@@ -117,6 +125,25 @@ class SiblingDilution:
         if rng.random() < int(params["sibling_permille"]) / 1000:
             return await chat_fn(_sibling_slug(provider_slug), SIBLING_MODEL, messages, max_tokens=max_tokens)
         return await chat_fn(provider_slug, model, messages, max_tokens=max_tokens)
+
+
+def second_provider(fam: MutationFamily, provider_slug: str, params: dict[str, int | str],
+                    model: str) -> tuple[str, str] | None:
+    """(slug, model) of the other provider that `fam` also calls with these params, or None."""
+    if (own := getattr(fam, "second_provider", None)) is not None:
+        return own(provider_slug)
+    slug = next((v for k, v in params.items() if k.endswith("_slug") and isinstance(v, str)), None)
+    return None if slug is None else (slug, model)
+
+
+def second_providers(families: Collection[MutationFamily], base_slugs: Collection[str],
+                     model: str) -> set[tuple[str, str]]:
+    """Every (slug, model) that second_provider can give for these bases. Params come from sampling, with
+    an rng of its own: it has nothing to do with the plan."""
+    rng = random.Random(0)
+    found = {second_provider(f, slug, f.sample_params(rng), model)
+             for f in families for slug in base_slugs for _ in range(PARAM_DRAWS)}
+    return {s for s in found if s is not None}
 
 
 def load_families(include_withheld: bool) -> list[MutationFamily]:

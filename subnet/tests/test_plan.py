@@ -253,3 +253,73 @@ def test_exclusions_that_empty_the_clean_pool_raise():
 def test_an_excluded_provider_can_never_be_the_reference():
     with pytest.raises(ValueError, match="excluded"):
         make_plan(1, WITH_WAFER, random.Random(0), FAMILIES, excluded={"cerebras/fp16"})
+
+
+# ---- second providers (mutations.second_provider) ----------------------------------------------------
+
+class Diluting(Fam):
+    """Also calls the provider named by its `other_slug` param."""
+    withheld = True
+
+    def __init__(self, name, slugs):
+        super().__init__(name)
+        self.slugs = slugs
+
+    def sample_params(self, rng):
+        return {"k": rng.randint(0, 9), "other_slug": rng.choice(self.slugs)}
+
+
+class Swapping(Fam):
+    """Calls another model, where the base provider does not matter."""
+    def second_provider(self, provider_slug):
+        return "elsewhere", "other-model"
+
+
+UP, GONE, SWAP = ("up/fp4", "m"), ("gone/fp4", "m"), ("elsewhere", "other-model")
+MIX = [*FAMILIES, Diluting("diluting", ["up/fp4", "gone/fp4"]), Swapping("swapping")]
+
+
+def plants(seed, alive, families=MIX):
+    plan = make_plan(1, MIXED, random.Random(seed), families, model="m", alive=alive)
+    return [e for e in plan.endpoints if e.role == "plant"]
+
+
+def test_no_plant_uses_a_dead_second_provider():
+    seen = [e for s in range(200) for e in plants(s, {UP, SWAP})]
+    assert {e.params["other_slug"] for e in seen if e.family == "diluting"} == {"up/fp4"}
+    assert {e.family for e in seen} == {f.name for f in MIX}
+    assert {e.params["k"] for e in seen if e.family == "diluting"} == set(range(10))  # the rest as before
+    seen = [e for s in range(200) for e in plants(s, {UP})]
+    assert {e.family for e in seen} == {f.name for f in MIX} - {"swapping"}
+
+
+def test_a_withheld_plant_is_still_drawn_when_one_can_work():
+    for s in range(200):
+        assert any(e.family == "diluting" for e in plants(s, {UP}))
+        drawn = plants(s, {SWAP})
+        assert len(drawn) == 10 and not any(e.family == "diluting" for e in drawn)
+    two = [*MIX, Diluting("other-withheld", ["up/fp4"])]
+    only_first_dead = [Diluting("dead-withheld", ["gone/fp4"]), *two[:2], two[-1]]
+    assert all(any(e.family == "other-withheld" for e in plants(s, {UP}, only_first_dead))
+               for s in range(200))
+
+
+def test_dead_second_providers_do_not_change_which_bases_are_plants():
+    """Else a provider's name would say more about its role while one is down."""
+    def share(alive):
+        bases = [e.provider_slug for s in range(1500) for e in plants(s, alive)]
+        return {b: bases.count(b) / len(bases) for b in set(bases)}
+
+    healthy, down = share(None), share(set())
+    assert healthy.keys() == down.keys()
+    assert all(abs(healthy[b] - down[b]) < 0.02 for b in healthy)
+
+
+def test_with_everything_alive_the_draw_is_the_same_as_before():
+    for s in range(50):
+        assert plants(s, None) == plants(s, {UP, GONE, SWAP})
+
+
+def test_no_usable_family_at_all_is_an_error():
+    with pytest.raises(ValueError, match="second provider"):
+        plants(1, set(), [Swapping("swapping")])

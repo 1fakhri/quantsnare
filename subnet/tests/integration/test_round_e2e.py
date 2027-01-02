@@ -56,7 +56,7 @@ class SimRouter:
         return REGISTRY
 
     async def chat(self, slug, model, messages, *, max_tokens, temperature=0, top_p=None,
-                   extra=None, api_key, prices=None):
+                   extra=None, api_key, prices=None, retry=True):
         self.calls += max_tokens > 1  # miners' probes, not the health check or the canaries
         system = "\n".join(m["content"] for m in messages if m["role"] == "system")
         user = messages[-1]["content"]

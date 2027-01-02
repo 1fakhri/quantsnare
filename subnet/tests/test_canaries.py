@@ -3,13 +3,14 @@ its own share of the provider calls: nothing a miner sends can take an endpoint 
 or use up another miner's time. Whole phases run on a simulated clock (test_uplink.py)."""
 
 import asyncio
+import itertools
 import json
 
 import pytest
 
 from quantsnare import validator as vmod
 from quantsnare.mutations import load_families
-from quantsnare.openrouter import EndpointUnavailable, PromptRejected
+from quantsnare.openrouter import EndpointUnavailable, PromptRejected, RateLimited
 from quantsnare.plan import N_CONTROLS, N_PLANTS, N_TARGETS, Endpoint, RoundPlan
 from quantsnare.protocol import ProbeResult, Unavailable
 from quantsnare.types import ChatResult
@@ -121,6 +122,30 @@ def test_a_plant_is_out_when_its_mutated_path_is_down(tmp_path, wallet):  # noqa
     assert phase.unavailable == {"ep-12", "ep-15"}
 
 
+def test_an_empty_answer_is_no_sign_of_life(tmp_path, wallet):  # noqa: F811
+    """As in the health check."""
+    phase = Phase(tmp_path, wallet, lambda *_: 0.5, suite("a", 2))
+    chat = phase.chat
+
+    async def empty(slug, *a, **kw):
+        res = await chat(slug, *a, **kw)
+        return ChatResult(text="", tokens=[], logprobs=[], cost_usd=0) if slug == "p3" else res
+
+    phase.chat = empty
+    assert phase.run().unavailable == {"ep-03"}
+
+
+def test_quick_sets_do_not_rush_the_canaries(tmp_path, wallet):  # noqa: F811
+    """A provider dies while the slowest set still works: quick sets must not have settled it before."""
+    def reply(slug, text, canary):
+        if slug == "p3" and now() > 20:
+            return EndpointUnavailable("502")
+        return 0.2 if canary or text.startswith("quick") else 2
+
+    phase = Phase(tmp_path, wallet, reply, suite("quick-a", 8), suite("slow", 8), suite("quick-b", 8)).run()
+    assert phase.unavailable == {"ep-03"}
+
+
 def test_without_probes_there_are_no_canaries(tmp_path, wallet):  # noqa: F811
     phase = Phase(tmp_path, wallet, lambda *_: 0.5).run()
     assert phase.calls == [] and phase.unavailable == set() and phase.cost == 0
@@ -190,6 +215,87 @@ def test_calls_we_never_made_are_nobodys_failure(tmp_path, wallet):  # noqa: F81
     assert len(phase.refused) == 160 and phase.unavailable == set()
 
 
+# ---- rate limits: not answered yet --------------------------------------------------------------------
+
+def limited(retry_after=None) -> RateLimited:
+    exc = RateLimited("429")
+    exc.retry_after = retry_after
+    return exc
+
+
+def test_a_rate_limited_call_is_made_again_later(tmp_path, wallet):  # noqa: F811
+    """One provider answers 429 for the first minute: nobody loses anything, and nothing is paid twice."""
+    def reply(slug, _text, _canary):
+        return limited() if slug == "p3" and now() < 60 else 1
+
+    phase = Phase(tmp_path, wallet, reply, suite("a", 8), suite("b", 8)).run()
+    calm = Phase(tmp_path / "calm", wallet, lambda *_: 1, suite("a", 8), suite("b", 8)).run()
+    assert phase.unavailable == set() and phase.answered("a") == phase.answered("b") == 1
+    sent = [t for t, slug, *_ in phase.calls if not (slug == "p3" and t < 60)]
+    assert phase.cost == pytest.approx(len(sent) * 0.00001)
+    tries = [t for t, slug, text, canary in phase.calls if slug == "p3" and text == "a0"]
+    assert all(b - a >= vmod.RATE_LIMIT_WAIT_S for a, b in itertools.pairwise(tries))
+    # the wait does not hold a slot: everybody else is as fast as without it
+    def others(ph):
+        return max(t for t, slug, _x, canary in ph.calls if slug != "p3" and not canary)
+    assert others(phase) <= others(calm) + 5
+
+
+def test_a_provider_that_is_limited_all_the_time_is_out_for_everybody(tmp_path, wallet):  # noqa: F811
+    phase = Phase(tmp_path, wallet, lambda slug, *_: limited() if slug == "p3" else 1,
+                  suite("a", 8), suite("b", 8)).run()
+    assert phase.unavailable == {"ep-03"} and phase.took <= 240.5
+    assert all(isinstance(r, ProbeResult) for (label, _pk), r in phase.results.items() if label != "ep-03")
+    answered = sum(isinstance(r, ProbeResult) for r in phase.results.values())
+    canaries = 3 * 19
+    assert phase.cost == pytest.approx((answered + canaries) * 0.00001)  # a 429 costs nothing
+
+
+def test_retry_after_is_respected_when_there_is_time(tmp_path, wallet):  # noqa: F811
+    seen = []
+
+    def reply(slug, text, canary):
+        if slug == "p3" and text == "a0":
+            seen.append(now())
+            return limited(50) if len(seen) == 1 else 1
+        return limited(500) if slug == "p4" and text == "a1" else 1
+
+    phase = Phase(tmp_path, wallet, reply, suite("a", 8)).run()
+    assert len(seen) == 2 and 50 <= seen[1] - seen[0] <= 52
+    assert sum(text == "a1" and slug == "p4" for _t, slug, text, _c in phase.calls) == 1  # no time for that
+    assert phase.took < 100 and phase.unavailable == set()
+
+
+def test_waiting_calls_keep_one_reservation(tmp_path, wallet):  # noqa: F811
+    """The set can pay for one probe at a time. While the first waits, its money is not free for the second,
+    and when it is made again it is not refused itself."""
+    probe = suite("a", 1).probes[0]
+    w = vmod.worst_case_usd([m.model_dump() for m in probe.messages], probe.max_tokens, 1e-6, 1e-6,
+                            vmod.max_family_overhead(load_families(include_withheld=False)))
+    phase = Phase(tmp_path, wallet, lambda *_: limited() if now() < 25 else 1, suite("a", 2),
+                  set_cap=27 * w).run()  # and 7 calls to spare, not the 20 of a second probe
+    assert phase.answered("a0") == 1 and phase.answered("a1") == 0
+    assert {json.loads(pk[0])["messages"][0]["content"] for _l, pk in phase.refused} == {"a1"}
+
+
+@pytest.mark.parametrize("per_minute", [60, 100])
+def test_hostile_load_on_rate_limited_providers_costs_others_nothing(tmp_path, wallet, per_minute):  # noqa: F811
+    """Few providers, as in production, each with a limit. The hostile sets' calls are quick, so they come
+    in faster than normal ones."""
+    used: dict = {}
+
+    def reply(slug, text, canary):
+        provider = int(slug[1:]) % 5
+        recent = [t for t in used.get(provider, []) if t > now() - 60]
+        if len(recent) >= per_minute:
+            return limited()
+        used[provider] = [*recent, now()]
+        return 0.3 if canary or text.startswith("evil") else 1.5
+
+    phase = Phase(tmp_path, wallet, reply, suite("evil-a", 8), suite("honest", 8), suite("evil-b", 8)).run()
+    assert phase.unavailable == set() and phase.answered("honest") == 1
+
+
 # ---- fair shares -----------------------------------------------------------------------------------
 
 def test_slots_are_shared_equally_and_freed_ones_are_used(tmp_path, wallet):  # noqa: F811
@@ -210,6 +316,17 @@ def test_a_short_burst_of_errors_does_not_burn_a_whole_set(tmp_path, wallet):  #
 
     phase = Phase(tmp_path, wallet, reply, suite("a", 8)).run()
     assert phase.answered("a") > 0.8 and phase.unavailable == set()
+
+
+def test_the_log_has_call_times_per_set_and_nothing_else(tmp_path, wallet, caplog):  # noqa: F811
+    caplog.set_level("INFO", logger="quantsnare.validator")
+    Phase(tmp_path, wallet, lambda _s, text, canary: 20 if text.startswith("slow") else 0.5,
+          suite("slow", 8), suite("quick", 2)).run()
+    [line] = [r.getMessage() for r in caplog.records if "provider calls per set" in r.getMessage()]
+    assert line.startswith("round 1, provider calls per set: set 1: ")
+    assert "mean 20.0 s, worst 20.0 s, 5 probes cut short; set 2: 40 calls, mean 0.5 s" in line
+    assert line.endswith("worst 0.5 s, 0 probes cut short")
+    assert not any(word in line for word in ("slow", "quick", "ep-", "p1", "sampling"))
 
 
 # ---- money and secrecy -------------------------------------------------------------------------------
