@@ -5,7 +5,15 @@ from __future__ import annotations
 import json
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    model_validator,
+)
 
 MAX_PROBES = 8
 MAX_PROBE_CHARS = 4000
@@ -14,15 +22,28 @@ MAX_MESSAGES = 16
 MAX_VERDICT_BYTES = 512
 
 
+def _encodable(text: str) -> str:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("text can't be encoded as UTF-8") from None
+    return text
+
+
+# Every string that comes from a miner or a provider. JSON can carry half of a surrogate pair, which
+# Python keeps in a str and then fails on wherever the text is encoded.
+Text = Annotated[StrictStr, AfterValidator(_encodable)]
+
+
 class Message(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: Literal["system", "user", "assistant"]
-    content: StrictStr
+    content: Text
 
 
 class Probe(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    id: str
+    id: Text
     messages: list[Message] = Field(min_length=1, max_length=MAX_MESSAGES)
     max_tokens: StrictInt = Field(ge=1, le=MAX_PROBE_TOKENS)
 
@@ -41,9 +62,9 @@ class ProbeSuite(BaseModel):
 
 class ProbeResult(BaseModel):
     status: Literal["ok"] = "ok"
-    text: str
-    tokens: list[str]
-    logprobs: list[list[tuple[str, float]]]
+    text: Text
+    tokens: list[Text]
+    logprobs: list[list[tuple[Text, Annotated[float, Field(allow_inf_nan=False)]]]]
 
 
 class Unavailable(BaseModel):
@@ -58,7 +79,7 @@ class EndpointResponses(BaseModel):
 
 class Verdicts(BaseModel):
     round_id: int
-    p: dict[str, Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]]
+    p: dict[Text, Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]]
 
 
 def encode_verdicts(v: Verdicts) -> bytes:

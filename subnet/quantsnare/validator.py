@@ -56,7 +56,9 @@ start: the round stays due and is tried again after INDEX_RETRY_S, doubling to I
 
 A CreditExhausted anywhere aborts the round unscored, writes status paused_credit and stops
 run_forever from starting new rounds (the process stays alive). Any other per-miner or
-per-endpoint failure is isolated: the endpoint becomes unavailable, the miner scores 0. Any
+per-endpoint failure is isolated: the endpoint becomes unavailable, the miner scores 0. That holds
+whatever a miner sends: text, sizes, encodings and sealed verdicts are checked before use, and log
+lines quote them escaped (untrusted.py). Any
 other error that escapes the round marks its index entry "failed" (published with the next
 index write) and is re-raised to run_forever, which logs it and waits for the next round.
 """
@@ -82,7 +84,13 @@ from bittensor import timelock
 from . import auth, scoring
 from .axon_policy import AxonPolicy
 from .config import Settings
-from .openrouter import CreditExhausted, EndpointUnavailable, OpenRouterError, RateLimited
+from .openrouter import (
+    CreditExhausted,
+    EndpointUnavailable,
+    OpenRouterError,
+    PromptRejected,
+    RateLimited,
+)
 from .plan import MODEL, RoundPlan, make_plan, plan_hash
 from .protocol import (
     EndpointResponses,
@@ -102,7 +110,7 @@ from .store import (
     signed_verdict_list,
 )
 from .types import ChatResult, MutationFamily, Neuron, ProviderInfo
-from .untrusted import NO_COMPRESSION, BodyRefused, read_body
+from .untrusted import NO_COMPRESSION, BodyRefused, brief, read_body
 
 log = logging.getLogger("quantsnare.validator")
 
@@ -230,6 +238,38 @@ def reference_reservations(registry: list[ProviderInfo], fallback_per_token: flo
                                             p_in, p_out, overhead) for p in probes]
         single, whole = max(single, *per), max(whole, sum(per))
     return single, whole
+
+
+Call = tuple[str, ProbeKey]  # (endpoint label, probe)
+
+
+def unavailable_labels(labels: list[str], probe_sets: list[list[ProbeKey]],
+                       results: dict[Call, ProbeResult | Unavailable],
+                       refused: set[Call], rejected: set[Call]) -> set[str]:
+    """The endpoints to leave out of this round's scoring.
+
+    An endpoint is out when at least UNAVAILABLE_SHARE of its calls failed. Two kinds of failure
+    don't count: calls never sent for spend (`refused`), and prompts the provider answered with a
+    4xx (`rejected`), which are the probe's fault: a few miners could otherwise take any endpoint
+    out with prompts it refuses. But when every probe set saw that share fail, rejections
+    included, the endpoint is the common factor, and it is out as well."""
+    def failed_share(label: str, pks, skip: set[Call]) -> float | None:
+        calls = [c for pk in pks if (c := (label, pk)) in results
+                 and c not in refused and c not in skip]
+        if not calls:
+            return None
+        return sum(isinstance(results[c], Unavailable) for c in calls) / len(calls)
+
+    every = {pk for _label, pk in results}
+    out = set()
+    for label in labels:
+        pooled = failed_share(label, every, rejected)
+        per_set = [s for pks in probe_sets
+                   if (s := failed_share(label, set(pks), set())) is not None]
+        if ((pooled is not None and pooled >= UNAVAILABLE_SHARE)
+                or (per_set and min(per_set) >= UNAVAILABLE_SHARE)):
+            out.add(label)
+    return out
 
 
 def _sent(exc: BaseException) -> bool:
@@ -459,7 +499,7 @@ class Validator:
         try:
             return ProbeSuite.model_validate(await self._post_miner(miner, "/probes", body))
         except Exception as exc:  # MinerError or a schema error
-            log.warning("miner uid %s: no usable probe suite (%s)", miner.uid, _brief(exc))
+            log.warning("miner uid %s: no usable probe suite (%s)", miner.uid, brief(exc))
             return None
 
     async def _get_sealed(self, miner: Neuron, responses: EndpointResponses) -> str | None:
@@ -472,17 +512,19 @@ class Validator:
             bytes.fromhex(sealed)
             return sealed
         except Exception as exc:
-            log.warning("miner uid %s: no usable sealed verdict (%s)", miner.uid, _brief(exc))
+            log.warning("miner uid %s: no usable sealed verdict (%s)", miner.uid, brief(exc))
             return None
 
     async def _open(self, hotkey: str, sealed: str, round_id: int, deadline_s: float):
         try:
             v = decode_verdicts(await self.opener(sealed, deadline_s))
         except (NotYetRevealed, SealError, ValueError) as exc:
-            log.warning("verdict of %s unusable (%s)", hotkey[:8], _brief(exc))
+            log.warning("verdict of %s unusable (%s)", hotkey[:8], brief(exc))
             return None
-        except Exception as exc:
-            log.warning("verdict of %s failed to open (%s)", hotkey[:8], _brief(exc))
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:  # a panic in the native code is not an Exception
+            log.warning("verdict of %s failed to open (%s)", hotkey[:8], brief(exc))
             return None
         if v.round_id != round_id:
             log.warning("verdict of %s is for round %s, not %s", hotkey[:8], v.round_id, round_id)
@@ -545,7 +587,7 @@ class Validator:
                 except CreditExhausted:
                     raise
                 except Exception as exc:  # timeouts, transport and provider errors
-                    return (w if _sent(exc) else 0.0), _brief(exc)
+                    return (w if _sent(exc) else 0.0), brief(exc)
             if res.cost_usd > w:
                 log.warning("health call to %s cost $%.6f, above its $%.6f reservation", p.slug,
                             res.cost_usd, w)
@@ -606,9 +648,9 @@ class Validator:
     async def _run_probes(
         self, plan: RoundPlan, registry: list[ProviderInfo], unique: dict[ProbeKey, tuple],
         probe_sets: list[list[ProbeKey]] | None = None, *, held_before: float = 0.0,
-    ) -> tuple[dict[tuple[str, ProbeKey], ProbeResult | Unavailable], float,
-               set[tuple[str, ProbeKey]], int]:
-        """(results, probe spend in USD, calls refused for spend, sets with a refused probe).
+    ) -> tuple[dict[Call, ProbeResult | Unavailable], float, set[Call], int, set[Call]]:
+        """(results, probe spend in USD, calls refused for spend, sets with a refused probe, calls
+        whose prompt the provider rejected).
 
         `held_before` is what the round already holds before any probe (the settled health
         check): the round-level held total starts from it, so the hard round cap covers both.
@@ -652,7 +694,8 @@ class Validator:
         cost = 0.0
         per_call: dict[ProbeKey, float] = {}
         payer_of: dict[ProbeKey, int | None] = {}  # admitted probe -> paying set; None = refused
-        refused: set[tuple[str, ProbeKey]] = set()
+        refused: set[Call] = set()
+        rejected: set[Call] = set()
         refused_sets: set[int] = set()
 
         def admit(pk: ProbeKey) -> int | None:
@@ -684,7 +727,11 @@ class Validator:
             nonlocal cost
             messages, max_tokens = unique[pk]
             async with sem:
-                payer = admit(pk)
+                try:
+                    payer = admit(pk)
+                except Exception as exc:  # before anything is reserved: refuse this probe only
+                    log.warning("a probe was refused, it can't be priced (%s)", brief(exc))
+                    payer = payer_of[pk] = None
                 if payer is None:
                     refused.add((ep.label, pk))  # the asking sets' own budgets; never sent
                     return Unavailable()
@@ -724,21 +771,24 @@ class Validator:
                     else:
                         res = await chat_fn(ep.provider_slug, plan.model, messages,
                                             max_tokens=max_tokens, temperature=0)
+                    if res.status != "ok":
+                        return Unavailable()
+                    # an answer no miner could be sent (bad text, NaN) fails here, for this call
+                    return ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
                 except (EndpointUnavailable, RateLimited) as exc:
+                    if isinstance(exc, PromptRejected):
+                        rejected.add((ep.label, pk))
                     log.info("%s unavailable for one probe (%s)", ep.label, type(exc).__name__)
                     return Unavailable()
                 except CreditExhausted:
                     raise
                 except Exception as exc:
-                    log.warning("%s probe failed (%s)", ep.label, _brief(exc))
+                    log.warning("%s probe failed (%s)", ep.label, brief(exc))
                     return Unavailable()
                 finally:
                     if state["open"]:  # never sent: refund this call's share
                         state["open"] = False
                         settle(payer, -w)
-            if res.status != "ok":
-                return Unavailable()
-            return ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
 
         queues = [[(ep, pk) for pk in dict.fromkeys(pks) for ep in plan.endpoints]
                   for pks in sets]
@@ -788,7 +838,7 @@ class Validator:
         if held_before + cost > round_cap + 1e-9:  # cannot happen: every probe fits round_held
             log.error("round spend $%.4f passed the $%.4f round cap", held_before + cost,
                       round_cap)
-        return results, cost, refused, len(refused_sets)
+        return results, cost, refused, len(refused_sets), rejected
 
     # ---- the round --------------------------------------------------------------------
 
@@ -873,7 +923,7 @@ class Validator:
             log.info("incentive after round %d: %s", round_id,
                      {k: round(v, 4) for k, v in sorted(by_kind.items())})
         except Exception as exc:
-            log.warning("could not read incentive (%s)", _brief(exc))
+            log.warning("could not read incentive (%s)", brief(exc))
 
     async def _finish_round(self, plan: RoundPlan, registry: list[ProviderInfo], digest: str,
                             reveal_round: int, *, health: dict[str, Any] | None = None,
@@ -911,18 +961,14 @@ class Validator:
             for pk, probe in zip(keys_of[hk], suite.probes, strict=True):
                 unique.setdefault(pk, ([m.model_dump() for m in probe.messages], probe.max_tokens))
         probe_sets = [order_of[canon] for canon in members if canon in picked]
-        results, probe_cost, refused, refused_sets = await self._run_probes(
+        results, probe_cost, refused, refused_sets, rejected = await self._run_probes(
             plan, registry, unique, probe_sets, held_before=health_cost)
         cost = health_cost + probe_cost
         spend = {"per_set_cap": self.settings.set_spend_cap_usd,
                  "round_cap": self.settings.round_spend_cap_usd, "sets_total": len(members),
                  "sets_probed": len(probe_sets), "sets_refused_calls": refused_sets}
-        unavailable = set()
-        for lb in [e.label for e in plan.endpoints]:
-            # calls refused for spend never count: spend never makes an endpoint unavailable
-            mine = [r for call, r in results.items() if call[0] == lb and call not in refused]
-            if mine and sum(isinstance(r, Unavailable) for r in mine) >= UNAVAILABLE_SHARE * len(mine):
-                unavailable.add(lb)
+        unavailable = unavailable_labels([e.label for e in plan.endpoints], probe_sets, results,
+                                         refused, rejected)
         log.info("round %d: %d unique probes, %d calls, $%.4f, unavailable %s", round_id,
                  len(unique), len(results), cost, sorted(unavailable))
 
@@ -984,7 +1030,7 @@ class Validator:
         try:
             neurons = await self.chain.miners(netuid)
         except Exception as exc:
-            log.warning("could not refresh registered hotkeys (%s)", _brief(exc))
+            log.warning("could not refresh registered hotkeys (%s)", brief(exc))
             return
         self.store.set_registered_hotkeys([n.hotkey for n in neurons])
 
@@ -1010,7 +1056,7 @@ class Validator:
                         raise
                     await asyncio.sleep(self.weights_retry_s)
         except Exception as exc:
-            log.warning("set_weights failed (%s); continuing", _brief(exc))
+            log.warning("set_weights failed (%s); continuing", brief(exc))
             return False
         self.state.last_weights_block = head
         self.state.save()
@@ -1051,7 +1097,7 @@ class Validator:
                         "blocks, whichever comes first", self._ka_failures, delay, interval)
             return False
         except Exception as exc:
-            log.warning("weights keep-alive failed (%s); continuing", _brief(exc))
+            log.warning("weights keep-alive failed (%s); continuing", brief(exc))
             return False
 
     async def _keepalive_interval(self) -> int:
@@ -1060,7 +1106,7 @@ class Validator:
             return keepalive_interval(hp)
         except Exception as exc:
             log.warning("could not read hyperparameters (%s); keep-alive every %d blocks",
-                        _brief(exc), WEIGHTS_RATE_LIMIT_BLOCKS + 5)
+                        brief(exc), WEIGHTS_RATE_LIMIT_BLOCKS + 5)
             return WEIGHTS_RATE_LIMIT_BLOCKS + 5
 
     async def between_rounds(self, until: float) -> None:
@@ -1144,7 +1190,3 @@ def _unix_time(value: Any) -> float | None:
         return None if value is None else float(value)
     except (TypeError, ValueError):
         return math.inf
-
-
-def _brief(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {str(exc)[:160]}"

@@ -60,6 +60,28 @@ class EndpointUnavailable(OpenRouterError):
     """5xx, timeout, or the pinned provider refused (no fallback allowed)."""
 
 
+class PromptRejected(EndpointUnavailable):
+    """The provider answered, and refused this request's content: says nothing about its health."""
+
+
+def _prompt_rejected(code: object, err: object) -> bool:
+    """Whether an error code blames the request: 400, 413, 422, or a 403 from moderation (a 403
+    without moderation metadata is about the key or the account)."""
+    if code == 403:
+        meta = err.get("metadata") if isinstance(err, dict) else None
+        return isinstance(meta, dict) and bool(meta.keys() & {"reasons", "flagged_input"})
+    return code in (400, 413, 422)
+
+
+def _error_of(raw: bytes) -> object:
+    """The `error` member of an error reply, or None."""
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return data.get("error") if isinstance(data, dict) else None
+
+
 def _headers(api_key: str) -> dict[str, str]:
     if not api_key:
         raise OpenRouterError("api_key is empty")
@@ -224,7 +246,8 @@ async def chat(
                     # OpenRouter can report 402/429 inside a 200 body; honour the embedded code.
                     code = err.get("code") if isinstance(err, dict) else None
                     if code not in (402, 429):
-                        raise EndpointUnavailable(f"provider error: {str(err)[:300]}")
+                        kind = PromptRejected if _prompt_rejected(code, err) else EndpointUnavailable
+                        raise kind(f"provider error: {str(err)[:300]}")
             if code == 402:
                 raise CreditExhausted("OpenRouter credit exhausted (402)")
             if code == 429:
@@ -239,7 +262,9 @@ async def chat(
                 continue
             if code != 200:
                 text = raw[:1200].decode("utf-8", "replace")[:300]
-                raise EndpointUnavailable(f"HTTP {code}: {text}")
+                kind = (PromptRejected if _prompt_rejected(code, _error_of(raw))
+                        else EndpointUnavailable)
+                raise kind(f"HTTP {code}: {text}")
             try:
                 return _parse_result(data, model, provider_slug, prices)
             except (ValueError, TypeError, AttributeError, IndexError) as exc:

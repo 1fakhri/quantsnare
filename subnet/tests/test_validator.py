@@ -1241,7 +1241,7 @@ async def test_round_held_total_is_a_hard_limit(tmp_path, wallet):
     keys = [vmod.probe_keys(s) for s in suites]
     unique = {k[0]: ([m.model_dump() for m in s.probes[0].messages], 12)
               for k, s in zip(keys, suites, strict=True)}
-    _results, cost, refused, refused_sets = await v._run_probes(plan, PRICED, unique, keys)
+    _results, cost, refused, refused_sets, _rej = await v._run_probes(plan, PRICED, unique, keys)
     assert cost <= 0.02 + 1e-12
     assert refused_sets >= 1 and refused
 
@@ -1633,9 +1633,9 @@ async def test_health_spend_counts_in_the_round_cap(tmp_path, wallet):
     whole = 20 * vmod.worst_case_usd(unique[keys[0][0]][0], 12, p_in, p_out,
                                       vmod.max_family_overhead(v.families))
     assert whole <= 0.02  # fits on its own
-    _r, cost, refused, _s = await v._run_probes(plan, PRICED, unique, keys)
+    _r, cost, refused, _s, _rej = await v._run_probes(plan, PRICED, unique, keys)
     assert not refused and cost > 0
-    _r, cost, refused, _s = await v._run_probes(plan, PRICED, unique, keys,
+    _r, cost, refused, _s, _rej = await v._run_probes(plan, PRICED, unique, keys,
                                                 held_before=0.02 - whole / 2)
     assert len(refused) == 20 and cost == 0
 
