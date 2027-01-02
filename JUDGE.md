@@ -2,7 +2,7 @@
 
 Quantsnare is a Bittensor subnet that pays miners to catch LLM endpoints serving something worse than they claim. The
 validator plants known faults among real endpoints, and miners are paid for telling the faulty ones from the clean
-ones. It runs on **testnet, netuid 803**. Figures below are as of round 21 (2027-01-02).
+ones. It runs on **testnet, netuid 803**. Figures below are as of round 21 (2027-01-02) unless they say otherwise.
 
 ## What it catches and what it misses
 
@@ -20,6 +20,17 @@ Testnet rounds 11-21, the miners' combined answer ([ledger](evidence/testnet-803
 The real providers aren't scored, because nobody knows for certain what they serve. The 8 are two providers drawn
 several times: `darkbloom/fp4` (4 of 6), which was also in the data our detector was tuned on, and
 `inferact-vllm/nvfp4` (2 of 2), which was not.
+
+### Since round 22: a new detector
+
+Everything above is detector v2. Our miners have run detector v3 since round 22 (2027-01-02). It was changed to catch
+the partial 4-bit mix, and we [published what it should do](evidence/testnet-803/detector-v3-prediction.md) before its
+first round. The count against that prediction, misses included, is in
+[detector-v3-results.md](evidence/testnet-803/detector-v3-results.md).
+
+After one round the reference miner has flagged 2 of 3 such plants. It also flagged 1 of 5 clean controls (`near-ai/fp8`,
+0.639 against a bar of 0.6), and a second one in the first 50 fails the prediction. The network's combined answer
+didn't flag that control: round 22 caught 9 of 10 plants with no false accusation.
 
 ## What to open
 
@@ -114,10 +125,10 @@ To run the Python tests, with Docker: `docker compose run --rm --no-deps dev uv 
   answers to those.
 - **The split catches identical answers only.** Five hotkeys with five different secrets, or with small changes to
   each answer, would be scored separately. We have not run that attack.
-- **The detector misses partial 4-bit mixing: 0 of 14.** When a 4-bit endpoint answers only part of the calls (36% to
+- **Detector v2 missed partial 4-bit mixing: 0 of 14** ([v3 so far](evidence/testnet-803/detector-v3-results.md)). When a 4-bit endpoint answers only part of the calls (36% to
   58% in these rounds), the network did not flag it once on testnet (4 of 15 on the earlier local chain). This is the
-  withheld fault (`fp4_dilution`): its code is kept out of this repo. A sibling model on some calls is caught 10 times
-  out of 15.
+  withheld fault (`fp4_dilution`): its code is kept out of this repo. In 3 of the 14 no 4-bit provider was answering, so
+  there was nothing to find. A sibling model on some calls is caught 10 times out of 15.
 - **An openly 4-bit provider isn't flagged every time.** `darkbloom/fp4` was a target in 5 rounds and was flagged in 3
   (0.56, 0.70, 0.46, 0.65, 0.64, with 0.6 as the bar).
 - **A flag says "degraded", not what is being served.** It doesn't name the model or the precision.

@@ -17,3 +17,5 @@ block 8790152  last_epoch 8790152  validator active=True last_weights=8789356  i
 block 8794471  last_epoch 8794112  validator active=True last_weights=8789356  incentive by uid: 0.0000 0.5073 0.0000 0.0010 0.0000 0.0983 0.0983 0.0983 0.0983 0.0983
 block 8794472  last_epoch 8794472  validator active=False last_weights=8789356  incentive by uid: 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000
 block 8794907  last_epoch 8794832  validator active=False last_weights=8789356  incentive by uid: 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000
+block 8795454  last_epoch 8795192  validator active=True last_weights=8794934  incentive by uid: 0.0000 0.5073 0.0000 0.0010 0.0000 0.0983 0.0983 0.0983 0.0983 0.0983
+block 8796654  last_epoch 8796632  validator active=True last_weights=8794934  incentive by uid: 0.0000 0.4659 0.0000 0.0007 0.0497 0.0967 0.0967 0.0967 0.0967 0.0967

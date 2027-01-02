@@ -64,7 +64,8 @@ local chain and can't be checked against a public chain.
   public axon.
 - Testnet rounds 11-21 (since Dec 27, 2026) caught 83 of 105 planted faults with **0 false accusations** on 55
   controls, at about $0.032 of inference per round. **A 4-bit endpoint mixed into
-  part of the calls was caught 0 of 14 times** (4 of 15 on the earlier local chain). `verify` prints `MATCH` for all 11.
+  part of the calls was caught 0 of 14 times** (4 of 15 on the earlier local chain). That was detector v2; v3 started in
+  round 22 and has [its own count](evidence/testnet-803/detector-v3-results.md). `verify` prints `MATCH` for all 11.
   The generated [round ledger](evidence/testnet-803/ROUNDS.md) has every round, the times the validator was offline, and
   what each attacker earned.
 - Before testnet, rounds 1-10 (Dec 11-25, 2026) ran on a local subtensor chain (`subtensor-localnet`, netuid 2):
@@ -76,7 +77,7 @@ local chain and can't be checked against a public chain.
 | Path | What |
 |---|---|
 | `subnet/quantsnare/` | validator, miners, scoring, plan commit and reveal, drand sealing, Blob publishing, `verify` CLI |
-| `subnet/quantsnare/miner/` | the reference miner (detector v2) and the demo adversaries: always-clean, copier, Sybil ×5, lookup |
+| `subnet/quantsnare/miner/` | the reference miner (detector v3) and the demo adversaries: always-clean, copier, Sybil ×5, lookup |
 | `subnet/scripts/` | testnet deploy, local chain bootstrap, detector calibration, lookup-table builder |
 | `subnet/tests/` | pytest suite |
 | `web/` | Next.js scoreboard: rounds, miners, the incentive chart, and `/judge` (verify a round, signed buyer API) |
