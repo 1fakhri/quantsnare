@@ -245,21 +245,27 @@ bash subnet/scripts/live.sh deploy <release>   # recreates both containers, chec
 ```
 
 - The name is `<commit>-<hash of the pack>`, so an edit to the pack alone is also a new release.
+- `release` needs no network if an image on this machine was fully built with the same `Dockerfile`,
+  `pyproject.toml` and `uv.lock`; otherwise it needs Docker Hub, ghcr.io, Debian and PyPI.
 - `deploy` refuses if anything of the release is missing or damaged, if the validator state file is
-  missing, or if a round started in the last 15 minutes (a restart would lose it; `--force` skips only
-  this check).
-- If a container does not start or keeps restarting (checked after 15 s), or you interrupt it, `deploy`
-  starts the previous release again and exits with an error.
+  missing, if the chain cannot be reached (a running validator survives an outage, a new one cannot
+  start), or if a round started in the last 15 minutes (a restart would lose it; `--force` skips only
+  this last check).
+- It then watches both containers for 40 s. If one is not running or still restarts in the second half,
+  or you interrupt it, `deploy` starts the previous release again and exits with an error. One failed
+  start that recovers is fine.
 - The state file is not part of a release. The new container reads the same one and waits until the
   next round is due.
 
 **See what is live:** `bash subnet/scripts/live.sh status` shows the deployed release, the release and state
 of each container (with a warning if they differ), the last deployments and the releases on this machine.
 Each process also logs `code version: <commit>` when it starts. After a deploy that was killed or cut off
-by a power failure, `status` shows the difference; `live.sh up` starts the deployed release again (if a
-`.wallets/live/lock` directory is left, remove it).
+by a power failure, `status` shows the difference: run `live.sh up` to start the deployed release again,
+then `rmdir .wallets/live/lock`.
 
-**Roll back:** deploy an older release from that list. Its image, compose file and pack come back together:
+**Roll back:** deploy an older release from that list. Its image, compose file and pack come back together.
+The release `before-<hash>` is the setup from before releases: the code of `fde401a`, not the folder's. The
+first `deploy` saves it, and goes back to it by itself if it fails.
 
 ```sh
 bash subnet/scripts/live.sh deploy <older release>
@@ -267,19 +273,11 @@ bash subnet/scripts/live.sh deploy <older release>
 
 Old releases stay until you remove them (`docker image rm quantsnare-subnet:live-<release>`, and
 `.wallets/live/releases/<release>`). `docker image prune -a` deletes the image of every release
-that is not running, and with them the roll-back.
+that is not running, also `before-...`, and with them the roll-back.
 
 **Plain `docker compose`** cannot start the two live services. Their image tag needs a release name, and
 `deploy` writes a gitignored `docker-compose.override.yml` that blocks them even if an older
 `docker-compose.yml` is checked out. Do not get around it with `-f`.
-
-**Back to the setup before releases** (only if the first deploy fails). The validator then runs the working
-tree again, and a later `live.sh deploy` ends that:
-
-```sh
-git show fde401a:docker-compose.yml | sed 's/quantsnare-subnet:dev/quantsnare-subnet:before-live/' \
-  | docker compose -p app --project-directory . -f - --profile testnet up -d --no-build validator-testnet miners-testnet
-```
 
 ### Restarts and forcing a round
 

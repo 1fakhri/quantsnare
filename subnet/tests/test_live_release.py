@@ -4,6 +4,7 @@ Runs the real script in a throwaway git repo with a stub `docker` that records i
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -14,6 +15,8 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "live.sh"
 COMPOSE = "services: {a: {image: 'quantsnare-subnet:live-${QS_LIVE_RELEASE:-none}'}}\n"
+OLD_COMPOSE = ("services:\n  a:\n    image: quantsnare-subnet:dev\n    volumes:\n"
+               "      - ./subnet:/app/subnet\n      - ./x:/x\n")
 SERVICES = ("validator-testnet", "miners-testnet")
 GIT_ENV = {f"GIT_{who}_{what}": v for who in ("AUTHOR", "COMMITTER")
            for what, v in (("NAME", "t"), ("EMAIL", "t@example.invalid"))}
@@ -25,7 +28,11 @@ cd "$STUB_DIR"
 echo "$*" >> calls
 case "$*" in
   build*) cat > context.tar; while [ "$1" != --iidfile ]; do shift; done; echo sha256:new > "$OLDPWD/$2" ;;
+  *"connect('test')"*) [ ! -e no-chain ] ;;
   run*) [ ! -e bad-image ] ;;
+  "image ls"*) sed -n 's/^tag .* quantsnare-subnet://p' calls | sort -u ;;
+  "image inspect --format"*) cat "label-${5#*:}" 2>/dev/null || echo "|" ;;
+  "image inspect quantsnare-subnet:before-live") [ -e before-live ] ;;
   "image inspect "*) grep -q "^tag .* $3\$" calls ;;
   *" config -q"*) [ ! -e bad-compose ] ;;
   *" up "*)
@@ -34,11 +41,15 @@ case "$*" in
     echo "$new" > c/miners-testnet
     [ "$how" = error ] && exit 1
     [ "$how" = interrupt ] && { kill -TERM "$PPID"; exit 0; }
+    [ "$how" = blip ] && new="${new/|0|/|1|}"  # one failed start, then healthy
+    [ "$how" = looping ] && touch rising       # running whenever we look, but restarting between
     [ "$how" = crash ] && new="${new/running|0/restarting|3}"
+    [ -n "$how" ] || rm -f rising
     echo "$new" > c/validator-testnet ;;
   "ps "*) for s in validator-testnet miners-testnet; do
       case "$*" in *"service=$s "*) [ ! -e "c/$s" ] || echo "$s" ;; esac; done ;;
-  inspect*) cat "c/${!#}" ;;
+  inspect*) [ ! -e rising ] || sed -i 's/|running|0|/|running|1|/' "c/${!#}"; cat "c/${!#}"
+            [ ! -e rising ] || sed -i 's/|running|1|/|running|2|/' "c/${!#}" ;;
 esac
 """
 
@@ -132,6 +143,8 @@ def live(tmp_path):
     (root / ".gitignore").write_text(".wallets/\nsubnet/quantsnare/_withheld/\n/docker-compose.override.yml\n")
     (root / "docker-compose.yml").write_text(COMPOSE)
     (root / "subnet/quantsnare/code.py").write_text("v1\n")
+    for name in ("Dockerfile", "Dockerfile.release", "pyproject.toml", "uv.lock"):
+        (root / "subnet" / name).write_text("x\n")
     lv = Live(root, stub)
     lv.pack.write_text("pack v1\n")
     (lv.pack.parent / "__pycache__/x.pyc").write_text("junk")
@@ -221,7 +234,7 @@ def test_deploy_runs_exactly_one_release_and_roll_back_is_another_deploy(live):
     assert live.log() == [w for n in (first, second, first) for w in (f"deploying {n}", f"done {n}")]
 
 
-@pytest.mark.parametrize("how", ["error", "interrupt", "crash"])
+@pytest.mark.parametrize("how", ["error", "interrupt", "crash", "looping"])
 def test_a_deploy_that_fails_puts_the_previous_release_back(live, how):
     first, second = live.two_releases()
     live.deploy(first)
@@ -235,11 +248,92 @@ def test_a_deploy_that_fails_puts_the_previous_release_back(live, how):
     assert live.run("deploy", first).returncode == 0  # and the lock is gone
 
 
-def test_a_failed_first_deploy_says_how_to_go_back(live):
+def test_one_failed_start_does_not_fail_the_deploy(live):
+    """Docker keeps the restart count, so only a count that still rises is a failure."""
+    name = live.release()
+    (live.stub / f"fail-{name}").write_text("blip")
+    assert "1 restarts" in live.deploy(name)
+    live.deploy(name)  # also when the count is there from the start
+
+
+def test_deploy_refuses_while_the_chain_cannot_be_reached(live):
+    name = live.release()
+    (live.stub / "no-chain").touch()
+    _refused(live, "chain", name, "--force")
+    probe = next(c for c in live.calls() if "connect('test')" in c)
+    assert probe.startswith(f"run --rm quantsnare-subnet:live-{name} python -c")
+
+
+def _old_setup(live):
+    """The repo and containers from before releases; returns the release to deploy over them."""
+    (live.root / "docker-compose.yml").write_text(OLD_COMPOSE)
+    (live.root / "subnet/quantsnare/code.py").write_text("old code\n")
+    live.git("commit", "-qam", "before releases")
+    old = live.git("rev-parse", "HEAD")
+    script = live.root / "subnet/scripts/live.sh"
+    script.write_text(re.sub(r"^BEFORE=\w+", f"BEFORE={old}", script.read_text(), flags=re.MULTILINE))
+    (live.root / "docker-compose.yml").write_text(COMPOSE)
+    (live.root / "subnet/quantsnare/code.py").write_text("bad new code\n")
+    live.git("commit", "-qam", "releases")
+    for svc in SERVICES:
+        (live.stub / "c" / svc).write_text("quantsnare-subnet:dev|running|0|now\n")
+    return live.release()
+
+
+@pytest.mark.parametrize("how", ["error", "crash"])
+def test_a_failed_first_deploy_goes_back_to_the_setup_before_releases(live, how):
+    name = _old_setup(live)
+    (live.stub / "before-live").touch()
+    (live.stub / f"fail-{name}").write_text(how)
+    res = live.run("deploy", name)
+    before = (live.home / "current").read_text().strip()
+    assert res.returncode != 0 and f"{before} is back" in res.stderr
+    assert before.startswith("before-") and live.running() == [before, before]
+    assert f"tag quantsnare-subnet:before-live quantsnare-subnet:live-{before}" in live.calls()
+    saved = live.home / "releases" / before
+    assert (saved / "subnet/quantsnare/code.py").read_text() == "old code\n"  # not the folder's
+    assert (saved / "withheld/__init__.py").read_text() == "pack v1\n"
+    at = "./.wallets/live/releases/${QS_LIVE_RELEASE}"
+    assert (saved / "docker-compose.yml").read_text() == (
+        "services:\n  a:\n    image: quantsnare-subnet:live-${QS_LIVE_RELEASE}\n    volumes:\n"
+        f"      - {at}/subnet:/app/subnet:ro\n"
+        f"      - {at}/withheld:/app/subnet/quantsnare/_withheld:ro\n      - ./x:/x\n")
+    assert live.run("up").returncode == 0 and live.run("logs").returncode == 0
+    (live.stub / f"fail-{name}").unlink()
+    live.deploy(name)
+    live.deploy(before)  # a later way back is an ordinary deploy
+    assert live.running() == [before, before]
+
+
+def test_a_first_deploy_is_refused_when_the_old_setup_cannot_be_saved(live):
+    _refused(live, "before-live", _old_setup(live))
+
+
+def test_a_release_with_known_dependencies_is_built_without_the_network(live):
+    """Same Dockerfile and lockfile as an earlier full build: build on that image."""
+    first = live.release()
+    rev = live.git("rev-parse", "HEAD")
+    (live.stub / f"label-live-{first}").write_text(f"{rev}|\n")
+    (live.root / "subnet/quantsnare/code.py").write_text("v2\n")
+    live.git("commit", "-qam", "two")
+    second = live.release()
+    build = [c for c in live.calls() if c.startswith("build")][-1]
+    assert f"-f Dockerfile.release --build-arg BASE=quantsnare-subnet:live-{first} " in build
+    assert f"--label quantsnare.built-on=live-{first} " in build
+    (live.stub / f"label-live-{second}").write_text(f"{live.git('rev-parse', 'HEAD')}|live-{first}\n")
+    (live.root / "subnet/uv.lock").write_text("changed\n")
+    live.git("add", "-A")
+    live.git("commit", "-qm", "three")
+    live.release()
+    build = [c for c in live.calls() if c.startswith("build")][-1]
+    assert "BASE_IMAGE=python:3.12-slim" in build and "-f " not in build
+
+
+def test_a_failed_first_deploy_on_a_new_machine_says_there_is_no_way_back(live):
     name = live.release()
     (live.stub / f"fail-{name}").write_text("error")
     res = live.run("deploy", name)
-    assert res.returncode != 0 and "no previous release" in res.stderr and "RUNBOOK" in res.stderr
+    assert res.returncode != 0 and "no previous release" in res.stderr
     assert not (live.home / "current").exists() and live.run("up").returncode != 0
 
 
@@ -249,6 +343,7 @@ def test_status_names_the_deployed_and_the_running_release_and_warns_when_they_d
     out = live.run("status").stdout
     assert "deployed release: none" in out and "quantsnare-subnet:dev (not a release)" in out
     assert "miners-testnet: no container" in out
+    (live.stub / "c/validator-testnet").unlink()
     live.deploy(first)
     (live.stub / "c/miners-testnet").write_text(f"quantsnare-subnet:live-{second}|exited|2|now\n")
     (live.root / "docker-compose.yml").write_text("not: [valid")  # the folder's file is not read

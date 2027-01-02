@@ -1,0 +1,9 @@
+# Used by scripts/live.sh when an image on this machine already has exactly the dependencies of the
+# commit being released (same Dockerfile, pyproject.toml and uv.lock): only the code is replaced, so
+# the build needs no network. The package is installed in editable mode, so /app/subnet is the code.
+ARG BASE
+FROM ${BASE}
+RUN find /app/subnet -mindepth 1 -delete
+COPY . .
+ARG GIT_COMMIT=
+ENV QS_GIT_COMMIT=${GIT_COMMIT}
