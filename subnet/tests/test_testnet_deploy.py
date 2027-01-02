@@ -804,3 +804,58 @@ async def test_unknown_outcome_then_next_window_returns_the_subnet_when_it_lande
     assert [(x["step"], x["status"]) for x in state["extrinsics"]] == [("register_subnet",
                                                                         "assumed")]
     assert state["netuid"] == 803
+
+
+# ---- only testnet, unless told otherwise in so many words -----------------------------------
+
+MAINNET = "--allow-mainnet-and-spend-real-tao"
+
+
+def _run_main(td, monkeypatch, tmp_path, *argv, env=None):
+    """main() with the chain client replaced: returns the networks it tried to connect to."""
+    import bittensor as bt
+
+    tried = []
+
+    class Connected(Exception):
+        pass
+
+    def client(network, *_a, **_kw):
+        tried.append(network)
+        raise Connected
+
+    monkeypatch.setattr(bt, "Client", client)
+    monkeypatch.setattr(td, "_wallets", lambda *_a, **_kw: (None, {}))
+    monkeypatch.setattr(td, "WALLET_PATH", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["testnet_deploy.py", *argv])
+    monkeypatch.delenv("QS_NETWORK", raising=False)
+    if env:
+        monkeypatch.setenv("QS_NETWORK", env)
+    with pytest.raises((Connected, SystemExit)) as err:
+        td.main()
+    return tried, str(err.value)
+
+
+@pytest.mark.parametrize("network", [
+    "finney", "Finney", " finney", "mainnet", "main", "archive", "devnet", "", "test2",
+    "wss://entrypoint-finney.opentensor.ai:443", "wss://archive.chain.opentensor.ai:443",
+    "wss://lite.chain.opentensor.ai:443", "wss://my-own-node.example:443",
+    "wss://test.finney.opentensor.ai.example:443", "wss://test.finney.opentensor.ai@evil.example",
+])
+def test_anything_but_testnet_is_refused(td, monkeypatch, tmp_path, network):
+    for argv, env in ((["--network", network], None), ([], network or "finney"),
+                      (["--network", network, "--dry-run"], None)):
+        tried, message = _run_main(td, monkeypatch, tmp_path, *argv, env=env)
+        assert tried == [] and MAINNET in message
+
+
+@pytest.mark.parametrize("network", ["test", "wss://test.finney.opentensor.ai:443"])
+def test_testnet_is_accepted(td, monkeypatch, tmp_path, network):
+    assert _run_main(td, monkeypatch, tmp_path, "--network", network)[0] == [network]
+    assert _run_main(td, monkeypatch, tmp_path)[0] == ["test"]  # the default
+
+
+def test_mainnet_needs_the_whole_flag(td, monkeypatch, tmp_path):
+    assert _run_main(td, monkeypatch, tmp_path, "--network", "finney", MAINNET)[0] == ["finney"]
+    assert _run_main(td, monkeypatch, tmp_path, "--network", "finney", MAINNET[:10])[0] == []
+    assert _run_main(td, monkeypatch, tmp_path, "--network", "ws://chain:9944", MAINNET)[0] == []

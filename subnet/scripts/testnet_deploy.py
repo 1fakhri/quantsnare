@@ -47,6 +47,8 @@ VALIDATOR_HOTKEY = "validator"  # under qs-owner; also the subnet-owner hotkey
 MINERS = "qs-tn-miners"       # hotkeys miner-1 .. miner-N only (no coldkey file)
 RAO = 1_000_000_000
 NETWORK_RATE_LIMIT = 720
+TESTNET = ("test", "wss://test.finney.opentensor.ai:443", "wss://test.finney.opentensor.ai")
+MAINNET_FLAG = "--allow-mainnet-and-spend-real-tao"
 
 
 @dataclass(frozen=True)
@@ -620,9 +622,20 @@ async def _retry(client, intent, wallet, what: str, state: dict, cfg: Config, tr
     raise RuntimeError(f"{what} never succeeded: {res.message}")
 
 
-async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dict:
+def check_network(network: str, allow_mainnet: bool) -> None:
+    """An allowlist: mainnet has many names and endpoints, and any other endpoint could be one."""
+    if network.startswith("ws://"):
+        raise SystemExit("testnet_deploy is for testnet; use localnet_bootstrap.py locally")
+    if network not in TESTNET and not allow_mainnet:
+        raise SystemExit(f"refused: {network!r} is not a known testnet endpoint ({', '.join(TESTNET)})"
+                         f", so this could spend real TAO. To do that on purpose, add {MAINNET_FLAG}")
+
+
+async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool, *,
+                 allow_mainnet: bool = False) -> dict:
     import bittensor as bt
 
+    check_network(network, allow_mainnet)
     owner, miners = _wallets(n_miners, create=not dry_run)
     state = _load_state()
     async with bt.Client(network) as client:
@@ -733,7 +746,7 @@ async def deploy(n_miners: int, network: str, cfg: Config, dry_run: bool) -> dic
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False)
     p.add_argument("--dry-run", action="store_true", help="print the plan and costs; send nothing")
     p.add_argument("--miners", type=int, default=9)
     p.add_argument("--network", default=os.environ.get("QS_NETWORK", "test"))
@@ -741,13 +754,15 @@ def main() -> None:
     p.add_argument("--tip-tao", type=float, default=Config.tip_tao)
     p.add_argument("--max-tip-tao", type=float, default=Config.max_tip_tao)
     p.add_argument("--windows", type=int, default=Config.windows)
+    p.add_argument(MAINNET_FLAG, action="store_true", dest="allow_mainnet",
+                   help="accept a network that is not testnet; every step then costs real TAO")
     args = p.parse_args()
-    if args.network.startswith("ws://"):
-        raise SystemExit("testnet_deploy is for testnet; use localnet_bootstrap.py locally")
+    check_network(args.network, args.allow_mainnet)
     cfg = Config(stake_tao=args.stake_tao, tip_tao=args.tip_tao, max_tip_tao=args.max_tip_tao,
                  windows=args.windows)
     Path(WALLET_PATH).mkdir(parents=True, exist_ok=True)
-    out = asyncio.run(deploy(args.miners, args.network, cfg, args.dry_run))
+    out = asyncio.run(deploy(args.miners, args.network, cfg, args.dry_run,
+                             allow_mainnet=args.allow_mainnet))
     print(json.dumps(out, indent=1, default=str))
 
 
