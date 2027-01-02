@@ -143,8 +143,9 @@ To run the Python tests, with Docker: `docker compose run --rm --no-deps dev uv 
 - **A flag says "degraded", not what is being served.** It doesn't name the model or the precision.
 - **`verify` and `rescore` can't show that the published answers are the ones miners sealed.** `verify` compares the
   published plan with the hash on chain, and `rescore` recomputes the scores from the published answers. That those are
-  the sealed answers, and which endpoints were unavailable, rests on the validator. It publishes only the answers'
-  hashes before the reveal.
+  the sealed answers, which endpoints were unavailable, which miners were not probed and which rounds failed rests on
+  the validator. Before the reveal it publishes only the answers' hashes. If publishing a round fails, the averages have
+  already moved, and the next round shows a MISMATCH. That hasn't happened on testnet.
 - **Our miners' incentive isn't paid out.** Their alpha balance on chain is 0. They belong to the subnet owner's
   coldkey, and the [chain's code](https://github.com/opentensor/subtensor/blob/main/pallets/subtensor/src/coinbase/run_coinbase.rs)
   recycles or burns incentive for the owner's own hotkeys. The incentive figures are shares, not earnings.

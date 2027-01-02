@@ -128,7 +128,7 @@ def check_round(doc: dict, prev: dict | None, *, first: bool = False) -> Check:
         out.unchecked.append("moving averages and weights (the document has none)")
         return out
     if before is None:
-        out.unchecked.append("moving averages and weights (the averages of the round before could not be read)")
+        out.unchecked.append("moving averages and weights (no usable averages from a round before it)")
         return out
     if gone := len(set(before) - set(by_key)):
         out.notes.append(f"{gone} miner(s) of the round before are no longer listed")

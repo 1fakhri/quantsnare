@@ -69,7 +69,7 @@ async def _fetch_json(http: httpx.AsyncClient, url: str) -> tuple[int, object, s
         return 0, None, f"unreachable ({type(exc).__name__})"
     try:
         return 200, json.loads(body), ""
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested absurdly deep
         return 200, None, "not JSON"
 
 
@@ -218,7 +218,8 @@ async def rescore_rounds(first: int, last: int, *, base_url: str, http: httpx.As
     A moving average needs the revealed round before, so rounds before `first` are read back to one. Only
     the index can say that a round failed (the site answers 404 for a failed round too). A failed round
     scores nobody and is passed over; after any other round that can't be read, the next one's averages
-    stay unchecked."""
+    stay unchecked. Averages may start at 0 in the first round of all, or where the rounds move to the chain
+    that the index names: a round that merely claims another chain or validator doesn't get that excuse."""
     base = base_url.rstrip("/")
     _status, index, _note = await _fetch_json(http, f"{base}/index.json")
     rows = index.get("rounds") if isinstance(index, dict) else None
@@ -236,8 +237,11 @@ async def rescore_rounds(first: int, last: int, *, base_url: str, http: httpx.As
             return None, True, ""
         return None, False, note or f"status {state!r}"
 
-    def chain_of(doc: dict) -> tuple:
-        return doc.get("network"), doc.get("netuid"), doc.get("validator_ss58")
+    def source(doc: dict) -> tuple:
+        return tuple(doc.get(k) for k in ("network", "netuid", "validator_ss58"))
+
+    current = source(index)[:2] if isinstance(index, dict) else None  # it names no validator
+    shown: tuple | None = None
 
     # (the last revealed round, whether rounds after it were unreadable)
     prev: dict | None = None
@@ -257,10 +261,13 @@ async def rescore_rounds(first: int, last: int, *, base_url: str, http: httpx.As
             unread += not failed
             lost = lost or not failed
             continue
-        other_chain = prev is not None and chain_of(prev) != chain_of(doc)
-        begins = not lost and (prev is None or other_chain)
+        moved = prev is not None and source(prev) != source(doc)
+        begins = not lost and (prev is None or source(prev)[:2] != source(doc)[:2] == current)
+        if source(doc) != shown:
+            shown = source(doc)
+            print("network {}, netuid {}, validator {}".format(*(printable(str(x))[:60] for x in shown)))
         try:
-            res = check_round(doc, None if lost or other_chain else prev, first=begins)
+            res = check_round(doc, None if lost or moved else prev, first=begins)
         except Malformed as exc:
             unread += 1
             lost = True
