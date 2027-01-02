@@ -183,7 +183,7 @@ test.describe("/miners", () => {
     ["incentive-zero", /Incentive from the chain is 0 for every kind in all \d+ recorded rounds/, "all-zero"],
     ["no-fp4", /No incentive recorded yet/, "no-series"],
     ["empty", /No incentive recorded yet/, "empty"],
-    ["stale", /Data may be stale: the validator hasn't published in over 4 h/, "stale"],
+    ["stale", /Data may be stale: the validator hasn't published in over 12 h/, "stale"],
     ["paused", /Rounds are paused/, "paused"],
     ["error", /Couldn't reach the round feed\./, "error"],
   ] as const) {

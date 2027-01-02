@@ -17,8 +17,9 @@ import { KIND_LABEL, kindRank, statusOf } from "./status";
 export type RevealedEntry = Extract<IndexEntry, { status: "revealed" }>;
 export type Role = "target" | "control" | "plant";
 
-/** Default round spacing (Task 10): data older than twice this is stale. */
-export const ROUND_SPACING_MS = 2 * 3600_000;
+/** Round spacing on testnet (QS_ROUND_SECONDS, RUNBOOK.md §8): data older than twice this is stale. */
+export const ROUND_SPACING_MS = 6 * 3600_000;
+export const STALE_AFTER_HOURS = (2 * ROUND_SPACING_MS) / 3600_000;
 /** A sealed round this long past its reveal time didn't reveal (validator stopped, write cap). */
 export const REVEAL_GRACE_MS = 15 * 60_000;
 /** The reveal flip and the hero count-up play only this soon after a reveal (design direction). */
@@ -279,7 +280,7 @@ export function effectiveClock(clock: Clock, nowMs: number): Clock {
   return clock;
 }
 
-/** updated_at older than 2 x round spacing (4 h). */
+/** updated_at older than 2 x round spacing (12 h). */
 export function isStaleAt(updatedAt: string, nowMs: number): boolean {
   const t = Date.parse(updatedAt);
   return Number.isFinite(t) && nowMs - t > 2 * ROUND_SPACING_MS;

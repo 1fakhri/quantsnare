@@ -5,12 +5,12 @@ import { SiteHeader } from "./SiteHeader";
 import { SiteFooter } from "./SiteFooter";
 
 describe("One stale treatment (UI gate 1 minor): a slim banner under the header, nowhere else", () => {
-  it("re-derives the 4 h staleness on the client from updated_at (the cached render said fresh)", () => {
-    const updatedAt = new Date(Date.now() - 5 * 3600_000).toISOString();
-    const renderedAt = Date.now() - 2 * 3600_000; // an ISR render from when the data was 3 h old
+  it("re-derives the 12 h staleness on the client from updated_at (the cached render said fresh)", () => {
+    const updatedAt = new Date(Date.now() - 13 * 3600_000).toISOString();
+    const renderedAt = Date.now() - 2 * 3600_000; // an ISR render from when the data was 11 h old
     const { container } = render(<SiteHeader stale={{ updatedAt, renderedAtMs: renderedAt }} />);
     const banner = screen.getByTestId("stale-banner");
-    expect(banner.textContent).toMatch(/Data may be stale: the validator hasn't published in over 4 h \(index updated 5 h ago\)/);
+    expect(banner.textContent).toMatch(/Data may be stale: the validator hasn't published in over 12 h \(index updated 13 h ago\)/);
     // directly under the header
     expect(container.querySelector("header")!.nextElementSibling).toBe(banner);
   });

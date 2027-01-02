@@ -234,9 +234,10 @@ describe("endpoint strip and round clock", () => {
     expect(strip.tiles).toHaveLength(20);
   });
 
-  it("index older than 2 x round spacing (4 h) is stale", () => {
-    expect(indexIsStale(index([], { updated_at: "2026-12-11T05:59:00Z" }), NOW)).toBe(true);
-    expect(indexIsStale(index([], { updated_at: "2026-12-11T06:01:00Z" }), NOW)).toBe(false);
+  it("index older than 2 x round spacing (12 h) is stale; a healthy 6 h cycle never is", () => {
+    expect(indexIsStale(index([], { updated_at: "2026-12-10T21:59:00Z" }), NOW)).toBe(true);
+    expect(indexIsStale(index([], { updated_at: "2026-12-10T22:01:00Z" }), NOW)).toBe(false);
+    expect(indexIsStale(index([], { updated_at: "2026-12-11T03:45:00Z" }), NOW)).toBe(false); // 6 h 15 min
   });
 });
 
