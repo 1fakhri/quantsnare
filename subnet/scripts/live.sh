@@ -108,7 +108,9 @@ block_plain_compose() {
     echo "# Written by subnet/scripts/live.sh: plain 'docker compose up' must not start the live testnet"
     echo "# services with this folder's settings. Use: bash subnet/scripts/live.sh up"
     echo "services:"
-    printf "  %s: { image: '$REPO:use-subnet-scripts-live.sh', build: !reset null, pull_policy: never, profiles: [testnet] }\n" \
+    # no networks or volumes: compose would first apply the folder's changes to those, and remove the
+    # running containers, before it finds that the image is missing
+    printf "  %s: { image: '$REPO:use-subnet-scripts-live.sh', build: !reset null, pull_policy: never, profiles: [testnet], networks: !reset null, network_mode: none, volumes: !reset null }\n" \
       "${SERVICES[@]}"
   } >"$GUARD"
 }

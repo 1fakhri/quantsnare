@@ -47,12 +47,25 @@ class Live:
     def __init__(self, root: Path, stub: Path):
         self.root, self.stub = root, stub
 
+    def env(self):
+        """No inherited GIT_DIR, and git never looks for a repo above the throwaway one."""
+        return {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **GIT_ENV,
+                "GIT_CEILING_DIRECTORIES": str(self.root.parent)}
+
+    def check_throwaway(self):
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=self.root, env=self.env(),
+                             capture_output=True, text=True, check=False).stdout.strip()
+        assert top and Path(top) == self.root.resolve(), f"refusing to run in {top or 'no repo'}"
+
     def git(self, *args):
-        return subprocess.run(["git", *args], cwd=self.root, env={**os.environ, **GIT_ENV},
+        if args[0] != "init":
+            self.check_throwaway()
+        return subprocess.run(["git", *args], cwd=self.root, env=self.env(),
                               check=True, capture_output=True, text=True).stdout.strip()
 
     def run(self, *args):
-        env = {**os.environ, "PATH": f"{self.stub}:{os.environ['PATH']}", "STUB_DIR": str(self.stub),
+        self.check_throwaway()
+        env = {**self.env(), "PATH": f"{self.stub}:{os.environ['PATH']}", "STUB_DIR": str(self.stub),
                "QS_LIVE_SETTLE_S": "0"}
         return subprocess.run(["bash", str(self.root / "subnet/scripts/live.sh"), *args],
                               env=env, capture_output=True, text=True, check=False)
@@ -312,7 +325,9 @@ def test_deploy_blocks_the_plain_compose_command_even_with_an_old_compose_file(l
     assert set(services) == set(SERVICES)
     for svc in services.values():
         assert svc == {"image": "quantsnare-subnet:use-subnet-scripts-live.sh", "build": "reset",
-                       "pull_policy": "never", "profiles": ["testnet"]}
+                       "pull_policy": "never", "profiles": ["testnet"],
+                       # else compose first reconciles a changed network, removing the containers
+                       "networks": "reset", "network_mode": "none", "volumes": "reset"}
     assert live.git("status", "--porcelain") == ""
     (live.root / "docker-compose.override.yml").write_text("services: {}  # mine\n")
     res = live.run("deploy", name)
