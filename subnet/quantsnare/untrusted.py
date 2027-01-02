@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 import zlib
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
 
 # Sent with every such request: a server that honours it replies uncompressed.
 NO_COMPRESSION = {"accept-encoding": "identity"}
+
+
+# One request at a time to each of a subnet's 256 uids, plus the store's own.
+MAX_CONNECTIONS = 300
+
+
+def miner_client() -> httpx.AsyncClient:
+    """The client for requests to miners. Two httpx defaults are wrong for that:
+    - it keeps every cookie any reply sets and copies the whole jar into each new request, so a
+      miner's cookies would pile up for the life of the process: this jar accepts none;
+    - it opens at most 100 connections, so stalling miners would keep the others waiting."""
+    return httpx.AsyncClient(
+        cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+        limits=httpx.Limits(max_connections=MAX_CONNECTIONS, max_keepalive_connections=20))
 
 
 class BodyRefused(Exception):

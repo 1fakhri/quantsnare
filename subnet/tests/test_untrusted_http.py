@@ -1,6 +1,7 @@
 """Replies from miners, providers and document mirrors, on real loopback sockets: a small reply that
 inflates to a large one must be refused without being inflated."""
 
+import asyncio
 import gzip
 import json
 import tracemalloc
@@ -49,12 +50,110 @@ class peak_memory:
         tracemalloc.stop()
 
 
+@pytest.fixture
+async def production_http(monkeypatch):
+    """The HTTP client `quantsnare validator` really builds; everything around it is faked."""
+    import bittensor as bt
+
+    import quantsnare.chain
+    import quantsnare.store
+
+    got, closing = asyncio.Queue(), asyncio.Event()
+
+    class Validator:
+        def __init__(self, _settings, _chain, _router, _families, _store, http, **_kw):
+            got.put_nowait(http)
+
+        async def run_forever(self):
+            await closing.wait()
+
+    class Anything:
+        def __init__(self, *_a, **_kw):
+            self.hotkey = type("H", (), {"ss58_address": "5V"})
+
+        async def connect(self, *_a):
+            pass
+
+        async def close(self):
+            pass
+
+    with monkeypatch.context() as m:  # undone once the client exists: the tests use the real ones
+        m.setattr(cli, "load_settings", lambda _role: cli.Settings())
+        m.setattr(bt, "Wallet", Anything)
+        m.setattr(quantsnare.chain, "Chain", Anything)
+        m.setattr(quantsnare.store, "Store", Anything)
+        m.setattr(vmod, "Validator", Validator)
+        task = asyncio.create_task(cli.run_validator(once=False))
+        http = await asyncio.wait_for(got.get(), 5)
+    yield http
+    closing.set()
+    await task
+
+
+def neuron(port: int) -> Neuron:
+    return Neuron(2, hk(1), "c", "127.0.0.1", port, False, 0.0)
+
+
+async def test_miners_cannot_leave_cookies_in_the_validator(tmp_path, wallet, raw_server,  # noqa: F811
+                                                             production_http):
+    v = Env(tmp_path, wallet, []).validator
+    v.http = production_http
+    cookies = "".join(f"set-cookie: c{i}=x; Path=/\r\n" for i in range(200)).encode()
+    port = await raw_server(head() + cookies + b"set-cookie: d=x; Domain=127.0.0.1\r\n", b"{}")
+    for _ in range(3):
+        assert await v._post_miner(neuron(port), "/probes", b"{}") == {}
+    assert len(production_http.cookies.jar) == 0
+    assert len(raw_server.requests) == 3
+    assert not any(b"cookie" in r.lower() for r in raw_server.requests)
+
+
+async def test_stalling_miners_do_not_use_up_the_connections(tmp_path, wallet, raw_server,  # noqa: F811
+                                                              production_http):
+    """A subnet has 256 uids. All the others stall; the last one still gets its turn."""
+    v = Env(tmp_path, wallet, []).validator
+    v.http, v.miner_timeout_s = production_http, 3
+    stalled = 0
+
+    async def stall(reader, _writer):
+        nonlocal stalled
+        stalled += 1
+        await reader.read()  # until the validator gives up
+
+    server = await asyncio.start_server(stall, "127.0.0.1", 0, backlog=512)
+    bad = neuron(server.sockets[0].getsockname()[1])
+    honest = neuron(await raw_server(head(), b"{}"))
+    others = [asyncio.create_task(v._post_miner(bad, "/probes", b"{}")) for _ in range(255)]
+    try:
+        while stalled < 100:  # as many as httpx allows by default
+            await asyncio.sleep(0.01)
+        # at once, not only when the stalled requests time out
+        assert await asyncio.wait_for(v._post_miner(honest, "/probes", b"{}"), 1) == {}
+    finally:
+        results = await asyncio.gather(*others, return_exceptions=True)
+        server.close()
+    assert all(isinstance(r, vmod.MinerError) for r in results)
+
+
+async def test_a_miner_gets_the_whole_round_timeout(tmp_path, wallet):  # noqa: F811
+    """httpx's own 5 s default must not cut a miner off before the round's deadline does."""
+    seen = []
+
+    def answer(request):
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, json={})
+
+    v = Env(tmp_path, wallet, []).validator
+    v.miner_timeout_s = vmod.MINER_TIMEOUT_S
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as v.http:
+        await v._post_miner(neuron(8091), "/probes", b"{}")
+    assert seen == [dict.fromkeys(("connect", "read", "write", "pool"), vmod.MINER_TIMEOUT_S)]
+
+
 async def post_miner(tmp_path, wallet, port):  # noqa: F811
     v = Env(tmp_path, wallet, []).validator
     async with httpx.AsyncClient() as http:
         v.http, v.miner_timeout_s = http, 5
-        return await v._post_miner(Neuron(2, hk(1), "c", "127.0.0.1", port, False, 0.0),
-                                   "/probes", b"{}")
+        return await v._post_miner(neuron(port), "/probes", b"{}")
 
 
 async def test_a_miners_compressed_reply_is_refused_unread(tmp_path, wallet, raw_server,  # noqa: F811

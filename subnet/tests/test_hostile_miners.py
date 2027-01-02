@@ -221,6 +221,24 @@ async def test_refused_prompts_do_not_take_endpoints_down(tmp_path, wallet, wher
     assert any(r["status"] == "unavailable" for rs in sent.values() for r in rs)
 
 
+async def test_unforwardable_answers_do_not_take_endpoints_down(tmp_path, wallet):  # noqa: F811
+    """Two hostile suites whose prompts make providers return broken text, against one honest one."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2), suite=probes("BADx", 8)),
+                                 FakeMiner(hk(3), suite=probes("BADy", 8))], **BIG_CAPS)
+    chat = env.router.chat
+
+    async def broken(slug, model, messages, **kw):
+        res = await chat(slug, model, messages, **kw)
+        if "BAD" in messages[-1]["content"]:
+            return ChatResult(text=LONE, tokens=[None], logprobs=[[]], cost_usd=res.cost_usd)
+        return res
+
+    env.router.chat = broken
+    out = await env.validator.run_round()
+    assert out.spend["sets_probed"] == 3
+    assert out.unavailable == set() and out.scores[hk(1)] > 0.5
+
+
 async def test_an_endpoint_that_refuses_every_set_is_unavailable(tmp_path, wallet):  # noqa: F811
     """Not the prompts' fault then: the endpoint is down for this round, as before."""
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"), FakeMiner(hk(2), suite=probes("z", 4))],

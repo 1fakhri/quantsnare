@@ -34,7 +34,7 @@ import httpx
 from .axon_policy import AxonPolicy
 from .config import SITE_DATA_URL, WALLETS_DIR, Settings, is_local_chain_endpoint, load_settings
 from .store import MAX_ROUNDS
-from .untrusted import NO_COMPRESSION, BodyRefused, printable, read_body
+from .untrusted import NO_COMPRESSION, BodyRefused, miner_client, printable, read_body
 
 log = logging.getLogger("quantsnare.cli")
 
@@ -346,7 +346,7 @@ async def run_validator(once: bool) -> None:
     wallet = bt.Wallet(settings.wallet_name, settings.hotkey)
     chain = Chain(wallet)
     await chain.connect(settings.network)
-    async with httpx.AsyncClient() as http:
+    async with miner_client() as http:
         store = Store(settings.blob_rw_token, network=settings.network, netuid=settings.netuid,
                       validator_ss58=wallet.hotkey.ss58_address, base_url=settings.blob_base_url,
                       http=http, revalidate_url=settings.web_revalidate_url,

@@ -250,8 +250,8 @@ def unavailable_labels(labels: list[str], probe_sets: list[list[ProbeKey]],
 
     An endpoint is out when at least UNAVAILABLE_SHARE of its calls failed. Two kinds of failure
     don't count: calls never sent for spend (`refused`), and prompts the provider answered with a
-    4xx (`rejected`), which are the probe's fault: a few miners could otherwise take any endpoint
-    out with prompts it refuses. But when every probe set saw that share fail, rejections
+    4xx or with something no miner can be sent (`rejected`), which are the probe's fault: a few
+    miners could otherwise take any endpoint out with such prompts. But when every probe set saw that share fail, rejections
     included, the endpoint is the common factor, and it is out as well."""
     def failed_share(label: str, pks, skip: set[Call]) -> float | None:
         calls = [c for pk in pks if (c := (label, pk)) in results
@@ -477,7 +477,8 @@ class Validator:
         try:
             async with asyncio.timeout(self.miner_timeout_s):
                 async with self.http.stream("POST", url, content=body, headers=headers,
-                                            follow_redirects=False) as resp:
+                                            follow_redirects=False,
+                                            timeout=self.miner_timeout_s) as resp:
                     if resp.status_code != 200:
                         raise MinerError(f"HTTP {resp.status_code}")
                     reply = await read_body(resp, MAX_REPLY_BYTES)  # never decompressed
@@ -650,7 +651,7 @@ class Validator:
         probe_sets: list[list[ProbeKey]] | None = None, *, held_before: float = 0.0,
     ) -> tuple[dict[Call, ProbeResult | Unavailable], float, set[Call], int, set[Call]]:
         """(results, probe spend in USD, calls refused for spend, sets with a refused probe, calls
-        whose prompt the provider rejected).
+        that count against the probe: see unavailable_labels).
 
         `held_before` is what the round already holds before any probe (the settled health
         check): the round-level held total starts from it, so the hard round cap covers both.
@@ -774,9 +775,15 @@ class Validator:
                     if res.status != "ok":
                         return Unavailable()
                     # Read back as a miner will: an answer that can't be sent (bad text, an
-                    # infinite logprob) fails here, for this call, and not at every miner.
-                    sent = ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
-                    return ProbeResult.model_validate_json(sent.model_dump_json())
+                    # infinite logprob) fails here, for this call, and not at every miner. It counts
+                    # against the probe, which may have provoked it, like a rejected prompt.
+                    try:
+                        sent = ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
+                        return ProbeResult.model_validate_json(sent.model_dump_json())
+                    except ValueError as exc:
+                        rejected.add((ep.label, pk))
+                        log.warning("%s: an answer can't be forwarded (%s)", ep.label, brief(exc))
+                        return Unavailable()
                 except (EndpointUnavailable, RateLimited) as exc:
                     if isinstance(exc, PromptRejected):
                         rejected.add((ep.label, pk))
