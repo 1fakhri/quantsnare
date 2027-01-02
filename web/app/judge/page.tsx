@@ -301,7 +301,7 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
                   reads the chain
                   {m.roundLocal
                     ? ". This round ran on a local chain that only the operator can reach, so use the curl + sha256 check."
-                    : " (it needs Linux, macOS or WSL). A public node prunes old state, so check a recent round: for an older one it may print UNVERIFIABLE (never MISMATCH)."}
+                    : " (it needs Linux, macOS or WSL). A public node prunes old state, so check a recent round: for an older one it may print UNVERIFIABLE (never MISMATCH)."}{" "}
                   Documents are served from the site&apos;s cache of the validator&apos;s public store.
                 </>
               }
