@@ -773,8 +773,10 @@ class Validator:
                                             max_tokens=max_tokens, temperature=0)
                     if res.status != "ok":
                         return Unavailable()
-                    # an answer no miner could be sent (bad text, NaN) fails here, for this call
-                    return ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
+                    # Read back as a miner will: an answer that can't be sent (bad text, an
+                    # infinite logprob) fails here, for this call, and not at every miner.
+                    sent = ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
+                    return ProbeResult.model_validate_json(sent.model_dump_json())
                 except (EndpointUnavailable, RateLimited) as exc:
                     if isinstance(exc, PromptRejected):
                         rejected.add((ep.label, pk))

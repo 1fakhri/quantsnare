@@ -64,7 +64,7 @@ class ProbeResult(BaseModel):
     status: Literal["ok"] = "ok"
     text: Text
     tokens: list[Text]
-    logprobs: list[list[tuple[Text, Annotated[float, Field(allow_inf_nan=False)]]]]
+    logprobs: list[list[tuple[Text, float]]]
 
 
 class Unavailable(BaseModel):
