@@ -10,7 +10,8 @@ endpoints only, see plan.CLEAN_QUANTS); targets are never scored:
 So a constant 0.5, junk keys, or always-clean earn 0, and a perfect miner earns 1.
 None or empty verdicts score 0; labels in `unavailable` are excluded; labels not in the
 plan are ignored; with no items (or 1 - S0 = 0) every miner scores 0. p is clamped and
-rounded to 3 decimals first.
+rounded to 3 decimals first. That holds only with enough available plants and controls: a round
+below MIN_PLANTS or MIN_CONTROLS is not scored at all (can_tell_detectors).
 
 Sybil split: miners whose scored-label vectors are identical (sha256 of the available
 plant and control values at 3 decimals, 0.5 for omitted, sorted by label) share one
@@ -32,6 +33,11 @@ from quantsnare.protocol import Verdicts
 
 CONTROL_WEIGHT = 3.0
 FLAG_THRESHOLD = 0.6
+# The fewest available endpoints with which a round can tell a detector from a constant answer, out of
+# the 10 plants and 5 controls a plan has. Replaying rounds 11-21 with every subset of their plants, the
+# always-clean miner (p = 0.05) earns up to 0.99 with none, 0.22 with 5 and 0.09 with 6, and 0 from 7
+# on; the fewest a published round had is 8. With 1 control "all flagged" still earns 0.16, with 2 nothing.
+MIN_PLANTS, MIN_CONTROLS = 7, 2
 
 
 @dataclass(frozen=True)
@@ -50,6 +56,12 @@ def _items(plan: RoundPlan, unavailable: Collection[str], role: str | None = Non
     return [e for e in plan.endpoints
             if e.role != "target" and e.label not in unavailable
             and (role is None or e.role == role)]
+
+
+def can_tell_detectors(plan: RoundPlan, unavailable: Collection[str]) -> bool:
+    """Whether enough plants and controls are available for the scores to mean anything."""
+    return (len(_items(plan, unavailable, "plant")) >= MIN_PLANTS
+            and len(_items(plan, unavailable, "control")) >= MIN_CONTROLS)
 
 
 def _value(v: Verdicts, label: str) -> float:

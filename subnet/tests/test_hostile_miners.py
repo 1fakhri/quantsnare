@@ -10,7 +10,15 @@ from pydantic import ValidationError
 from quantsnare import openrouter as orr
 from quantsnare import validator as vmod
 from quantsnare.openrouter import EndpointUnavailable
-from quantsnare.protocol import Message, Probe, ProbeSuite, Verdicts, decode_verdicts
+from quantsnare.protocol import (
+    Message,
+    Probe,
+    ProbeResult,
+    ProbeSuite,
+    Unavailable,
+    Verdicts,
+    decode_verdicts,
+)
 from quantsnare.types import ChatResult
 from tests.test_validator import Env, FakeMiner, hk, wallet  # noqa: F401
 
@@ -293,3 +301,56 @@ async def test_which_provider_errors_blame_the_prompt(monkeypatch, status, body,
     with pytest.raises(EndpointUnavailable) as err:
         await orr.chat("p", "m", [USER], max_tokens=1, api_key="k")
     assert (type(err.value).__name__ == "PromptRejected") is prompt_fault
+
+
+# ---- who can take an endpoint out of a round -----------------------------------------------------
+
+def outs(*sets, rejected=(), refused=()):
+    """Is the one endpoint out? Each set is a string with a letter per call: f(ailed) or o(k)."""
+    probe_sets = [[(f"{i}-{j}", 0) for j in range(len(s))] for i, s in enumerate(sets)]
+    results = {("ep", pk): Unavailable() if c == "f" else OK
+               for pks, s in zip(probe_sets, sets, strict=True) for pk, c in zip(pks, s, strict=True)}
+    pick = lambda which: {("ep", pk) for i in which for pk in probe_sets[i]}
+    return bool(vmod.unavailable_labels(["ep"], probe_sets, results, pick(refused), pick(rejected)))
+
+
+OK = ProbeResult(text="a", tokens=["a"], logprobs=[[("a", -0.1)]])
+
+
+@pytest.mark.parametrize("out, sets, kw", [
+    (False, ("oooooooo", "ffffffff", "ffffffff"), {}),  # two hostile sets against an honest one
+    (False, ("oo", "ffffffff", "ffffffff"), {}),
+    (False, ("oooof", "ffffffff"), {}),
+    (True, ("ffffffff", "ffffffff", "o"), {}),  # one call is no share: it can't keep an endpoint in
+    (True, ("ffffffff", "ffffffff", "f"), {}),
+    (True, ("ffffoooo", "ffffoooo"), {}),
+    (False, ("fffooooo", "fffooooo"), {}),
+    (False, ("ffffffff", "oooooooo"), {"rejected": (0,)}),
+    (True, ("ffffffff", "ffffffff"), {"rejected": (0,)}),
+    (False, ("ffffffff", "oooooooo"), {"refused": (0,)}),
+    (True, ("ffffffff", "oooooooo"), {"refused": (1,)}),
+], ids=str)
+def test_an_endpoint_is_out_only_when_every_probe_set_lost_it(out, sets, kw):
+    assert outs(*sets, **kw) is out
+
+
+async def test_hostile_sets_get_no_second_freeze_in_a_row(tmp_path, wallet):  # noqa: F811
+    """Three hostile sets fill a round and nothing can be scored. That uses up their turn, so the
+    honest set is in the next one."""
+    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle"),
+                                 *(FakeMiner(hk(i), suite=probes(f"BAD{i}x", 8)) for i in (2, 3, 4))],
+              **BIG_CAPS)
+    v = env.validator
+    v.state.ema = {hk(1): 0.5, hk(2): 0.5}
+    v.state.rotation = {hk(1): 0.3, hk(2): 0.1, hk(3): 0.1, hk(4): 0.1}
+    chat = env.router.chat
+
+    async def failing(slug, model, messages, **kw):
+        if "BAD" in messages[-1]["content"]:
+            raise EndpointUnavailable("HTTP 502")
+        return await chat(slug, model, messages, **kw)
+
+    env.router.chat = failing
+    first, second = await v.run_round(), await v.run_round()
+    assert first.status == "failed" and first.ema == {hk(1): 0.5, hk(2): 0.5}
+    assert second.status == "revealed" and second.scores[hk(1)] > 0.9 and second.ema[hk(1)] > 0.5

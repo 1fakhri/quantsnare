@@ -9,9 +9,11 @@ import pytest
 
 from quantsnare import uplink as umod
 from quantsnare.openrouter import CreditExhausted, EndpointUnavailable
-from quantsnare.protocol import Probe, ProbeSuite
+from quantsnare.plan import N_CONTROLS, N_PLANTS, N_TARGETS
+from quantsnare.protocol import Probe, ProbeSuite, Unavailable, Verdicts
+from quantsnare.scoring import MIN_CONTROLS, MIN_PLANTS
 from quantsnare.uplink import Uplink
-from tests.test_validator import Env, FakeMiner, hk, wallet  # noqa: F401
+from tests.test_validator import Env, FakeMiner, fake_seal, hk, wallet  # noqa: F401
 
 HOSTS = ("https://one.example", "https://two.example")  # the first one stands for OpenRouter
 START = 1_800_000_000.0
@@ -285,13 +287,14 @@ class Net:
     def run(self):
         return sim(self.env.validator.run_round())
 
-    def assert_failed(self, out, reason):
+    def assert_failed(self, out, reason, *, turn_used=False):
         env = self.env
         assert (out.status, out.round_id) == ("failed", 7)
         assert out.scores == {} and out.ema == EMA == env.validator.state.ema
         saved = json.loads(env.state_path.read_text())
         assert saved["ema"] == EMA
-        assert saved["rotation"] == {h: float(i) for i, h in enumerate(EMA)}  # nobody lost their turn
+        assert saved["rotation"] == ({h: 7.0 for h in EMA} if turn_used else  # else nobody lost their turn
+                                     {h: float(i) for i, h in enumerate(EMA)})
         assert saved["last_round_id"] == 7 and saved["last_round_started_at"] == START
         assert env.chain.weights == [] and not out.weights_set
         assert env.beacon.asked_at == [] and not any(e[0] == "open" for e in env.events)
@@ -351,9 +354,10 @@ def hostile_env(tmp_path, wallet, **kw):  # noqa: F811
 
 
 def test_hostile_miners_cannot_cancel_a_round_with_dead_endpoints(tmp_path, wallet):  # noqa: F811
+    """Every endpoint failed most of its calls, but not the honest miner's: it is scored on all of them."""
     net = hostile_env(tmp_path, wallet)
     out = net.run()
-    assert len(out.unavailable) >= 18
+    assert out.unavailable == set() and out.scores[hk(1)] > 0.9
     assert out.status == "revealed" and set(out.scores) == set(EMA)
     assert out.ema[hk(2)] < EMA[hk(2)] and out.ema[hk(3)] < EMA[hk(3)]
     assert net.env.blob.doc("index.json")["rounds"][0]["status"] == "revealed"
@@ -433,24 +437,84 @@ def test_one_missed_look_at_openrouter_fails_nothing(tmp_path, wallet):  # noqa:
     assert net.run().status == "revealed"
 
 
-@pytest.mark.parametrize("call_s", [0.01, 5])
-def test_hostile_probes_that_fail_every_call_do_not_cancel_the_round(tmp_path, wallet, call_s):  # noqa: F811
-    """OpenRouter answers the free check, so it is the prompts: scored, as with fewer dead endpoints."""
-    net = Net(tmp_path, wallet, call_s=call_s, miners=[
-        FakeMiner(hk(i), "ok", suite(f"evil-{i}", 8)) for i in (1, 2, 3)])
-    chat = net.env.router.chat
+def dead_when(net, dead) -> None:
+    """Provider calls fail with a 5xx when dead(endpoint, prompt); OpenRouter's free check answers."""
+    run_probes, chat = net.env.validator._run_probes, net.env.router.chat
 
     async def failing(slug, model, messages, **kw):
         res = await chat(slug, model, messages, **kw)
-        if net.env.router.is_health(messages, kw["max_tokens"]):
-            return res
-        raise EndpointUnavailable("HTTP 502")
+        if not net.env.router.is_health(messages, kw["max_tokens"]) and dead(None, messages[-1]["content"]):
+            raise EndpointUnavailable("HTTP 502")
+        return res
 
-    net.env.router.chat = failing
+    async def probes(plan, *a, **kw):  # the router does not see labels: fail those here
+        results, *rest = await run_probes(plan, *a, **kw)
+        eps = {e.label: e for e in plan.endpoints}
+        for (label, pk) in results:
+            if dead(eps[label], json.loads(pk[0])["messages"][-1]["content"]):
+                results[(label, pk)] = Unavailable()
+        return results, *rest
+
+    net.env.router.chat, net.env.validator._run_probes = failing, probes
+
+
+@pytest.mark.parametrize("call_s", [0.01, 5])
+def test_when_every_probe_set_fails_nobody_is_scored(tmp_path, wallet, call_s):  # noqa: F811
+    """OpenRouter answers the free check, so this is no outage. Nothing was measured either way."""
+    net = Net(tmp_path, wallet, call_s=call_s, miners=[
+        FakeMiner(hk(i), "ok", suite(f"evil-{i}", 8)) for i in (1, 2, 3)])
+    dead_when(net, lambda _ep, _text: True)
     out = net.run()
-    assert len(out.unavailable) == 20 and out.status == "revealed"
-    assert set(out.scores.values()) == {0.0}
-    assert out.ema == pytest.approx({h: 0.7 * e for h, e in EMA.items()})
+    assert len(out.unavailable) == 20 and "/responses" not in net.phase_at
+    net.assert_failed(out, "too_few_scorable", turn_used=True)
+    assert set(net.env.blob.docs) == {"index.json"}  # the signed buyer list is not touched
+
+
+def first(plan_role, n):
+    """dead(): the first n endpoints of a role, for every prompt."""
+    seen: list[str] = []
+
+    def dead(ep, _text):
+        if ep is None or ep.role != plan_role:
+            return False
+        if ep.label not in seen:
+            seen.append(ep.label)
+        return ep.label in seen[:n]
+    return dead
+
+
+@pytest.mark.parametrize("role, n, status", [
+    ("plant", N_PLANTS - MIN_PLANTS, "revealed"), ("plant", N_PLANTS - MIN_PLANTS + 1, "failed"),
+    ("plant", N_PLANTS, "failed"), ("target", N_TARGETS, "revealed"),
+    ("control", N_CONTROLS - MIN_CONTROLS, "revealed"), ("control", N_CONTROLS - MIN_CONTROLS + 1, "failed"),
+    ("control", N_CONTROLS, "failed")])
+def test_a_round_counts_only_with_enough_plants_and_controls(tmp_path, wallet, role, n, status):  # noqa: F811
+    net = Net(tmp_path, wallet, call_s=0.01)
+    dead_when(net, first(role, n))
+    out = net.run()
+    assert len(out.unavailable) == n
+    if status == "failed":
+        net.assert_failed(out, "too_few_scorable", turn_used=True)
+    else:
+        assert out.status == "revealed" and min(out.scores.values()) > 0.3
+
+
+def test_always_clean_never_gains_from_dead_plants(tmp_path, wallet):  # noqa: F811
+    class Clean(FakeMiner):
+        async def handle(self, req, events):
+            if req.url.path != "/responses":
+                return await super().handle(req, events)
+            body = json.loads(req.content)
+            return httpx.Response(200, json={"sealed": fake_seal(Verdicts(
+                round_id=body["round_id"], p={lb: 0.05 for lb in body["results"]}))})
+
+    for n in range(N_PLANTS + 1):
+        net = Net(tmp_path / str(n), wallet, call_s=0.01, miners=[
+            FakeMiner(hk(1), "oracle"), Clean(hk(2)), Clean(hk(3), suite=suite("c"))])
+        dead_when(net, first("plant", n))
+        out = net.run()
+        assert out.scores.get(hk(2), 0) == out.scores.get(hk(3), 0) == 0
+        assert out.ema[hk(2)] <= EMA[hk(2)] and out.ema[hk(1)] >= EMA[hk(1)]
 
 
 def test_an_outage_at_a_drand_relay_fails_nothing(tmp_path, wallet):  # noqa: F811
@@ -532,16 +596,21 @@ def test_late_because_we_were_offline_says_offline(tmp_path, wallet):  # noqa: F
 
 
 def test_miners_using_all_their_time_do_not_make_a_round_late(tmp_path, wallet):  # noqa: F811
-    """Probes that never answer and a miner that takes 9.9 s in both phases: still time to seal."""
-    net = Net(tmp_path, wallet, call_s=10**5)
-    route = net.route
+    """Some probes never answer and every miner takes 9.9 s in both phases: still time to seal."""
+    net = Net(tmp_path, wallet)
+    route, chat = net.route, net.env.router.chat
 
     async def slow(req):
         if req.url.path in ("/probes", "/responses"):
             await asyncio.sleep(9.9)
         return await route(req)
 
-    net.route = slow
+    async def stuck(slug, model, messages, **kw):
+        if messages[-1]["content"] == "q3":
+            await _hang()
+        return await chat(slug, model, messages, **kw)
+
+    net.route, net.env.router.chat = slow, stuck
     out = net.run()
     assert out.status == "revealed"
     assert net.phase_at["/responses"] >= 249 and all(out.verdicts.values())

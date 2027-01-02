@@ -2,7 +2,8 @@ import math
 
 import pytest
 
-from quantsnare.plan import Endpoint, RoundPlan
+from quantsnare import scoring
+from quantsnare.plan import N_CONTROLS, N_PLANTS, Endpoint, RoundPlan
 from quantsnare.protocol import Verdicts
 from quantsnare.scoring import (
     Headline,
@@ -300,3 +301,41 @@ def test_headline_counts_five_sybils_as_one_miner():
     h = headline(PLAN, verdicts, scores)
     # sybils (total weight one) tie the lone rival: network p = 0.5 -> nothing flagged
     assert h.caught_pct == 0.0 and h.false_accusation_pct == 0.0
+
+
+# ---- can this round tell a detector from a constant answer? ----------------------------------------
+
+def sized_plan(plants: int, controls: int) -> RoundPlan:
+    roles = ["plant"] * plants + ["control"] * controls + ["target"] * 5
+    return RoundPlan(round_id=1, model="m", nonce_hex="00", endpoints=[
+        Endpoint(label=f"ep-{i:02d}", provider_slug="x", declared_quant="fp8", role=role,
+                 family="f" if role == "plant" else None, params=None)
+        for i, role in enumerate(roles, 1)])
+
+
+def constant(plan, p):
+    v = Verdicts(round_id=1, p={e.label: p for e in plan.endpoints})
+    return scoring.round_scores(plan, {"m": v}, set())["m"]
+
+
+def test_the_minimums_are_where_a_constant_answer_stops_paying():
+    """"All clean" (0 to 0.1; the demo miner says 0.05) and "all flagged" earn 0 in every round that
+    counts, and something just below."""
+    for plants in range(scoring.MIN_PLANTS, N_PLANTS + 1):
+        for controls in range(scoring.MIN_CONTROLS, N_CONTROLS + 1):
+            plan = sized_plan(plants, controls)
+            assert scoring.can_tell_detectors(plan, set())
+            assert [constant(plan, p) for p in (0, 0.05, 0.1, 0.9, 0.95, 1)] == [0] * 6
+    fewer = sized_plan(scoring.MIN_PLANTS - 1, N_CONTROLS)
+    assert constant(fewer, 0.1) > 0 and not scoring.can_tell_detectors(fewer, set())
+    fewer = sized_plan(N_PLANTS, scoring.MIN_CONTROLS - 1)
+    assert constant(fewer, 1) > 0 and not scoring.can_tell_detectors(fewer, set())
+
+
+def test_only_available_endpoints_count_toward_the_minimums():
+    plan = sized_plan(N_PLANTS, N_CONTROLS)
+    plants = [e.label for e in plan.endpoints if e.role == "plant"]
+    targets = [e.label for e in plan.endpoints if e.role == "target"]
+    spare = N_PLANTS - scoring.MIN_PLANTS
+    assert scoring.can_tell_detectors(plan, {*plants[:spare], *targets})
+    assert not scoring.can_tell_detectors(plan, plants[:spare + 1])

@@ -57,12 +57,12 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
                                          relay gave the signature that opens the verdicts),
                                          "validator_offline" (our own connection was lost while
                                          asking), "provider_unreachable" (OpenRouter was down
-                                         while the probes ran) or "too_late_to_seal" (no time
-                                         left to seal before the reveal). A sealed entry left by a previous process is marked
+                                         while the probes ran), "too_late_to_seal" (no time
+                                         left to seal before the reveal) or "too_few_scorable"
+                                         (too few plants or controls available). A sealed entry left by a previous process is marked
                                          failed on load (rounds are never resumed).
                         A round whose sealed verdicts all failed to open has headline null and
                         "no_valid_verdicts": true (doc and entry), never a "caught 0%".
-                        Headline null alone: every planted endpoint was down.
                         incentive[kind] = [{round_id, value}]: chain incentive summed per kind,
                         read at the START of round round_id + 1 (lagged: round round_id's
                         commit-reveal weights need a reveal and an epoch to show up)
@@ -562,9 +562,8 @@ class Store:
     ) -> None:
         """Overwrite rounds/<id>.json with the full reveal, then index.json and the buyer list.
 
-        `headline` None means nothing was measured: no sealed verdict opened (the round then also
-        publishes no_valid_verdicts true), or no planted endpoint was left to catch. The round
-        publishes headline null, and the index headline keeps the last valid one. The entry
+        `headline` None means no sealed verdict opened: the round publishes headline null and
+        no_valid_verdicts true, and the index headline keeps the last valid one. The entry
         becomes "revealed" only once the round document is written; if that write fails it
         becomes "failed" and the error propagates (no index or buyer-list write).
 
@@ -611,7 +610,7 @@ class Store:
         )
         entry = {"id": plan.round_id, "status": "revealed", "started_at": doc["started_at"],
                  "headline": head, "cost_usd": cost}
-        if head is None and not any(verdicts.values()):
+        if head is None:
             doc["no_valid_verdicts"] = entry["no_valid_verdicts"] = True
         if spend is not None:
             doc["spend"] = dict(spend)

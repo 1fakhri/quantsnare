@@ -2153,28 +2153,6 @@ async def test_unreadable_registry_keeps_the_round_due(tmp_path, wallet, caplog)
     assert host.paid == [again + GRACE_S]
 
 
-async def test_no_headline_when_every_plant_was_down(tmp_path, wallet, caplog):
-    """"Caught 0%" of nothing is no result: the last real headline stays."""
-    env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])
-    first = await env.validator.run_round()
-    env.chain.head += 500
-    chat = env.router.chat
-
-    async def plants_down(slug, model, messages, **kw):
-        if env.router.is_health(messages, kw["max_tokens"]):
-            return await chat(slug, model, messages, **kw)
-        raise EndpointUnavailable("HTTP 502")
-
-    env.router.chat = plants_down
-    out = await env.validator.run_round()
-    assert out.status == "revealed" and out.verdicts[hk(1)] is not None and out.headline is None
-    doc, index = env.blob.doc("rounds/2.json"), env.blob.doc("index.json")
-    assert doc["headline"] is None and "no_valid_verdicts" not in doc  # the verdicts were fine
-    assert index["rounds"][0]["headline"] is None
-    assert index["headline"]["caught_pct"] == first.headline.caught_pct
-    assert "no planted endpoint was available" in caplog.text
-
-
 async def test_weights_held_by_the_rate_limit_follow_soon(tmp_path, wallet):
     """A keep-alive just before the reveal must not keep a round's own scores back for 2,500 blocks."""
     env = Env(tmp_path, wallet, [FakeMiner(hk(1), "oracle")])

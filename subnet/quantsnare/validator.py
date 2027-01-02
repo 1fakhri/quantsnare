@@ -62,8 +62,13 @@ failing, so it is watched separately (uplink.py), by a check no miner can influe
 stop the paid calls, and the round is published as "failed" (validator_offline). So does OpenRouter itself
 being down while paid calls are made, since all of them go through it (provider_unreachable; no longer once
 the provider answers are in), and a reveal too close for miners to seal (too_late_to_seal). EMA, weights and
-the probe rotation stay as they were. Endpoints or miners being unavailable never fails a round: hostile
-miners can cause that.
+the probe rotation stay as they were.
+
+Too few plants or controls available (scoring.MIN_PLANTS, MIN_CONTROLS): "all clean" or "all flagged" would be
+a winning answer, so the round is "failed" as well (too_few_scorable). Miners could want that, to freeze the
+scores. So an endpoint is out only if every probe set of at least VOTING_CALLS calls lost it
+(unavailable_labels): one honest set in the round is enough to keep it in. And the sets probed have used
+up their turn, so others come first in the next round.
 
 Beacon lost during a round: the signature is asked for again for up to BEACON_WAIT_S. Without it no
 verdict can be judged, so nobody is: the round is published as "failed", EMA and weights stay as
@@ -149,6 +154,7 @@ WEIGHTS_RATE_LIMIT_BLOCKS = 100
 WEIGHTS_ATTEMPTS = 3
 STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5
+VOTING_CALLS = 2  # calls a probe set needs at an endpoint to have a say: one call is no share
 KEEPALIVE_POLL_S = 12.0
 STOP_POLL_S = 0.5  # how soon the provider phase notices that it must stop (uplink.py)
 # a round skipped because the public index, the beacon or the registry is unreadable, or a failed round whose
@@ -161,6 +167,7 @@ BEACON_UNREACHABLE = "beacon_unreachable"
 VALIDATOR_OFFLINE = "validator_offline"
 PROVIDER_UNREACHABLE = "provider_unreachable"
 TOO_LATE_TO_SEAL = "too_late_to_seal"
+TOO_FEW_SCORABLE = "too_few_scorable"
 # Pre-round provider health check: the same request for every endpoint, before any plan exists.
 HEALTH_MESSAGES: tuple[dict[str, str], ...] = ({"role": "user", "content": "Hi"},)
 HEALTH_MAX_TOKENS = 1
@@ -285,12 +292,14 @@ def unavailable_labels(labels: list[str], probe_sets: list[list[ProbeKey]],
     An endpoint is out when at least UNAVAILABLE_SHARE of its calls failed. Two kinds of failure
     don't count: calls never sent for spend (`refused`), and prompts the provider answered with a
     4xx or with something no miner can be sent (`rejected`), which are the probe's fault: a few
-    miners could otherwise take any endpoint out with such prompts. But when every probe set saw that share fail, rejections
-    included, the endpoint is the common factor, and it is out as well."""
-    def failed_share(label: str, pks, skip: set[Call]) -> float | None:
+    miners could otherwise take any endpoint out with such prompts. Nor is an endpoint out while any probe
+    set with at least VOTING_CALLS calls there got answers to more than half of them: prompts can also make
+    a provider fail. But when every probe set saw that share fail, rejections included, the endpoint is the
+    common factor, and it is out as well."""
+    def failed_share(label: str, pks, skip: set[Call], least: int = 1) -> float | None:
         calls = [c for pk in pks if (c := (label, pk)) in results
                  and c not in refused and c not in skip]
-        if not calls:
+        if len(calls) < least:
             return None
         return sum(isinstance(results[c], Unavailable) for c in calls) / len(calls)
 
@@ -300,7 +309,10 @@ def unavailable_labels(labels: list[str], probe_sets: list[list[ProbeKey]],
         pooled = failed_share(label, every, rejected)
         per_set = [s for pks in probe_sets
                    if (s := failed_share(label, set(pks), set())) is not None]
-        if ((pooled is not None and pooled >= UNAVAILABLE_SHARE)
+        votes = [s for pks in probe_sets
+                 if (s := failed_share(label, set(pks), set(), VOTING_CALLS)) is not None]
+        if ((pooled is not None and pooled >= UNAVAILABLE_SHARE
+             and min(votes, default=1.0) >= UNAVAILABLE_SHARE)
                 or (per_set and min(per_set) >= UNAVAILABLE_SHARE)):
             out.add(label)
     return out
@@ -1067,12 +1079,14 @@ class Validator:
             left = timelock.reveal_time(reveal_round).timestamp() - self.wall()
             late = left < self.miner_timeout_s
             sealed: dict[str, str] = {}
-            if not late and not net.stop.is_set():
+            scorable = scoring.can_tell_detectors(plan, unavailable)
+            if scorable and not late and not net.stop.is_set():
                 sealed = {hk: s for hk, s in await asyncio.gather(*(respond(hk) for hk in probed))
                           if s is not None}
             reason = (VALIDATOR_OFFLINE if await net.settle()
                       else PROVIDER_UNREACHABLE if net.provider_lost
-                      else TOO_LATE_TO_SEAL if late else None)
+                      else TOO_LATE_TO_SEAL if late
+                      else TOO_FEW_SCORABLE if not scorable else None)
 
         async def fail(reason: str, why: str) -> RoundOutcome:
             log.error("round %d failed: %s. No miner is scored; EMA and weights stay as they were "
@@ -1084,12 +1098,15 @@ class Validator:
                                 kinds={hk: kind for hk, (_uid, kind) in meta.items()})
 
         if reason is not None:
-            self.state.rotation = rotation  # nobody was scored, so nobody used up their turn
+            if reason != TOO_FEW_SCORABLE:  # that one may be the doing of the sets probed: turn used
+                self.state.rotation = rotation
             self.state.save()
             return await fail(reason, {
                 VALIDATOR_OFFLINE: "our own connection was lost while asking miners and providers",
                 PROVIDER_UNREACHABLE: "OpenRouter was down while the probes ran",
-                TOO_LATE_TO_SEAL: f"{left:.0f} s left before the reveal, too late to seal"}[reason])
+                TOO_LATE_TO_SEAL: f"{left:.0f} s left before the reveal, too late to seal",
+                TOO_FEW_SCORABLE: f"too few plants or controls available ({len(unavailable)} endpoints "
+                                  "out) to tell a detector from a constant answer"}[reason])
         await self._publish("sealed hashes", self.store.record_sealed(
             {hk: hashlib.sha256(bytes.fromhex(s)).hexdigest() for hk, s in sealed.items()}))
 
@@ -1120,8 +1137,6 @@ class Validator:
         real = scoring.real_target_verdicts(available, verdicts, scores)
         valid = any(v is not None for v in verdicts.values())
         head = scoring.headline(plan, verdicts, scores, unavailable) if valid else None
-        if head is not None and not head.n_plants:
-            head = None  # every planted endpoint was down: "caught 0%" of nothing is no result
         signed = signed_verdict_list(self.wallet, model=plan.model, round_id=round_id,
                                      real_verdicts=real)
         await self._refresh_registered(netuid)
@@ -1130,8 +1145,8 @@ class Validator:
             miners=meta, ema=self.state.ema, weights=weights if weights_set else {},
             spend=spend, unprobed=unprobed, health=health))
         if head is None:
-            log.warning("round %d revealed without a headline (%s), $%.4f", round_id,
-                        "no planted endpoint was available" if valid else "no valid verdicts", cost)
+            log.warning("round %d revealed with no valid verdicts (none opened), $%.4f",
+                        round_id, cost)
         else:
             log.info("round %d revealed: caught %.1f%%, false accusations %.1f%%, $%.4f",
                      round_id, head.caught_pct, head.false_accusation_pct, cost)
