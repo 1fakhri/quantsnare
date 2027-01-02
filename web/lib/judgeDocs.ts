@@ -84,8 +84,7 @@ export function callApiCommand(validatorSs58: string): string | null {
 
 /**
  * Step 5: the README's "Run a miner" commands, line for line (lib/shellCommands.test.ts compares
- * them). Only the README's trailing comments are left out: zsh, the macOS default, doesn't take
- * them in pasted lines.
+ * them).
  */
 const CLONE = `git clone ${REPO_URL} && cd quantsnare/subnet`;
 export const TESTNET_MINER = {

@@ -47,7 +47,7 @@ describe("copyable commands", () => {
   });
 });
 
-/** The commands in one README heading's ```sh blocks, in order, without their trailing comments. */
+/** The lines in one README heading's ```sh blocks, in order. */
 function readmeCommands(heading: string): string[] {
   const readme = readFileSync(join(process.cwd(), "..", "README.md"), "utf8").replace(/\r\n/g, "\n");
   const start = readme.indexOf(`\n${heading}\n`);
@@ -56,7 +56,7 @@ function readmeCommands(heading: string): string[] {
   const end = body.search(/^#{2,3} /m);
   const section = end === -1 ? body : body.slice(0, end);
   return [...section.matchAll(/^```sh\n([\s\S]*?)^```/gm)].flatMap(([, code]) =>
-    code.split("\n").map((l) => l.replace(/\s+#.*$/, "")).filter(Boolean),
+    code.split("\n").filter(Boolean),
   );
 }
 
