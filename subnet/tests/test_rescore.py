@@ -1,6 +1,7 @@
 """`quantsnare rescore`: a published round is recomputed, and every altered figure is named."""
 
 import copy
+import json
 
 import httpx
 import pytest
@@ -36,108 +37,183 @@ def round_doc(rid=5, **kw) -> dict:
             "real_target_verdicts": {f"p{i}/fp8": 0.5661 for i in range(15, 20)}} | kw
 
 
-def before(**emas) -> dict:
+def before(**kw) -> dict:
+    """Round 4, after which every average was 0.5."""
     return {"id": 4, "network": "test", "netuid": 803, "status": "revealed",
-            "miners": [{"hotkey": f"hk{i}", "ema": emas.get(f"hk{i}", 0.5)} for i in range(1, 5)]}
+            "miners": [{"hotkey": f"hk{i}", "uid": i, "ema": 0.5} for i in range(1, 5)]} | kw
+
+
+def put(doc: dict, path: tuple, value) -> dict:
+    doc = at = copy.deepcopy(doc)
+    for key in path[:-1]:
+        at = at[key]
+    at[path[-1]] = value
+    return doc
+
+
+ALL = ["scores", "headline", "moving averages", "weights"]
 
 
 def test_a_round_worked_out_by_hand_matches():
-    assert check_round(round_doc(), before()) == ([], True)
-    assert check_round(round_doc(), None) == ([], False)
+    res = check_round(round_doc(), before())
+    assert (res.bad, res.unchecked, res.did) == ([], [], ALL)
+
+
+def test_averages_are_not_claimed_without_the_round_before():
+    res = check_round(round_doc(), None)
+    assert res.bad == [] and res.did == ALL[:2] and "averages and weights" in res.unchecked[0]
+    assert len(check_round(round_doc(), None, first=True).bad) == 4 + 4  # a first round starts at 0, not 0.5
+
+
+HUGE = 10**400
 
 
 @pytest.mark.parametrize("path, value, names", [
     (("miners", 1, "score"), 0.457, "uid 2 score"),
     (("miners", 0, "ema"), 0.66, "uid 1 moving average"),
     (("miners", 3, "weight"), 0.2, "uid 4 weight"),
+    (("miners", 3, "weight"), None, "uid 4 weight"),
     (("miners", 2, "score"), None, "uid 3 score"),
     (("miners", 2, "score"), float("nan"), "uid 3 score"),
+    (("miners", 2, "score"), HUGE, "uid 3 score"),
     (("miners", 0, "score"), True, "uid 1 score"),
     (("headline", "caught_pct"), 90.0, "caught_pct"),
     (("headline", "false_accusation_pct"), 20.0, "false_accusation_pct"),
     (("headline",), None, "caught_pct"),
     (("real_target_verdicts", "p15/fp8"), 0.9, "verdict on p15/fp8"),
-    (("real_target_verdicts", "extra"), 0.9, "verdict on extra")])
+    (("real_target_verdicts", "extra"), 0.9, "verdict on extra"),
+    (("plan", "round_id"), 99, "the plan is for round 99"),
+    (("unavailable",), [f"ep-{i:02d}" for i in range(4)], "too few plants or controls")])
 def test_an_altered_figure_is_named(path, value, names):
-    doc = copy.deepcopy(round_doc())
-    at = doc
-    for key in path[:-1]:
-        at = at[key]
-    at[path[-1]] = value
-    bad, _ = check_round(doc, before())
-    assert any(line.startswith(names + ":") for line in bad)
+    assert any(line.startswith(names) for line in check_round(put(round_doc(), path, value), before()).bad)
 
 
 def test_an_altered_answer_or_role_changes_the_scores():
-    doc = copy.deepcopy(round_doc())
-    doc["miners"][1]["verdicts"]["ep-00"] = 0.1  # 2 and 3 no longer share an answer either
-    assert {line[:11] for line in check_round(doc, None)[0]} >= {"uid 2 score", "uid 3 score"}
-    doc = copy.deepcopy(round_doc())
-    doc["plan"]["endpoints"][0]["role"] = "control"
-    assert check_round(doc, None)[0]
+    doc = put(round_doc(), ("miners", 1, "verdicts", "ep-00"), 0.1)  # 2 and 3 no longer share an answer either
+    assert {line[:11] for line in check_round(doc, None).bad} >= {"uid 2 score", "uid 3 score"}
+    assert check_round(put(round_doc(), ("plan", "endpoints", 0, "role"), "control"), None).bad
 
 
-def test_an_unprobed_miner_keeps_its_average_and_a_round_may_set_no_weights():
-    doc = copy.deepcopy(round_doc())
+def no_weights(doc: dict, value=0.0) -> dict:
+    return doc | {"miners": [m | {"weight": value} for m in doc["miners"]]}
+
+
+def test_a_round_without_weights_says_so():
+    res = check_round(no_weights(round_doc()), before())
+    assert res.bad == [] and res.did == ALL[:3] and res.unchecked == ["weights (the document says none were set)"]
+    assert len(check_round(no_weights(round_doc(), None), before()).bad) == 4
+
+
+def test_a_document_from_before_averages_were_published():
+    old = round_doc()
+    old["miners"] = [{k: v for k, v in m.items() if k not in ("ema", "weight")} for m in old["miners"]]
+    assert check_round(old, before()).unchecked == ["moving averages and weights (the document has none)"]
+    assert "could not be read" in check_round(round_doc(), old).unchecked[0]
+
+
+def test_an_unprobed_miner_keeps_its_average():
+    doc = round_doc()
     doc["miners"][3] |= {"unprobed": True, "ema": 0.5}
-    for m in doc["miners"]:
-        m["weight"] = 0.0
-    assert check_round(doc, before()) == ([], True)
+    assert not [line for line in check_round(doc, before()).bad if "average" in line]
+
+
+def test_a_new_miner_starts_at_zero_and_a_missing_one_is_mentioned():
+    prev = before()
+    prev["miners"][3]["hotkey"] = "gone"
+    res = check_round(put(round_doc(), ("miners", 3, "ema"), 0.0), prev)
+    assert not [line for line in res.bad if "average" in line]
+    assert res.notes == ["1 miner(s) of the round before are no longer listed"]
+
+
+@pytest.mark.parametrize("headline", [
+    None, {"caught_pct": 0.0, "false_accusation_pct": 0.0, "n_plants": 10, "n_controls": 5}])
+def test_a_round_nobody_answered(headline):
+    doc = round_doc(headline=headline, real_target_verdicts={})
+    doc["miners"] = [m | {"verdicts": {}, "score": 0.0, "ema": 0.35, "weight": 0.25} for m in doc["miners"]]
+    assert check_round(doc, before()).bad == []
 
 
 @pytest.mark.parametrize("broken", [
-    {"plan": None}, {"miners": None}, {"miners": [{}]}, {"unavailable": 3}, {"real_target_verdicts": 1},
-    {"miners": round_doc()["miners"] * 2},
-    {"miners": [round_doc()["miners"][0] | {"verdicts": {"ep-00": 7}}]}])
+    {"plan": None}, {"miners": None}, {"miners": []}, {"miners": [{}]}, {"unavailable": 3},
+    {"real_target_verdicts": 1}, {"miners": round_doc()["miners"] * 2},
+    {"miners": [round_doc()["miners"][0] | {"verdicts": {"ep-00": 7}}]},
+    {"miners": [round_doc()["miners"][0] | {"uid": "1"}]}])
 def test_a_document_that_cannot_be_scored_is_malformed(broken):
     with pytest.raises(Malformed):
         check_round(round_doc(**broken), None)
 
 
-async def run(docs: dict[int, dict], first: int, last: int, index=None) -> int:
+@pytest.mark.parametrize("ema", [HUGE, None, "x", float("inf")])
+def test_a_previous_average_that_is_no_number_is_malformed(ema):
+    with pytest.raises(Malformed):
+        check_round(round_doc(), put(before(), ("miners", 0, "ema"), ema))
+
+
+async def run(docs: dict[int, dict], first: int, last: int, **statuses) -> int:
+    """statuses: r5="failed" lists round 5 so in the index."""
+    rounds = [{"id": int(k[1:]), "status": v} for k, v in statuses.items()]
+
     def route(request):
         name = request.url.path.rsplit("/", 1)[-1]
         if name == "index.json":
-            return httpx.Response(200, json=index or {"rounds": []})
+            return httpx.Response(200, json={"rounds": rounds})
         doc = docs.get(int(name.removesuffix(".json")))
-        return httpx.Response(404) if doc is None else httpx.Response(200, json=doc)
+        return httpx.Response(404) if doc is None else httpx.Response(200, content=json.dumps(doc))
     async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as http:
         return await rescore_rounds(first, last, base_url="https://x", http=http)
 
 
-async def test_a_failed_round_leaves_the_average_alone(capsys):
-    index = {"rounds": [{"id": 6, "status": "revealed"}, {"id": 5, "status": "failed"},
-                        {"id": 4, "status": "revealed"}]}
-    assert await run({4: round_doc(4) | before(), 6: round_doc(6)}, 5, 6, index) == 0
-    assert capsys.readouterr().out.startswith("round 5: failed, nobody was scored\nround 6: MATCH  scores, "
-                                              "headline, moving averages, weights\n")
+FULL = "MATCH  scores, headline, moving averages, weights"
 
 
-async def test_after_a_round_that_cannot_be_read_the_average_is_not_checked(capsys):
-    assert await run({4: round_doc(4) | before(), 6: round_doc(6)}, 5, 6) == 2
-    out = capsys.readouterr().out
-    assert "round 5: not checked (HTTP 404)" in out and "round 6: MATCH  scores, headline (no round" in out
-
-
-async def test_results_and_exit_codes(capsys):
-    good, prev = round_doc(5), round_doc(4) | {"miners": [m | {"ema": 0.5} for m in round_doc()["miners"]]}
-    assert await run({4: prev, 5: good}, 5, 5) == 0
-    assert "round 5: MATCH  scores, headline, moving averages, weights\n1 of 1 rounds match" in capsys.readouterr().out
-    wrong = copy.deepcopy(good)
-    wrong["miners"][0]["score"] = 0.9
-    assert await run({4: prev, 5: wrong}, 5, 5) == 1
+async def test_exit_codes(capsys):
+    assert await run({4: before(), 5: round_doc()}, 5, 5) == 0
+    assert capsys.readouterr().out == f"round 5: {FULL}\n1 of 1 rounds match\n"
+    wrong = put(round_doc(), ("miners", 0, "score"), 0.9)
+    assert await run({4: before(), 5: wrong}, 5, 5) == 1
     assert "round 5: MISMATCH\n  uid 1 score: published 0.9, recomputed 1.000000" in capsys.readouterr().out
     assert await run({}, 5, 5) == 2
-    assert await run({5: good | {"id": 6}}, 5, 5) == 2
-    assert await run({5: round_doc(5, plan=None)}, 5, 5) == 2
-    assert await run({4: prev | {"network": "local"}, 5: good}, 5, 5) == 0  # another chain: not its average
-    assert "no round before it" in capsys.readouterr().out
+    assert await run({4: before(), 5: round_doc(6)}, 5, 5) == 2
+    assert await run({4: before(), 5: round_doc(5, plan=None)}, 5, 5) == 2
+    assert await run({4: before(), 5: no_weights(round_doc())}, 5, 5) == 2
+    assert "0 of 0 rounds match; 1 could not be checked" in capsys.readouterr().out
+
+
+async def test_a_failed_round_is_passed_over(capsys):
+    docs = {4: before(), 6: round_doc(6)}
+    assert await run(docs, 5, 6, r5="failed") == 0
+    assert capsys.readouterr().out.startswith(f"round 5: failed, nobody was scored\nround 6: {FULL}\n")
+    assert await run(docs, 6, 6, r5="failed") == 0  # read back past it, and say nothing of it
+    assert capsys.readouterr().out.startswith(f"round 6: {FULL}\n")
+    forged = put(docs[6], ("miners", 0, "ema"), 0.7)
+    assert await run({4: before(), 6: forged}, 6, 6, r5="failed") == 1
+
+
+@pytest.mark.parametrize("statuses", [{}, {"r5": "revealed"}, {"r5": "sealed"}, {"r4": "revealed", "r6": "revealed"}])
+@pytest.mark.parametrize("first", [5, 6])
+async def test_a_round_that_cannot_be_read_is_never_taken_for_failed(capsys, statuses, first):
+    assert await run({4: before(), 6: round_doc(6)}, first, 6, **statuses) == 2
+    out = capsys.readouterr().out
+    assert "round 6: MATCH  scores, headline\n  NOT CHECKED: moving averages and weights" in out
+    assert "failed" not in out and out.count("round 5: NOT CHECKED (HTTP 404)") == (first == 5)
+
+
+async def test_another_chain_does_not_excuse_the_averages(capsys):
+    assert await run({4: before(netuid=2), 5: round_doc()}, 5, 5) == 1
+    fresh = round_doc()
+    for m in fresh["miners"]:
+        m["ema"] = round(0.3 * m["score"], 6)
+        m["weight"] = round(m["score"] / 1.912, 6)
+    capsys.readouterr()
+    assert await run({4: before(netuid=2), 5: fresh}, 5, 5) == 0
+    assert "averages start at 0" in capsys.readouterr().out
 
 
 async def test_text_from_a_document_cannot_forge_a_line(capsys):
-    doc = copy.deepcopy(round_doc())
-    doc["miners"][0]["score"] = "1\nround 5: MATCH"
-    assert await run({5: doc}, 5, 5) == 1
+    for path in (("miners", 0, "score"), ("headline", "caught_pct")):
+        assert await run({4: before(), 5: put(round_doc(), path, "1\nround 5: MATCH")}, 5, 5) == 1
+    assert await run({4: before(), 5: round_doc(real_target_verdicts={"a\nround 5: MATCH": 1})}, 5, 5) == 1
+    assert await run({5: {"status": "x\nround 5: MATCH"}}, 5, 5) == 2
     assert not any(line.startswith("round 5: MATCH") for line in capsys.readouterr().out.splitlines())
 
 

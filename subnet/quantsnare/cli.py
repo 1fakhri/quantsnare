@@ -212,54 +212,74 @@ async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.Async
 
 async def rescore_rounds(first: int, last: int, *, base_url: str, http: httpx.AsyncClient,
                          pause_s: float = 0.0) -> int:
-    """Re-score revealed rounds first..last, one line each. 0: all match, 1: something differs, 2: none
-    differs, but a round could not be read or none was revealed.
+    """Re-score revealed rounds first..last. 0: everything was checked and matches, 1: something differs,
+    2: nothing differs, but something could not be checked (each is named).
 
-    The moving average needs the revealed round before, so the one before `first` is read too. A failed
-    round scores nobody and leaves the average alone. After a round that can't be read, the next one's
-    average is not checked."""
+    A moving average needs the revealed round before, so rounds before `first` are read back to one. Only
+    the index can say that a round failed (the site answers 404 for a failed round too). A failed round
+    scores nobody and is passed over; after any other round that can't be read, the next one's averages
+    stay unchecked."""
     base = base_url.rstrip("/")
-    prev: dict | None = None
-    checked = differing = unread = 0
-    for n in range(max(1, first - 1), last + 1):
+    _status, index, _note = await _fetch_json(http, f"{base}/index.json")
+    rows = index.get("rounds") if isinstance(index, dict) else None
+    listed = {r["id"]: r.get("status") for r in (rows if isinstance(rows, list) else [])
+              if isinstance(r, dict) and type(r.get("id")) is int}
+
+    async def read(n: int) -> tuple[dict | None, bool, str]:
+        """(the revealed document or None, whether the round failed, why there is none)"""
         status, doc, note = await _fetch_json(http, f"{base}/rounds/{n}.json")
         await asyncio.sleep(pause_s)
         state = doc.get("status") if isinstance(doc, dict) else None
-        if state == "revealed" and doc.get("id") != n:
-            state, note = None, "the document is for another round"
-        if state != "revealed":
-            # the site answers 404 for a failed round too, and only its index tells them apart
-            why = await _not_servable(http, base, n) if status == 404 else None
-            failed = state in ("failed", "paused_credit") or (why is not None and not why[1])
-            if not failed:
-                prev = None
-            if n >= first:
-                unread += not failed
-                print(f"round {n}: " + ("failed, nobody was scored" if failed
-                                        else f"not checked ({printable(note or repr(state))})"))
+        if state == "revealed":
+            return (doc, False, "") if doc.get("id") == n else (None, False, "document of another round")
+        if (status == 404 or state is not None) and listed.get(n) in ("failed", "paused_credit"):
+            return None, True, ""
+        return None, False, note or f"status {state!r}"
+
+    def chain_of(doc: dict) -> tuple:
+        return doc.get("network"), doc.get("netuid"), doc.get("validator_ss58")
+
+    # (the last revealed round, whether rounds after it were unreadable)
+    prev: dict | None = None
+    lost = False
+    for n in range(first - 1, 0, -1):
+        prev, failed, _why = await read(n)
+        if not failed:
+            lost = prev is None
+            break
+
+    checked = differing = partly = unread = 0
+    for n in range(first, last + 1):
+        doc, failed, why = await read(n)
+        if doc is None:
+            print(f"round {n}: " + ("failed, nobody was scored" if failed
+                                    else f"NOT CHECKED ({printable(why)})"))
+            unread += not failed
+            lost = lost or not failed
             continue
-        if n >= first:
-            try:
-                if prev is not None and (prev.get("network"), prev.get("netuid")) != (
-                        doc.get("network"), doc.get("netuid")):
-                    prev = None  # the subnet moved to another chain: averages start again
-                bad, averaged = check_round(doc, prev)
-            except Malformed as exc:
-                unread += 1
-                print(f"round {n}: malformed document ({exc})")
-                prev = None
-                continue
-            checked += 1
-            differing += bool(bad)
-            what = "scores, headline" + (", moving averages, weights" if averaged
-                                         else " (no round before it to check moving averages)")
-            print(f"round {n}: " + ("MISMATCH" if bad else f"MATCH  {what}"))
-            for line in bad[:20]:
-                print(f"  {line}")
-        prev = doc
+        other_chain = prev is not None and chain_of(prev) != chain_of(doc)
+        begins = not lost and (prev is None or other_chain)
+        try:
+            res = check_round(doc, None if lost or other_chain else prev, first=begins)
+        except Malformed as exc:
+            unread += 1
+            lost = True
+            print(f"round {n}: NOT CHECKED (malformed document: {exc})")
+            continue
+        if begins:
+            res.notes.append("the first round by this validator on this chain: averages start at 0")
+        checked += 1
+        differing += bool(res.bad)
+        partly += bool(res.unchecked and not res.bad)
+        print(f"round {n}: " + ("MISMATCH" if res.bad else f"MATCH  {', '.join(res.did)}"))
+        for line in [*res.bad[:20], *(f"NOT CHECKED: {u}" for u in res.unchecked),
+                     *(f"note: {x}" for x in res.notes)]:
+            print(f"  {line}")
+        prev, lost = doc, False
     print(f"{checked - differing} of {checked} rounds match"
-          + (f", {unread} could not be checked" if unread else ""))
-    return 1 if differing else 2 if unread or not checked else 0
+          + (f", {partly} of them only in part" if partly else "")
+          + (f"; {unread} could not be checked" if unread else ""))
+    return 1 if differing else 2 if unread or partly or not checked else 0
 
 
 async def run_rescore(first: int, last: int | None, base_url: str | None = None) -> int:
