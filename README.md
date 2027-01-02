@@ -153,21 +153,23 @@ that step 2 printed, then check it arrived:
 uv run btcli -n test wallet balance -w me
 ```
 
-**4. Register the hotkey.** The dry run shows the current cost and submits nothing. The second command spends the TAO.
+**4. Register the hotkey.** The dry run shows the current cost and submits nothing. The second command spends the TAO,
+and the third prints your uid.
 
 ```sh
 uv run btcli -n test subnets register --netuid 803 -w me -H miner --dry-run
 uv run btcli -n test subnets register --netuid 803 -w me -H miner
-uv run btcli -n test query uid --netuid 803 --hotkey me/miner   # prints your uid
+uv run btcli -n test query uid --netuid 803 --hotkey me/miner
 ```
 
 **5. Start the miner.** Do this after registering: on start, it publishes your address on chain, and the chain
-accepts that only from a registered hotkey.
+accepts that only from a registered hotkey. Replace `203.0.113.7` with your server's public IPv4, and open port 8091
+(TCP) in your firewall.
 
 ```sh
 export QS_NETWORK=test QS_NETUID=803 QS_WALLET_NAME=me QS_HOTKEY=miner
-export QS_PUBLIC_IP=203.0.113.7   # your server's public IPv4, not this example
-export QS_PORT=8091               # open this TCP port in your firewall
+export QS_PUBLIC_IP=203.0.113.7
+export QS_PORT=8091
 uv run quantsnare miner --kind reference
 ```
 
