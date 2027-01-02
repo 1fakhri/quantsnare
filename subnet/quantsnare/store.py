@@ -37,7 +37,8 @@ Documents (see build/spec.md "Data model" and the Task 10 / Task 11 rulings):
                         round_cap, sets_total, sets_probed, sets_refused_calls}, health =
                         {checked, dropped: [provider_slug, ...], reference: the slug the
                         round audited against, a stand-in when the usual reference failed its
-                        check}: the pre-round provider health check). miners[] = {hotkey, uid, kind, verdicts, score,
+                        check}: the pre-round provider health check), served =
+                        {label: {calls, mixed}}: what mixing plants really did (reveal_round). miners[] = {hotkey, uid, kind, verdicts, score,
                         ema (EMA after this round), weight (normalized weight set this round,
                         0 when weights were skipped), unprobed: true when the miner's probe set
                         was not picked this round (not scored; score 0, EMA untouched)}
@@ -559,6 +560,7 @@ class Store:
         spend: Mapping[str, float | int] | None = None,
         unprobed: Collection[str] = (),
         health: Mapping[str, object] | None = None,
+        served: Mapping[str, Mapping[str, int]] | None = None,
     ) -> None:
         """Overwrite rounds/<id>.json with the full reveal, then index.json and the buyer list.
 
@@ -578,7 +580,11 @@ class Store:
         `health` ({checked, dropped, reference}) is the pre-round provider health check: how many
         registry endpoints were checked, the slugs left out of this round's draw (sorted) and the
         reference the round actually used (the stand-in when the usual one failed; optional).
-        Written here only, never before the reveal."""
+        Written here only, never before the reveal.
+
+        `served` ({label: {calls, mixed}}): for each plant that mixes two providers, its answered probe
+        calls and how many of them its other provider or model answered, to compare with the share in
+        its params. Omitted when there is none. Written here only as well."""
         assert self._doc is not None and self._doc["id"] == plan.round_id, "no staged round"
         head = asdict(headline) if headline is not None else None
         cost = round(cost, 6)
@@ -619,6 +625,8 @@ class Store:
                              "dropped": sorted(health["dropped"])}
             if health.get("reference"):
                 doc["health"]["reference"] = str(health["reference"])
+        if served:
+            doc["served"] = {label: dict(n) for label, n in sorted(served.items())}
         try:
             await self._blob.put_json(f"rounds/{plan.round_id}.json", doc)
         except BaseException:

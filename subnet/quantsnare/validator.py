@@ -110,7 +110,7 @@ from . import auth, scoring
 from .axon_policy import AxonPolicy
 from .beacon import Beacon, BeaconUnreachable, Signature
 from .config import Settings
-from .mutations import second_providers
+from .mutations import PARAM_DRAWS, second_provider, second_providers
 from .openrouter import (
     CreditExhausted,
     EndpointUnavailable,
@@ -124,6 +124,7 @@ from .plan import (
     N_CONTROLS,
     N_PLANTS,
     N_TARGETS,
+    Endpoint,
     RoundPlan,
     make_plan,
     plan_hash,
@@ -156,7 +157,8 @@ MINER_TIMEOUT_S = 10.0
 PROBE_SLOTS = 6  # provider calls at once for all probe sets, shared equally (_run_probes)
 # Our own test calls decide whether an endpoint is available this round; miners' calls never do. Each
 # endpoint gets up to CANARIES of them over the probe phase, through the same path as its probes (for a
-# plant: its mutation). Fixed size, and a fresh number each time, so no cache answers.
+# plant: its mutation), and a plant that mixes two providers gets as many for each of them. Fixed size, and
+# a fresh number each time, so no cache answers.
 CANARIES = 5
 CANARY_TEXT = "Repeat: {:06d}"
 CANARY_MAX_TOKENS = 1
@@ -203,6 +205,26 @@ REFERENCE_STAND_IN_QUANTS = ("fp16", "bf16")
 
 Opener = Callable[[str, Signature], Awaitable[bytes]]
 ProbeKey = tuple[str, int]  # (canonical {messages, max_tokens}, occurrence within the suite)
+
+
+Target = tuple[str, str]  # (provider slug, model) a call goes to
+
+
+def canary_messages(seed: int) -> list[dict[str, str]]:
+    return [{"role": "user", "content": CANARY_TEXT.format(seed % 10**6)}]
+
+
+@dataclass(frozen=True)
+class Canary:
+    """One test call to `ep`; with this `seed` its family sends it to `target`."""
+
+    ep: Endpoint
+    target: Target
+    seed: int
+
+    @property
+    def messages(self) -> list[dict[str, str]]:
+        return canary_messages(self.seed)
 
 
 @dataclass(frozen=True)
@@ -323,11 +345,16 @@ def canary_worst_case_usd(p_in: float, p_out: float, overhead_tokens: int = 0) -
                           p_in, p_out, overhead_tokens)
 
 
-def canary_budget_usd(p_in: float, p_out: float, overhead: int) -> float:
-    """The most all canaries of a round can cost: every plant may add its family's hidden prompt."""
+def canary_budget_usd(p_in: float, p_out: float, families: list[MutationFamily]) -> float:
+    """The most all canaries of a round can cost: every plant may be of the dearest family, which adds a
+    hidden prompt or a second provider."""
+    def plant(fam: MutationFamily) -> float:
+        mixes = second_provider(fam, "", fam.sample_params(random.Random(0)), MODEL) is not None
+        return (1 + mixes) * canary_worst_case_usd(p_in, p_out, max_family_overhead([fam]))
+
     plain = N_TARGETS + N_CONTROLS
     return CANARIES * (plain * canary_worst_case_usd(p_in, p_out)
-                       + N_PLANTS * canary_worst_case_usd(p_in, p_out, overhead))
+                       + N_PLANTS * max(map(plant, families), default=0.0))
 
 
 def canaries_decide(answers: list[bool]) -> bool | None:
@@ -660,7 +687,7 @@ class Validator:
         messages = [dict(m) for m in HEALTH_MESSAGES]
         w = worst_case_usd(messages, HEALTH_MAX_TOKENS, p_in, p_out)
         cap = self.settings.round_spend_cap_usd
-        later = (canary_budget_usd(p_in, p_out, max_family_overhead(self.families))
+        later = (canary_budget_usd(p_in, p_out, self.families)
                  + len(self._second_providers(registry))
                  * (w + worst_case_usd(messages, PROBE_CHECK_MAX_TOKENS, p_in, p_out)))
         if w * len(registry) + later > cap:
@@ -777,9 +804,11 @@ class Validator:
         self, plan: RoundPlan, registry: list[ProviderInfo], unique: dict[ProbeKey, tuple],
         probe_sets: list[list[ProbeKey]] | None = None, *, held_before: float = 0.0,
         stop: asyncio.Event | None = None,
-    ) -> tuple[dict[Call, ProbeResult | Unavailable], float, set[Call], int, set[str]]:
+    ) -> tuple[dict[Call, ProbeResult | Unavailable], float, set[Call], int, set[str],
+               dict[str, dict[str, int]]]:
         """(results, spend in USD, calls refused for spend, sets with a refused probe, labels of the
-        unavailable endpoints).
+        unavailable endpoints, what mixing plants really served: {label: {calls, mixed}}, the answered
+        probe calls and how many of them the other provider or model answered).
 
         Canaries: only our own calls (CANARIES per endpoint) decide which endpoints are unavailable, so
         no prompt can take one out or keep it in. An endpoint is out when at least UNAVAILABLE_SHARE of its
@@ -789,6 +818,13 @@ class Validator:
         starts once k/CANARIES of the calls of the slowest set, or of the time budget, is used up, so canaries
         see the conditions the probes see. Their results stay here: nothing about them is sent or published
         but the unavailable labels, at the reveal. They have slots, a timeout and a reservation of their own.
+
+        Mixing plants: a family that sends a share of its calls elsewhere decides with an rng. Each call has
+        its seed, drawn from self.rng when it is first made and kept in memory only, so that making it
+        again asks the same provider. With a new draw each time, calls would drift to the provider that
+        answers, and the plant would be milder than its committed params say. Such a plant needs both of its
+        providers: each gets canaries of its own, and the plant is out if either one is. Miners' calls
+        have no say in this either.
 
         Rate limits: a 429 is no answer yet, neither a failure nor a vote, since miners add to the load. The
         call gives up its slot and goes back to the end of its queue, for RATE_LIMIT_WAIT_S or the reply's
@@ -851,8 +887,9 @@ class Validator:
         canary_w = {ep.label: canary_worst_case_usd(p_in, p_out, int(getattr(
             fams.get(ep.family), "max_overhead_tokens", 0))) for ep in plan.endpoints}
         own = len(sets)  # the canaries' entry in `held`
+        waves = await self._canary_waves(plan, fams) if any(sets) else deque()
         # settled spend + outstanding reservations, per set and for the canaries
-        held = [0.0] * len(sets) + [CANARIES * sum(canary_w.values())]
+        held = [0.0] * len(sets) + [sum(canary_w[c.ep.label] for _wave, c in waves)]
         round_held = held_before + held[own]  # the health check's settled spend comes first
         cost = 0.0
         per_call: dict[ProbeKey, float] = {}
@@ -889,9 +926,11 @@ class Validator:
         end = loop.time() + self.probe_budget_s
         stopped = lambda: stop is not None and stop.is_set()
 
-        async def call(ep, messages: list[dict], max_tokens: int, payer: int, w: float,
-                       timeout: float | None = None) -> ProbeResult | Unavailable | Later:
-            """One call to an endpoint, as its role demands, paid from held[payer], where `w` is reserved."""
+        async def call(ep, messages: list[dict], max_tokens: int, payer: int, w: float, seed: int,
+                       timeout: float | None = None, went: list[Target] | None = None,
+                       ) -> ProbeResult | Unavailable | Later:
+            """One call to an endpoint, as its role demands, paid from held[payer], where `w` is reserved.
+            `seed` decides what a mixing family does with it; `went` gets where it was sent."""
             nonlocal cost
             # open: this call's share of the reservation is unsettled; waiting: to connect again
             state = {"open": True, "waiting": False}
@@ -899,6 +938,8 @@ class Validator:
             async def chat_fn(slug, model, messages, *, max_tokens, temperature=0,
                               top_p=None, extra=None) -> ChatResult:
                 nonlocal cost
+                if went is not None:
+                    went.append((slug, model))
                 try:
                     while True:
                         try:
@@ -940,7 +981,7 @@ class Validator:
                 if ep.role == "plant":
                     res = await fams[ep.family].call(chat_fn, ep.provider_slug, plan.model,
                                                      messages, max_tokens, ep.params or {},
-                                                     self.rng)
+                                                     random.Random(seed))
                 else:
                     res = await chat_fn(ep.provider_slug, plan.model, messages,
                                         max_tokens=max_tokens, temperature=0)
@@ -975,16 +1016,21 @@ class Validator:
             if payer is None:
                 refused.add((ep.label, pk))  # the asking sets' own budgets; never sent
                 return Unavailable()
-            result = await call(ep, *unique[pk], payer, per_call[pk])
+            if (seed := seeds.get((ep.label, pk))) is None:
+                seed = seeds[(ep.label, pk)] = self.rng.getrandbits(128)
+            went: list[Target] = []
+            result = await call(ep, *unique[pk], payer, per_call[pk], seed, went=went)
             seconds.append(loop.time() - began)
+            if isinstance(result, ProbeResult) and ep.label in served:
+                served[ep.label]["calls"] += 1
+                served[ep.label]["mixed"] += went[-1] != (ep.provider_slug, plan.model)
             if isinstance(result, Unavailable):
                 await asyncio.sleep(max(0.0, began + self.fail_pace_s - loop.time()))
             return result
 
-        async def canary(ep) -> bool | Later:
-            number = self.rng.randrange(10**6)
-            result = await call(ep, [{"role": "user", "content": CANARY_TEXT.format(number)}],
-                                CANARY_MAX_TOKENS, own, canary_w[ep.label], CANARY_TIMEOUT_S)
+        async def canary(c: Canary) -> bool | Later:
+            result = await call(c.ep, c.messages, CANARY_MAX_TOKENS, own, canary_w[c.ep.label], c.seed,
+                                CANARY_TIMEOUT_S)
             if isinstance(result, Later):
                 return result
             return isinstance(result, ProbeResult) and bool(result.text or result.tokens)
@@ -995,31 +1041,40 @@ class Validator:
         # every call starts as not made, and stays so unless its task finishes
         results: dict[Call, ProbeResult | Unavailable] = {
             (ep.label, pk): Unavailable() for q in queues for ep, pk in q}
-        waves = deque((wave, ep) for wave in range(CANARIES) for ep in plan.endpoints) if total else deque()
-        answers: dict[str, list[bool]] = {ep.label: [] for ep in plan.endpoints}
+        answers: dict[tuple[str, Target], list[bool]] = {(c.ep.label, c.target): [] for _wave, c in waves}
+        groups: dict[str, list[list[bool]]] = {}  # label -> the answers of each of its providers
+        for (label, _target), seen in answers.items():
+            groups.setdefault(label, []).append(seen)
+        served = {label: {"calls": 0, "mixed": 0} for label, g in groups.items() if len(g) > 1}
+        seeds: dict[Call, int] = {}
+
+        def is_out(label: str) -> bool:
+            return any(canaries_decide(seen) is False for seen in groups[label])
+
         started: set[Call] = set()
         final: set[Call] = set()
         sizes = [len(q) for q in queues]
         seconds: list[list[float]] = [[] for _ in sets]  # how long each call took, for the log
-        later: list[tuple[float, int, Any, ProbeKey | None]] = []  # (not before, set or own, endpoint, probe)
-        running: dict[asyncio.Task, tuple[int, Any, ProbeKey | None]] = {}  # the same without the time
+        # (not before, set or own, endpoint, probe or canary)
+        later: list[tuple[float, int, Any, ProbeKey | Canary]] = []
+        running: dict[asyncio.Task, tuple[int, Any, ProbeKey | Canary]] = {}  # the same without the time
 
         def launch() -> None:
             """Fill every free slot that has a call for it."""
             busy, waiting = [0] * (own + 1), [0] * (own + 1)
-            for lane, _ep, _pk in running.values():
+            for lane, _ep, _what in running.values():
                 busy[lane] += 1
             for item in list(later):
-                ready, lane, ep, pk = item
+                ready, lane, ep, what = item
                 if ready > loop.time():
                     waiting[lane] += 1
                     continue
                 later.remove(item)
                 if lane == own:
-                    waves.appendleft((0, ep))
+                    waves.appendleft((0, what))
                 else:
-                    started.discard((ep.label, pk))
-                    queues[lane].append((ep, pk))
+                    started.discard((ep.label, what))
+                    queues[lane].append((ep, what))
             for q in queues:
                 while q and (q[0][0].label, q[0][1]) in started:
                     q.popleft()
@@ -1037,29 +1092,29 @@ class Validator:
             slowest = 1 - max(left, default=0.0)
             used = max(slowest, 1 - (end - loop.time()) / self.probe_budget_s)
             while waves and busy[own] < CANARY_SLOTS:
-                wave, ep = waves[0]
-                if canaries_decide(answers[ep.label]) is not None:
-                    settle(own, -canary_w[ep.label])  # not needed any more
+                wave, c = waves[0]
+                if is_out(c.ep.label) or canaries_decide(answers[(c.ep.label, c.target)]) is not None:
+                    settle(own, -canary_w[c.ep.label])  # not needed any more
                 elif wave / CANARIES <= used:
-                    running[asyncio.create_task(canary(ep))] = (own, ep, None)
+                    running[asyncio.create_task(canary(c))] = (own, c.ep, c)
                     busy[own] += 1
                 else:
                     break
                 waves.popleft()
 
-        def settle_result(lane: int, ep, pk: ProbeKey | None, result) -> None:
+        def settle_result(lane: int, ep, what: ProbeKey | Canary, result) -> None:
             if isinstance(result, Later):
-                if result.seconds < end - loop.time() and canaries_decide(answers[ep.label]) is not False:
-                    later.append((loop.time() + result.seconds, lane, ep, pk))
-                elif pk is None:  # no time left, or no use: it won't be made, so its share is free
+                if result.seconds < end - loop.time() and not is_out(ep.label):
+                    later.append((loop.time() + result.seconds, lane, ep, what))
+                elif lane == own:  # no time left, or no use: it won't be made, so its share is free
                     settle(own, -canary_w[ep.label])
                 else:
-                    settle(payer_of[pk], -per_call[pk])
-            elif pk is None:
-                answers[ep.label].append(result)
+                    settle(payer_of[what], -per_call[what])
+            elif lane == own:
+                answers[(ep.label, what.target)].append(result)
             else:
-                results[(ep.label, pk)] = result
-                final.add((ep.label, pk))
+                results[(ep.label, what)] = result
+                final.add((ep.label, what))
 
         try:
             while (remaining := end - loop.time()) > 0 and not stopped():
@@ -1074,12 +1129,12 @@ class Validator:
                                              return_when=asyncio.FIRST_COMPLETED)
                 failed: BaseException | None = None
                 for t in done:  # retrieve every outcome, so no exception goes unobserved
-                    what = running.pop(t)
+                    job = running.pop(t)
                     exc = t.exception()
                     if exc is not None:
                         failed = failed or exc
                     else:
-                        settle_result(*what, t.result())
+                        settle_result(*job, t.result())
                 if failed is not None:
                     raise failed
         finally:
@@ -1100,8 +1155,8 @@ class Validator:
             f"set {i + 1}: {len(s)} calls, mean {sum(s) / len(s) if s else 0:.1f} s, worst "
             f"{max(s, default=0):.1f} s, {cut_short(sets[i])} probes cut short"
             for i, s in enumerate(seconds)))
-        unavailable = {label for label, seen in answers.items() if total
-                       and (not seen or seen.count(False) >= UNAVAILABLE_SHARE * len(seen))}
+        unavailable = {label for (label, _target), seen in answers.items()
+                       if not seen or seen.count(False) >= UNAVAILABLE_SHARE * len(seen)}
         if refused:
             log.warning("spend cap: %d of %d probe sets hit their $%.4f budget; %d calls not "
                         "sent ($%.4f measured)", len(refused_sets), len(sets), budget,
@@ -1109,7 +1164,38 @@ class Validator:
         if held_before + cost > round_cap + 1e-9:  # cannot happen: every probe fits round_held
             log.error("round spend $%.4f passed the $%.4f round cap", held_before + cost,
                       round_cap)
-        return results, cost, refused, len(refused_sets), unavailable
+        return results, cost, refused, len(refused_sets), unavailable, served
+
+    async def _canary_waves(self, plan: RoundPlan, fams: dict[str, MutationFamily],
+                            ) -> deque[tuple[int, Canary]]:
+        """(wave, canary), in the order to send them: CANARIES for each provider of each endpoint. Where a
+        mixing family sends a call depends on the seed, which a dry run tells (nothing is sent)."""
+        async def target(ep, seed: int) -> Target:
+            if ep.role != "plant":
+                return ep.provider_slug, plan.model
+            to: list[Target] = []
+
+            async def note(slug, model, _messages, **_kw) -> ChatResult:
+                to.append((slug, model))
+                return ChatResult(text="", tokens=[], logprobs=[], cost_usd=0.0)
+
+            await fams[ep.family].call(note, ep.provider_slug, plan.model, canary_messages(seed),
+                                       CANARY_MAX_TOKENS, ep.params or {}, random.Random(seed))
+            return to[0]
+
+        found: dict[int, dict[Target, list[int]]] = {}
+        for i, ep in enumerate(plan.endpoints):
+            found[i] = {}
+            for _ in range(PARAM_DRAWS if ep.role == "plant" else CANARIES):  # shows both sides of a mix
+                seed = self.rng.getrandbits(128)
+                found[i].setdefault(await target(ep, seed), []).append(seed)
+            for to, have in found[i].items():
+                while len(have) < CANARIES:
+                    seed = self.rng.getrandbits(128)
+                    if await target(ep, seed) == to:
+                        have.append(seed)
+        return deque((wave, Canary(ep, to, have[wave])) for wave in range(CANARIES)
+                     for i, ep in enumerate(plan.endpoints) for to, have in found[i].items())
 
     # ---- the round --------------------------------------------------------------------
 
@@ -1242,7 +1328,7 @@ class Validator:
                     unique.setdefault(pk, ([m.model_dump() for m in probe.messages], probe.max_tokens))
             probe_sets = [order_of[canon] for canon in members if canon in picked]
             net.start_paid_calls()
-            results, probe_cost, refused, refused_sets, unavailable = await self._run_probes(
+            results, probe_cost, refused, refused_sets, unavailable, served = await self._run_probes(
                 plan, registry, unique, probe_sets, held_before=health_cost, stop=net.stop)
             await net.end_paid_calls(confirm=bool(unavailable) or any(
                 isinstance(r, Unavailable) and call not in refused for call, r in results.items()))
@@ -1330,7 +1416,7 @@ class Validator:
         await self._publish("reveal", self.store.reveal_round(
             plan, scores, verdicts, real, head, cost, signed, unavailable=unavailable,
             miners=meta, ema=self.state.ema, weights=weights if weights_set else {},
-            spend=spend, unprobed=unprobed, health=health))
+            spend=spend, unprobed=unprobed, health=health, served=served))
         if head is None:
             log.warning("round %d revealed with no valid verdicts (none opened), $%.4f",
                         round_id, cost)

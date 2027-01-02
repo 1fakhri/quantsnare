@@ -503,10 +503,10 @@ def dead_when(net, dead) -> None:
     run_probes = net.env.validator._run_probes
 
     async def probes(plan, *a, **kw):
-        results, cost, refused, n, unavailable = await run_probes(plan, *a, **kw)
+        results, cost, refused, n, unavailable, served = await run_probes(plan, *a, **kw)
         out = {e.label for e in plan.endpoints if dead(e)}
         results = {c: Unavailable() if c[0] in out else r for c, r in results.items()}
-        return results, cost, refused, n, unavailable | out
+        return results, cost, refused, n, unavailable | out, served
 
     net.env.validator._run_probes = probes
 

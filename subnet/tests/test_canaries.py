@@ -5,12 +5,13 @@ or use up another miner's time. Whole phases run on a simulated clock (test_upli
 import asyncio
 import itertools
 import json
+import random
 
 import pytest
 
 from quantsnare import validator as vmod
 from quantsnare.mutations import load_families
-from quantsnare.openrouter import EndpointUnavailable, PromptRejected, RateLimited
+from quantsnare.openrouter import EndpointUnavailable, NotConnected, PromptRejected, RateLimited
 from quantsnare.plan import N_CONTROLS, N_PLANTS, N_TARGETS, Endpoint, RoundPlan
 from quantsnare.protocol import ProbeResult, Unavailable
 from quantsnare.types import ChatResult
@@ -68,7 +69,7 @@ class Phase:
             out = await self.v._run_probes(self.plan, [], self.unique, self.sets)
             self.took = now()
             return out
-        self.results, self.cost, self.refused, _n, self.unavailable = sim(phase())
+        self.results, self.cost, self.refused, _n, self.unavailable, self.served = sim(phase())
         return self
 
     def answered(self, tag) -> float:
@@ -296,6 +297,138 @@ def test_hostile_load_on_rate_limited_providers_costs_others_nothing(tmp_path, w
     assert phase.unavailable == set() and phase.answered("honest") == 1
 
 
+# ---- plants that mix two providers ----------------------------------------------------------------------
+
+class Mix:
+    """Sends a share of its calls to another provider, like sibling_dilution and the withheld families."""
+    name, withheld = "mix", False
+
+    def sample_params(self, rng):
+        return {"permille": 450, "other_slug": "second"}
+
+    async def call(self, chat_fn, provider_slug, model, messages, max_tokens, params, rng):
+        slug = params["other_slug"] if rng.random() < params["permille"] / 1000 else provider_slug
+        return await chat_fn(slug, model, messages, max_tokens=max_tokens)
+
+
+MIXING = [f"ep-{i:02d}" for i in range(10, 20)]  # every plant
+MIX_PLAN = PLAN.model_copy(update={"endpoints": [
+    e.model_copy(update={"family": "mix", "params": Mix().sample_params(None)}) if e.role == "plant" else e
+    for e in PLAN.endpoints]})
+
+
+def mix_phase(tmp_path, wallet, reply, *suites):  # noqa: F811
+    phase = Phase(tmp_path, wallet, reply, *(suites or (suite("a", 8), suite("b", 8), suite("c", 8))),
+                  plan=MIX_PLAN)
+    phase.v.families = [Mix()]
+    return phase.run()
+
+
+def mix_share(phase) -> float:
+    assert sorted(phase.served) == MIXING
+    return sum(s["mixed"] for s in phase.served.values()) / sum(s["calls"] for s in phase.served.values())
+
+
+def as_committed(phase) -> bool:
+    """240 draws at 45%: one standard error is 3.2 points."""
+    return abs(mix_share(phase) - 0.45) < 0.11
+
+
+def test_a_healthy_mix_is_served_as_committed(tmp_path, wallet):  # noqa: F811
+    phase = mix_phase(tmp_path, wallet, lambda *_: 0.5)
+    assert phase.unavailable == set() and as_committed(phase)
+    assert all(s["calls"] == 24 for s in phase.served.values())
+    shares = {s["mixed"] for s in phase.served.values()}
+    assert len(shares) > 2  # every call has its own draw
+
+
+@pytest.mark.parametrize("trouble", ["429 for 30 s", "no connection for 3 s"])
+@pytest.mark.parametrize("who", ["second", "base"])
+def test_retries_do_not_change_the_mix(tmp_path, wallet, trouble, who):  # noqa: F811
+    hit = []
+
+    def reply(slug, _text, _canary):
+        mine = (slug == "second") if who == "second" else slug.startswith("p1") and len(slug) == 3
+        if mine and now() < (30 if "429" in trouble else 3):
+            hit.append(slug)
+            return limited() if "429" in trouble else NotConnected("ConnectError")
+        return 0.5
+
+    phase = mix_phase(tmp_path, wallet, reply)
+    assert hit and phase.unavailable == set() and as_committed(phase)
+    assert all(s["calls"] == 24 for s in phase.served.values())
+
+
+def test_every_try_of_a_call_goes_to_the_same_provider(tmp_path, wallet):  # noqa: F811
+    """One plant; each of its calls is refused twice before it is answered."""
+    plan = PLAN.model_copy(update={"endpoints": [
+        e.model_copy(update={"family": "mix", "params": Mix().sample_params(None)}) if e.label == "ep-10"
+        else e for e in PLAN.endpoints]})
+    tries: dict = {}
+
+    def reply(slug, text, canary):
+        if slug not in ("p10", "second"):
+            return 0.5
+        tries.setdefault((text, canary), []).append(slug)
+        return limited() if len(tries[(text, canary)]) < 3 else 0.5
+
+    phase = Phase(tmp_path, wallet, reply, suite("a", 8), plan=plan)
+    phase.v.families = [*phase.v.families, Mix()]
+    phase.run()
+    assert phase.answered("a") == 1 and phase.unavailable == set()
+    assert all(len(set(t)) == 1 for t in tries.values())
+    assert all(len(t) == 3 for (_x, canary), t in tries.items() if not canary)  # some canaries are not needed
+    assert {t[0] for (_x, canary), t in tries.items() if canary} == {"p10", "second"}
+
+
+@pytest.mark.parametrize("who", ["second", "base"])
+@pytest.mark.parametrize("answer", ["429", "502", "hang"])
+def test_a_mix_without_one_of_its_providers_is_out(tmp_path, wallet, who, answer):  # noqa: F811
+    bad = {"429": limited(), "502": EndpointUnavailable("502"), "hang": 10**5}[answer]
+
+    def reply(slug, _text, _canary):
+        return bad if slug == ("second" if who == "second" else "p13") else 0.5
+
+    phase = mix_phase(tmp_path, wallet, reply)
+    assert phase.unavailable == (set(MIXING) if who == "second" else {"ep-13"})
+
+
+def test_prompts_cannot_take_a_mixing_plant_out(tmp_path, wallet):  # noqa: F811
+    """Every probe call to the second provider fails, its canaries pass."""
+    phase = mix_phase(tmp_path, wallet, lambda slug, _t, canary:
+                      EndpointUnavailable("502") if slug == "second" and not canary else 0.5)
+    assert phase.unavailable == set() and mix_share(phase) == 0  # and the published share shows it
+
+
+def test_the_draws_are_new_in_every_round_and_stay_inside(tmp_path, wallet, caplog):  # noqa: F811
+    caplog.set_level("DEBUG")
+
+    def drawn(path, seed):
+        phase = Phase(tmp_path / path, wallet, lambda *_: 0.5, suite("a", 8), plan=MIX_PLAN)
+        phase.v.families, phase.v.rng = [Mix()], random.Random(seed)
+        phase.run()
+        return [slug for _t, slug, text, canary in phase.calls if not canary]
+
+    assert drawn("a", 1) == drawn("b", 1) != drawn("c", 2)  # from the validator's rng only
+    assert vmod.Validator.__init__.__kwdefaults__["rng"] is None  # SystemRandom then
+    assert "seed" not in caplog.text
+
+
+def test_the_served_mix_is_published_with_the_reveal_only(tmp_path, wallet):  # noqa: F811
+    net = Net(tmp_path, wallet)
+    puts = []
+    handler = net.env.blob.handler
+    net.env.blob.handler = lambda req: puts.append(
+        (req.url.params.get("pathname"), req.content.decode(), len(net.env.beacon.asked_at))) or handler(req)
+    net.run()
+    plan, doc = net.env.validator.plan, net.env.blob.doc("rounds/7.json")
+    mixing = {e.label for e in plan.endpoints if e.family == "sibling_dilution"}
+    assert mixing and set(doc["served"]) == mixing
+    assert all(0 <= s["mixed"] <= s["calls"] == 10 for s in doc["served"].values())
+    assert all('"served"' not in body for path, body, revealed in puts if not revealed)
+    assert [path for path, body, _r in puts if '"served"' in body] == ["rounds/7.json"]
+
+
 # ---- fair shares -----------------------------------------------------------------------------------
 
 def test_slots_are_shared_equally_and_freed_ones_are_used(tmp_path, wallet):  # noqa: F811
@@ -334,11 +467,13 @@ def test_the_log_has_call_times_per_set_and_nothing_else(tmp_path, wallet, caplo
 def test_canaries_cost_at_most_half_a_cent_or_so():
     """At the highest listed price, one token per byte: with an ordinary draw, and with the worst one."""
     top_in, top_out = 0.001 / 1000, 3.2e-6  # the fallback; the dearest completion in the snapshot
-    overhead = vmod.max_family_overhead(load_families(include_withheld=False))
+    families = [*load_families(include_withheld=False), Mix()]
+    overhead = vmod.max_family_overhead(families)
     plain = vmod.canary_worst_case_usd(top_in, top_out)
     hidden = vmod.canary_worst_case_usd(top_in, top_out, overhead)
-    assert vmod.CANARIES * (18 * plain + 2 * hidden) < 0.005  # two of ten plants with a hidden prompt
-    assert vmod.canary_budget_usd(top_in, top_out, overhead) < 0.008
+    # two of ten plants with a hidden prompt, four that mix two providers
+    assert vmod.CANARIES * ((14 + 4 * 2) * plain + 2 * hidden) < 0.005
+    assert vmod.canary_budget_usd(top_in, top_out, families) < 0.008
 
 
 def test_canaries_are_paid_inside_the_round_cap(tmp_path, wallet):  # noqa: F811
@@ -357,7 +492,8 @@ def test_canary_spend_is_in_the_rounds_cost(tmp_path, wallet):  # noqa: F811
     net.env.router.canary_cost = 0.00001
     out, free = net.run(), Net(tmp_path / "b", wallet).run()
     n = len(net.env.router.canary_calls)
-    assert n == 60 and out.cost_usd == pytest.approx(free.cost_usd + n * 0.00001)
+    mixing = sum(e.family == "sibling_dilution" for e in net.env.validator.plan.endpoints)
+    assert mixing and n == 60 + 3 * mixing and out.cost_usd == pytest.approx(free.cost_usd + n * 0.00001)
 
 
 def test_nothing_about_the_canaries_leaves_the_validator(tmp_path, wallet):  # noqa: F811

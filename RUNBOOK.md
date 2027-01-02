@@ -378,6 +378,8 @@ comes after the usual interval.
 - A provider's 429 is waited out (the call goes back in its queue for 10 s or more) and counts as no failure.
 - The other providers that plants call (fp4 endpoints, the sibling model) are checked before the plan. The log
   says `no plant may use <slug> for <model> this round` when one fails, and other mutations are drawn.
+- A plant that mixes two providers is out if either one stops answering. `served` in the revealed round document
+  gives its answered calls and how many the other provider answered, to compare with the share in its params.
 - `provider calls per set: ...` in the log gives each set's mean and worst call time and its probes cut short. With
   three sets, an honest one keeps all its calls up to a mean of about 3 s even if the others hang.
 - The live test above also shows which of the checked hosts answer.
