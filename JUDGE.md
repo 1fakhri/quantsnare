@@ -71,7 +71,7 @@ public documents (about 30 s, no chain access), run the same `uvx` command with 
 uvx --from "git+https://github.com/1fakhri/quantsnare#subdirectory=subnet" quantsnare rescore --from 11 --to 22
 ```
 
-It prints one line per round and ends with `12 of 12 rounds match`.
+It names the chain and validator, gives one result per round and ends with `12 of 12 rounds match`.
 
 ## Claims and evidence
 
