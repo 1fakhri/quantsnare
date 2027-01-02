@@ -81,7 +81,7 @@ describe("getScoreboard", () => {
     });
     expect(sb!.latestRevealed?.id).toBe(1);
     expect(sb!.latestRevealed?.status).toBe("revealed");
-    expect(sb!.noValidVerdicts).toBe(false);
+    expect(sb!.noHeadline).toBe(false);
     expect(sb!.verdicts?.payload.round_id).toBe(1);
     expect(sb!.verdicts?.payloadJson).toBe(verdictsFixture.payload_json);
     expect(sb!.verdicts?.payload.verdicts.map((v) => v.provider_slug)).toContain("nebius/fp4");
@@ -158,7 +158,7 @@ describe("getScoreboard", () => {
     serve({ ...ALL, "index.json": idx, "rounds/2.json": r2 });
     const sb = await getScoreboard();
     expect(sb!.latestRevealed?.id).toBe(2);
-    expect(sb!.noValidVerdicts).toBe(true);
+    expect(sb!.noHeadline).toBe(true);
     expect(sb!.latestRevealed?.status === "revealed" && sb!.latestRevealed.headline).toBeNull();
     expect(sb!.headline?.caught_pct).toBe(90); // index keeps the last valid headline
   });

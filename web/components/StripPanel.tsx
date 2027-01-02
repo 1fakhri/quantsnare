@@ -48,7 +48,7 @@ export function StripPanel({ clock, strip, fallbackStrip, renderedAtMs, startedA
     live.kind === "no_reveal"
       ? `Round ${live.roundId} didn't reveal: the validator may be offline.${showing}`
       : live.kind === "did_not_complete"
-        ? `Round ${live.roundId} did not complete.${showing}`
+        ? `Round ${live.roundId} did not complete${live.why ? `: ${live.why}` : ""}.${showing}`
         : pausedOver !== null
           ? `Round ${pausedOver} paused before reveal.${showing}`
           : null;

@@ -21,10 +21,12 @@ export const FIXTURE_NAMES = [
   "local",
   "paused",
   "failed",
-  // a failed round whose index entry says why ("reason": "beacon_unreachable")
-  "failed-beacon",
+  // failed rounds 4-8, one per published reason plus an unknown one (round 7)
+  "failed-reasons",
   "stale",
   "no-valid",
+  // headline null without no_valid_verdicts: every planted endpoint was unavailable
+  "no-plants",
   "no-fp4",
   "empty",
   "error",

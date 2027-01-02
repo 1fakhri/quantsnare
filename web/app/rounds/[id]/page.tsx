@@ -236,8 +236,8 @@ function RevealedRoundView({ round }: { round: RevealedRound }) {
         lede={
           <>
             {roles.target.planned} real targets{unav(roles.target.unavailable)}, {roles.control.planned} known-clean controls
-            {unav(roles.control.unavailable)} and {roles.plant.planned} planted faults, anonymized as {round.labels.length}{" "}
-            endpoints.{" "}
+            {unav(roles.control.unavailable)} and {roles.plant.planned} planted faults
+            {unav(roles.plant.unavailable)}, anonymized as {round.labels.length} endpoints.{" "}
             {h && caught ? (
               <>
                 The network caught{" "}
@@ -249,8 +249,10 @@ function RevealedRoundView({ round }: { round: RevealedRound }) {
                 </PlanFigures>
                 .
               </>
-            ) : (
+            ) : round.no_valid_verdicts ? (
               "No sealed verdict opened, so nothing was scored this round."
+            ) : (
+              "No planted endpoint was available, so there was nothing to catch this round."
             )}
           </>
         }

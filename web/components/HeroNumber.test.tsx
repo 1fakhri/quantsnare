@@ -76,6 +76,16 @@ describe("HeroNumber", () => {
     expect(container.textContent).not.toContain("0% caught");
   });
 
+  it("no planted endpoint was available: says that instead", () => {
+    const { container, rerender } = render(
+      <HeroNumber hero={hero} cost={null} chain="testnet" pooled={null} fallbackFrom={4} fallbackNoPlants buyerList={null} />,
+    );
+    expect(container.textContent).toContain("No planted endpoint was available in round 4; these figures are from round 3.");
+    expect(container.textContent).not.toMatch(/opened no/);
+    rerender(<HeroNumber hero={null} cost={null} chain="testnet" pooled={null} fallbackFrom={4} fallbackNoPlants buyerList={null} />);
+    expect(container.textContent).toContain("No round has a result yet: no planted endpoint was available in round 4.");
+  });
+
   it("without any valid round shows a dash, never 0%", () => {
     const { container } = render(<HeroNumber hero={null} cost={null} chain="testnet" pooled={null} fallbackFrom={null} buyerList={null} />);
     expect(container.textContent).not.toMatch(/\b0%/);

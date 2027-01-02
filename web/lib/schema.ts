@@ -54,7 +54,7 @@ const AbortedEntrySchema = z.object({
   id: RoundId,
   status: z.enum(["paused_credit", "failed"]),
   started_at: Timestamp,
-  /** Why it failed, when the validator says (RoundStateNotice has the wording). Anything odd reads as absent. */
+  /** Why it failed, when the validator says (lib/failedReason.ts has the wording). Anything odd reads as absent. */
   reason: z.string().optional().catch(undefined),
 });
 
@@ -181,7 +181,10 @@ const RevealedRoundSchema = z.object({
   unavailable: z.array(z.string()),
   miners: z.array(MinerSchema),
   real_target_verdicts: z.record(z.string(), Probability),
-  /** null together with no_valid_verdicts: true when no sealed verdict opened. Never "caught 0%". */
+  /**
+   * null when nothing was measured, never "caught 0%": with no_valid_verdicts: true no sealed verdict
+   * opened; without it, every planted endpoint was unavailable (miners were still scored on controls).
+   */
   headline: HeadlineSchema.nullable(),
   no_valid_verdicts: z.literal(true).optional(),
   cost_usd: z.number().nonnegative(),
@@ -253,8 +256,8 @@ export type Scoreboard = {
   latestRevealed: RevealedRound | null;
   /** The newest round, when it is sealed (in progress): details from its index entry. */
   inProgress: SealedEntry | null;
-  /** The newest revealed round opened no verdict (its headline is null). */
-  noValidVerdicts: boolean;
+  /** The newest revealed round has no headline (no verdict opened, or no plant was available). */
+  noHeadline: boolean;
   /** The signed buyer list, or null when missing or malformed. */
   verdicts: SignedVerdictList | null;
 };

@@ -75,6 +75,7 @@ export default async function Home({ searchParams }: PageProps<"/">) {
   const counts = heroRound ? roleCounts(heroRound) : null;
   const caught = hero ? caughtCount(hero.entry.headline) : null;
   const payload = sb.verdicts?.payload ?? null;
+  const fallbackFrom = hero?.fallbackFrom ?? (sb.noHeadline ? (sb.latestRevealed?.id ?? null) : null);
 
   return (
     <Board
@@ -93,7 +94,8 @@ export default async function Home({ searchParams }: PageProps<"/">) {
           controlsUnavailable: counts?.control.unavailable ?? 0,
         }
       }
-      fallbackFrom={hero?.fallbackFrom ?? (sb.noValidVerdicts ? sb.latestRevealed?.id ?? null : null)}
+      fallbackFrom={fallbackFrom}
+      fallbackNoPlants={sb.index.rounds.some((r) => r.id === fallbackFrom && r.status === "revealed" && !r.no_valid_verdicts)}
       cost={
         heroRound && perVerdict !== null
           ? {
@@ -230,6 +232,7 @@ type BoardProps = {
   fixture: boolean;
   hero: HeroProps["hero"];
   fallbackFrom: number | null;
+  fallbackNoPlants: boolean;
   cost: HeroProps["cost"];
   buyerList: HeroProps["buyerList"];
   /** The signed list's round when it isn't the latest revealed one. */
@@ -240,7 +243,7 @@ type BoardProps = {
   heroRevealedAtMs: number | null;
 };
 
-function Board({ sb, scope, nowMs, fixture, hero, fallbackFrom, cost, buyerList, signedRound, offGrade, knownTruth, heroRevealedAtMs }: BoardProps) {
+function Board({ sb, scope, nowMs, fixture, hero, fallbackFrom, fallbackNoPlants, cost, buyerList, signedRound, offGrade, knownTruth, heroRevealedAtMs }: BoardProps) {
   const { index, latestRevealed, verdicts } = sb;
   const model = latestRevealed?.plan.model ?? verdicts?.payload.model ?? DEFAULT_MODEL;
   const clock = roundClock(sb, nowMs);
@@ -303,6 +306,7 @@ function Board({ sb, scope, nowMs, fixture, hero, fallbackFrom, cost, buyerList,
                 unscored={localRounds(index, scope, false)}
                 scored={new Set(localRounds(index, scope, true))}
                 fallbackFrom={fallbackFrom}
+                fallbackNoPlants={fallbackNoPlants}
                 buyerList={buyerList}
                 revealedAtMs={heroRevealedAtMs}
               />
@@ -374,7 +378,9 @@ function Board({ sb, scope, nowMs, fixture, hero, fallbackFrom, cost, buyerList,
             validatorSs58={verdicts?.validatorSs58 ?? null}
             fromNote={
               signedRound && latestRevealed
-                ? `From round ${signedRound.id}: round ${latestRevealed.id} opened no valid verdicts, so the signed list is still round ${signedRound.id}'s.`
+                ? latestRevealed.no_valid_verdicts
+                  ? `From round ${signedRound.id}: round ${latestRevealed.id} opened no valid verdicts, so the signed list is still round ${signedRound.id}'s.`
+                  : `From round ${signedRound.id}: the signed list shown is still round ${signedRound.id}'s, not round ${latestRevealed.id}'s.`
                 : null
             }
           />

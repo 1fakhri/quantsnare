@@ -390,7 +390,7 @@ export function makeFeed(read: DocReader) {
       headline: index.headline,
       latestRevealed,
       inProgress,
-      noValidVerdicts: latestRevealed !== null && latestRevealed.headline === null,
+      noHeadline: latestRevealed !== null && latestRevealed.headline === null,
       verdicts,
     };
   }

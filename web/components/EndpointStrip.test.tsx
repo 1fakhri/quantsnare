@@ -22,7 +22,7 @@ function revealedBoard(): Scoreboard {
     headline: index.headline,
     latestRevealed: roundFixture as unknown as RevealedRound,
     inProgress: null,
-    noValidVerdicts: false,
+    noHeadline: false,
     verdicts: null,
   };
 }

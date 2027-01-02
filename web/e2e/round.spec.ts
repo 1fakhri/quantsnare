@@ -136,7 +136,6 @@ test.describe("round view", () => {
   for (const [path, title, name] of [
     ["/rounds/4?fixture=stale", /Round 4/, "stale"],
     ["/rounds/4?fixture=failed", /Round 4 failed/, "failed"],
-    ["/rounds/4?fixture=failed-beacon", /Round 4 failed/, "failed-beacon"],
     ["/rounds/4?fixture=paused", /Round 4 was paused/, "paused"],
     ["/rounds/99?fixture=revealed", /No round 99/, "not-found"],
     ["/rounds/12?fixture=window", /older than the 50-round window/, "older"],
@@ -152,13 +151,33 @@ test.describe("round view", () => {
       await shot(page, `desktop-${name}`);
       await page.setViewportSize({ width: 390, height: 844 });
       await noHorizontalScroll(page);
-      if (name.startsWith("failed")) await shot(page, `mobile-${name}`);
-      // the reason is a sentence for the known one, today's text otherwise, and never the raw string
-      if (name === "failed-beacon") await expect(page.getByText(/^The drand beacon, .* so nobody was scored\.$/)).toBeVisible();
+      if (name === "failed") await shot(page, "mobile-failed");
       if (name === "failed") await expect(page.getByText(/^It aborted after its plan was committed/)).toBeVisible();
-      await expect(page.locator("body")).not.toContainText("beacon_unreachable");
     });
   }
+
+  // a known reason is a sentence, an unknown one the general text; the raw string is not even in the HTML
+  for (const [id, text, raw] of [
+    [4, /^The drand beacon, .* so nobody was scored\.$/, "beacon_unreachable"],
+    [5, /^The validator lost its own connection .* so nobody was scored\.$/, "validator_offline"],
+    [6, /^OpenRouter, .* so nobody was scored\.$/, "provider_unreachable"],
+    [7, /^It aborted after its plan was committed/, "disk_full"],
+    [8, /^The round ran too long .* so nobody was scored\.$/, "too_late_to_seal"],
+  ] as const) {
+    test(`failed round, reason ${raw}`, async ({ page }) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await open(page, `/rounds/${id}?fixture=failed-reasons`);
+      await expect(page.getByText(text)).toBeVisible();
+      await noHorizontalScroll(page);
+      expect(await page.content()).not.toContain(raw);
+    });
+  }
+
+  test("no planted endpoint available: never 'No sealed verdict opened'", async ({ page }) => {
+    await open(page, "/rounds/4?fixture=no-plants");
+    await expect(page.getByText(/No planted endpoint was available, so there was nothing to catch this round\./)).toBeVisible();
+    await expect(page.locator("body")).not.toContainText("No sealed verdict opened");
+  });
 
   test("non-integer ids are a 404", async ({ page }) => {
     const res = await page.goto("/rounds/abc");

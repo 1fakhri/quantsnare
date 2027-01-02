@@ -178,6 +178,19 @@ describe("Home: every state (dev fixtures)", () => {
     expect(screen.getByText(/^ep-04: /).closest("li")).toBeTruthy();
   });
 
+  it("failed for a known reason: the note says why in a few words, never the raw string", async () => {
+    const { container } = await renderState("failed-reasons");
+    expect(container.textContent).toContain("Round 8 did not complete: it ran out of time to seal verdicts. Showing round 3.");
+    expect(document.documentElement.outerHTML).not.toMatch(/too_late_to_seal|disk_full/);
+  });
+
+  it("no planted endpoint available: the hero falls back and says that, not that no verdict opened", async () => {
+    const { container } = await renderState("no-plants");
+    expect(container.textContent).toContain("No planted endpoint was available in round 4; these figures are from round 3.");
+    expect(container.textContent).not.toMatch(/opened no valid verdicts/);
+    expect(screen.queryByTestId("verdicts-from")).toBeNull(); // the signed list is round 4's own
+  });
+
   it("stale: a sealed round past its reveal + 15 min, and an old index", async () => {
     const { container } = await renderState("stale");
     expect(container.textContent).toContain("Round 4 didn't reveal: the validator may be offline");

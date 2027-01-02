@@ -196,7 +196,7 @@ describe("/rounds/[id]: every state (dev fixtures)", () => {
 
   it.each([
     ["4", "failed", /Round 4 failed/],
-    ["4", "failed-beacon", /Round 4 failed/],
+    ["4", "failed-reasons", /Round 4 failed/],
     ["4", "paused", /Round 4 was paused/],
     ["12", "window", /older than the 50-round window/],
     ["2", "unreadable", /Round 2 can.t be read/],
@@ -210,10 +210,29 @@ describe("/rounds/[id]: every state (dev fixtures)", () => {
     expect(document.body.textContent).not.toMatch(/paused_credit/i);
   });
 
-  it("failed-beacon: the index entry's reason reaches the notice as a sentence, never raw", async () => {
-    await renderState("4", "failed-beacon");
-    expect(screen.getByText(/^The drand beacon, .* couldn't be reached, so nobody was scored\.$/)).toBeTruthy();
-    expect(document.documentElement.outerHTML).not.toContain("beacon_unreachable");
+  it.each([
+    ["4", /^The drand beacon, .* so nobody was scored\.$/, "beacon_unreachable"],
+    ["5", /^The validator lost its own connection .* so nobody was scored\.$/, "validator_offline"],
+    ["6", /^OpenRouter, .* so nobody was scored\.$/, "provider_unreachable"],
+    ["7", /^It aborted after its plan was committed/, "disk_full"],
+    ["8", /^The round ran too long .* so nobody was scored\.$/, "too_late_to_seal"],
+  ])("failed-reasons, round %s: the index entry's reason reaches the notice as words, never raw", async (id, text, raw) => {
+    await renderState(id, "failed-reasons");
+    expect(screen.getByText(text)).toBeTruthy();
+    expect(document.documentElement.outerHTML).not.toContain(raw);
+  });
+
+  it("no planted endpoint available: says that, never that no verdict opened", async () => {
+    const { container } = await renderState("4", "no-plants");
+    expect(container.textContent).toContain("10 planted faults (10 unavailable)");
+    expect(container.textContent).toContain("No planted endpoint was available, so there was nothing to catch this round.");
+    expect(container.textContent).not.toMatch(/No sealed verdict opened/);
+    expect(container.textContent).not.toMatch(/The network caught/);
+  });
+
+  it("no sealed verdict opened: still says so", async () => {
+    const { container } = await renderState("4", "no-valid");
+    expect(container.textContent).toContain("No sealed verdict opened, so nothing was scored this round.");
   });
 
   it("tampered fixture: what is shown is the published plan_canonical", async () => {

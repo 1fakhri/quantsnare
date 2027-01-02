@@ -34,13 +34,16 @@ describe("RoundStateNotice (UI gate 1, round minors)", () => {
 
   const GENERIC = /It aborted after its plan was committed \(a provider, miner-set or chain error\)/;
 
-  it("failed for the beacon: a plain sentence saying why, never the raw reason", () => {
-    const { container } = render(<RoundStateNotice {...base} kind="failed" failedReason="beacon_unreachable" />);
-    expect(
-      screen.getByText("The drand beacon, which unlocks the sealed verdicts, couldn't be reached, so nobody was scored."),
-    ).toBeTruthy();
+  it.each([
+    ["beacon_unreachable", "The drand beacon, which unlocks the sealed verdicts, couldn't be reached, so nobody was scored."],
+    ["validator_offline", "The validator lost its own connection during the round, so nobody was scored."],
+    ["provider_unreachable", "OpenRouter, which every probe goes through, couldn't be reached, so nobody was scored."],
+    ["too_late_to_seal", "The round ran too long for miners to seal their verdicts in time, so nobody was scored."],
+  ])("failed for %s: a plain sentence saying why, never the raw reason", (reason, sentence) => {
+    const { container } = render(<RoundStateNotice {...base} kind="failed" failedReason={reason} />);
+    expect(screen.getByText(sentence)).toBeTruthy();
     expect(container.textContent).not.toMatch(GENERIC);
-    expect(container.textContent).not.toContain("beacon_unreachable");
+    expect(container.innerHTML).not.toContain(reason);
   });
 
   it.each([undefined, "", "disk_full", "<b>x</b>", "constructor"])("failed for reason %j: today's text, the reason never shown", (reason) => {

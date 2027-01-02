@@ -26,8 +26,10 @@ type HeroNumberProps = {
   unscored?: number[];
   /** The rounds `history` does count, so a range of unscored ones never spans them. */
   scored?: ReadonlySet<number>;
-  /** A newer revealed round that opened no valid verdicts (the hero fell back from it). */
+  /** A newer revealed round without a headline (the hero fell back from it): it opened no valid verdicts… */
   fallbackFrom: number | null;
+  /** …or, when true, none of its planted endpoints was available. */
+  fallbackNoPlants?: boolean;
   /** What the signed buyer list holds (its round, the flagged slugs, real providers checked). */
   buyerList: { roundId: number; flagged: string[]; checked: number } | null;
   /** When the hero round revealed: the count-up plays only for a fresh reveal. */
@@ -42,7 +44,7 @@ const unavailable = (n: number) => (n > 0 ? ` (${n} unavailable)` : "");
  * pooled figure on its own lead-size line, and what this round's buyer list actually contains, so the
  * test-harness number is never read as the buyer output.
  */
-export function HeroNumber({ hero, cost, pooled, chain, history = null, unscored = [], scored = new Set<number>(), fallbackFrom, buyerList, revealedAtMs = null }: HeroNumberProps) {
+export function HeroNumber({ hero, cost, pooled, chain, history = null, unscored = [], scored = new Set<number>(), fallbackFrom, fallbackNoPlants = false, buyerList, revealedAtMs = null }: HeroNumberProps) {
   if (!hero) {
     return (
       <div>
@@ -51,8 +53,12 @@ export function HeroNumber({ hero, cost, pooled, chain, history = null, unscored
           <span className="sr-only">No headline yet</span>
         </p>
         <p className="mt-4 text-lead text-fg-2">
-          No {history ? `${chainAdjective(chain)} round` : "round"} has produced valid verdicts yet
-          {fallbackFrom !== null ? `: round ${fallbackFrom} opened none.` : "."}
+          No {history ? `${chainAdjective(chain)} round` : "round"} has{" "}
+          {fallbackFrom === null
+            ? "produced valid verdicts yet."
+            : fallbackNoPlants
+              ? `a result yet: no planted endpoint was available in round ${fallbackFrom}.`
+              : `produced valid verdicts yet: round ${fallbackFrom} opened none.`}
         </p>
         {history && <HistoryLine history={history} unscored={unscored} scored={scored} lead="Earlier," />}
       </div>
@@ -114,7 +120,10 @@ export function HeroNumber({ hero, cost, pooled, chain, history = null, unscored
       )}
       {fallbackFrom !== null && (
         <p className="mt-3 inline-flex rounded-control border border-line bg-surface-1 px-3 py-1.5 text-meta text-fg-2">
-          Round {fallbackFrom} opened no valid verdicts; these figures are from round {hero.roundId}.
+          {fallbackNoPlants
+            ? `No planted endpoint was available in round ${fallbackFrom}`
+            : `Round ${fallbackFrom} opened no valid verdicts`}
+          ; these figures are from round {hero.roundId}.
         </p>
       )}
     </div>

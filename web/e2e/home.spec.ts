@@ -70,7 +70,7 @@ test.describe("scoreboard", () => {
 
   test("390 px: the hero stacks (number, CTA, strip) without horizontal scroll", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    for (const fixture of ["revealed", "sealed", "stale", "paused", "no-valid", "no-fp4", "empty", "local"]) {
+    for (const fixture of ["revealed", "sealed", "stale", "paused", "no-valid", "no-plants", "failed-reasons", "no-fp4", "empty", "local"]) {
       await open(page, fixture);
       await noHorizontalScroll(page);
     }
@@ -153,6 +153,8 @@ test.describe("every state renders", () => {
     ["failed", /Round 4 did not complete/],
     ["stale", /Round 4 didn't reveal: the validator may be offline/],
     ["no-valid", /Round 4 opened no valid verdicts/],
+    ["failed-reasons", /Round 8 did not complete: it ran out of time to seal verdicts\. Showing round 3\./],
+    ["no-plants", /No planted endpoint was available in round 4; these figures are from round 3\./],
     ["no-fp4", /No declared-fp4 endpoint was sampled in the last 5 testnet rounds/],
     ["empty", /No verdicts yet/],
     ["error", /Couldn't reach the round feed\./],

@@ -3,6 +3,7 @@
  * decision takes `nowMs` from the caller, so the page decides staleness without client polling.
  */
 import { drandRoundTimeMs } from "./drand";
+import { failedReasonWords } from "./failedReason";
 import type {
   Headline,
   IndexEntry,
@@ -43,7 +44,7 @@ export type HeroFigures = { entry: RevealedEntry & { headline: Headline }; fallb
 
 /**
  * The latest revealed round with a valid headline. A newer revealed round with `headline: null`
- * (no_valid_verdicts) is never shown as 0%: the hero falls back and names it in `fallbackFrom`.
+ * (nothing measured) is never shown as 0%: the hero falls back and names it in `fallbackFrom`.
  */
 export function heroFigures(index: PublicIndex, ids: ReadonlySet<number>): HeroFigures | null {
   const revealed = revealedEntries(index).filter((r) => ids.has(r.id));
@@ -194,7 +195,8 @@ export type Clock =
   | { kind: "none" }
   | { kind: "sealed"; roundId: number; revealAtMs: number | null }
   | { kind: "no_reveal"; roundId: number }
-  | { kind: "did_not_complete"; roundId: number }
+  /** `why`: a few words of ours for a known failure reason (the raw reason never reaches the client). */
+  | { kind: "did_not_complete"; roundId: number; why?: string }
   | { kind: "paused"; roundId: number }
   | { kind: "revealed"; roundId: number; startedAt: string };
 
@@ -212,8 +214,10 @@ export function roundClock(sb: Scoreboard, nowMs: number): Clock {
       return { kind: "revealed", roundId: newest.id, startedAt: newest.started_at };
     case "paused_credit":
       return { kind: "paused", roundId: newest.id };
-    default:
-      return { kind: "did_not_complete", roundId: newest.id };
+    case "failed": {
+      const why = failedReasonWords(newest.reason)?.short;
+      return { kind: "did_not_complete", roundId: newest.id, ...(why && { why }) };
+    }
   }
 }
 

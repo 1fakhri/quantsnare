@@ -54,7 +54,7 @@ function board(over: Partial<Scoreboard> = {}): Scoreboard {
     headline: idx.headline,
     latestRevealed: clone(ROUND),
     inProgress: null,
-    noValidVerdicts: false,
+    noHeadline: false,
     verdicts: {
       payloadJson: verdictsFixture.payload_json,
       signatureHex: verdictsFixture.signature_hex,
@@ -208,6 +208,18 @@ describe("endpoint strip and round clock", () => {
     const clock = roundClock(sb, NOW);
     expect(clock).toEqual({ kind: "did_not_complete", roundId: 2 });
     expect(stripModel(sb, clock).roundId).toBe(1);
+  });
+
+  it.each([
+    ["beacon_unreachable", "the drand beacon couldn't be reached"],
+    ["validator_offline", "the validator lost its connection"],
+    ["provider_unreachable", "OpenRouter couldn't be reached"],
+    ["too_late_to_seal", "it ran out of time to seal verdicts"],
+    ["disk_full", undefined],
+    ["constructor", undefined],
+  ])("a failed newest round for %s: the clock carries only our own words", (reason, why) => {
+    const sb = board({ index: index([{ id: 2, status: "failed", started_at: "x", reason }, revealed(1, H(90, 0))]) });
+    expect(roundClock(sb, NOW)).toStrictEqual({ kind: "did_not_complete", roundId: 2, ...(why && { why }) });
   });
 
   it("revealed tiles carry provider, role, network verdict and truth; unavailable stays unavailable", () => {
