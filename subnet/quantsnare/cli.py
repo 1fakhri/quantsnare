@@ -218,8 +218,9 @@ async def rescore_rounds(first: int, last: int, *, base_url: str, http: httpx.As
     A moving average needs the revealed round before, so rounds before `first` are read back to one. Only
     the index can say that a round failed (the site answers 404 for a failed round too). A failed round
     scores nobody and is passed over; after any other round that can't be read, the next one's averages
-    stay unchecked. Averages may start at 0 in the first round of all, or where the rounds move to the chain
-    that the index names: a round that merely claims another chain or validator doesn't get that excuse."""
+    stay unchecked. Averages start at 0 in the first round of all and in the first one on the chain that the
+    index names, once every round before it was read and none was on that chain. A round that merely claims
+    another chain or validator doesn't get that excuse."""
     base = base_url.rstrip("/")
     _status, index, _note = await _fetch_json(http, f"{base}/index.json")
     rows = index.get("rounds") if isinstance(index, dict) else None
@@ -244,13 +245,17 @@ async def rescore_rounds(first: int, last: int, *, base_url: str, http: httpx.As
     shown: tuple | None = None
 
     # (the last revealed round, whether rounds after it were unreadable)
-    prev: dict | None = None
-    lost = False
-    for n in range(first - 1, 0, -1):
-        prev, failed, _why = await read(n)
-        if not failed:
-            lost = prev is None
-            break
+    async def read_back(n: int, chain: tuple | None = None) -> tuple[dict | None, bool]:
+        """(the newest revealed round up to n, on `chain` if given; whether a round on the way was unreadable)"""
+        for i in range(n, 0, -1):
+            doc, failed, _why = await read(i)
+            if doc is not None and chain in (None, source(doc)[:2]):
+                return doc, False
+            if doc is None and not failed:
+                return None, True
+        return None, False
+
+    prev, lost = await read_back(first - 1)
 
     checked = differing = partly = unread = 0
     for n in range(first, last + 1):
@@ -261,8 +266,10 @@ async def rescore_rounds(first: int, last: int, *, base_url: str, http: httpx.As
             unread += not failed
             lost = lost or not failed
             continue
+        if prev is not None and source(prev)[:2] != source(doc)[:2] == current:
+            prev, lost = await read_back(n - 1, current)  # one odd round between must not reset the averages
         moved = prev is not None and source(prev) != source(doc)
-        begins = not lost and (prev is None or source(prev)[:2] != source(doc)[:2] == current)
+        begins = not lost and prev is None
         if source(doc) != shown:
             shown = source(doc)
             print("network {}, netuid {}, validator {}".format(*(printable(str(x))[:60] for x in shown)))

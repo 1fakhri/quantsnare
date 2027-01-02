@@ -210,9 +210,11 @@ def from_zero(**kw) -> dict:
 
 
 async def test_averages_restart_only_on_the_chain_the_index_names(capsys):
-    assert await run({4: before(netuid=2), 5: from_zero()}, 5, 5) == 0
+    earlier = {n: before(id=n, netuid=2) for n in (1, 2, 4)}
+    assert await run(earlier | {5: from_zero()}, 5, 5) == 2  # round 3 can't be read: was it on this chain?
+    assert await run(earlier | {5: from_zero()}, 5, 5, r3="failed") == 0
     assert "averages start at 0" in capsys.readouterr().out
-    assert await run({4: before(netuid=2), 5: round_doc()}, 5, 5) == 1  # it did not restart
+    assert await run(earlier | {5: round_doc()}, 5, 5, r3="failed") == 1  # it did not restart
     assert await run({5: from_zero()}, 5, 5) == 2  # round 4 can't be read: no proof that 5 is the first
     capsys.readouterr()
     for forged in ({"netuid": 999}, {"network": "x"}, {"validator_ss58": "x"}):
@@ -220,6 +222,13 @@ async def test_averages_restart_only_on_the_chain_the_index_names(capsys):
         out = capsys.readouterr().out
         assert "NOT CHECKED: moving averages and weights" in out and "averages start" not in out
         assert next(iter(forged.values())) in (999, "x") and ("999" in out or " x" in out.splitlines()[0])
+
+
+async def test_one_odd_round_between_does_not_reset_the_averages(capsys):
+    docs = {3: before(id=3), 4: before(netuid=999), 5: from_zero()}
+    assert await run(docs, 5, 5) == 1  # compared with round 3
+    assert await run(docs | {5: round_doc()}, 5, 5) == 0
+    assert "averages start" not in capsys.readouterr().out
 
 
 async def test_json_nested_too_deep_is_not_read(capsys):
