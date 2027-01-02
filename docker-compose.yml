@@ -129,6 +129,9 @@ services:
     # Safe to restart by itself: a start waits until the next round is due (RUNBOOK.md §8). Never put
     # `--once` in the command: it forces a paid round, and every restart would repeat it.
     restart: unless-stopped
+    # A round peaks at 140 MB with 9 miners, and at about 0.9 GB with 250 (simulated). No extra swap.
+    mem_limit: 2g
+    memswap_limit: 2g
     env_file: [{ path: ./.env, required: false }]
     volumes:
       - ./.wallets/testnet:/root/.bittensor/wallets  # hotkeys and the state file, qs-owner-state.json
