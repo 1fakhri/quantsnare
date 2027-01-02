@@ -215,6 +215,7 @@ describe("endpoint strip and round clock", () => {
     ["validator_offline", "the validator lost its connection"],
     ["provider_unreachable", "OpenRouter couldn't be reached"],
     ["too_late_to_seal", "it ran out of time to seal verdicts"],
+    ["too_few_scorable", "too few endpoints could be tested to score fairly"],
     ["disk_full", undefined],
     ["constructor", undefined],
   ])("a failed newest round for %s: the clock carries only our own words", (reason, why) => {

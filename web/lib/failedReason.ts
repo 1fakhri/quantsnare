@@ -39,6 +39,13 @@ const WORDS = new Map<string, Words>([
       short: "it ran out of time to seal verdicts",
     },
   ],
+  [
+    "too_few_scorable",
+    {
+      sentence: "Too few planted faults or clean controls could be tested to score miners fairly, so nobody was scored.",
+      short: "too few endpoints could be tested to score fairly",
+    },
+  ],
 ]);
 
 export const failedReasonWords = (reason: string | undefined): Words | null => WORDS.get(reason ?? "") ?? null;
