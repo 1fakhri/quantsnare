@@ -98,7 +98,7 @@ import math
 import os
 import random
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -180,7 +180,8 @@ WEIGHTS_ATTEMPTS = 3
 STALE_DRAND = "Reveal round is older than the most recently stored DRAND round"
 UNAVAILABLE_SHARE = 0.5  # of an endpoint's canaries
 KEEPALIVE_POLL_S = 12.0
-RATE_LIMIT_WAIT_S = 10.0  # a call answered 429 goes back in its set's queue for at least this long
+RATE_LIMIT_WAIT_S = 10.0  # a call answered 429 goes back in its set's queue for this long, doubled each time
+RATE_LIMIT_MAX_WAIT_S = 60.0  # and never longer, whatever Retry-After says
 FAIL_PACE_S = 1.0  # a failed probe call keeps its slot this long: a short 5xx burst can't burn a whole set
 CONNECT_RETRY_S = 1.0  # between tries of a provider call that could not connect
 STOP_POLL_S = 0.5  # how soon the provider phase notices that it must stop (uplink.py)
@@ -229,7 +230,7 @@ class Canary:
 
 @dataclass(frozen=True)
 class Later:
-    """The provider answered 429: make the call again in `seconds`."""
+    """The provider answered 429 and asked for `seconds` (0: it named no time)."""
 
     seconds: float
 
@@ -827,8 +828,9 @@ class Validator:
         have no say in this either.
 
         Rate limits: a 429 is no answer yet, neither a failure nor a vote, since miners add to the load. The
-        call gives up its slot and goes back to the end of its queue, for RATE_LIMIT_WAIT_S or the reply's
-        Retry-After if that is longer, on the same reservation (a 429 is not billed). When there is no time
+        call gives up its slot and goes back to the end of its queue, for RATE_LIMIT_WAIT_S (doubled each time)
+        or the reply's Retry-After if that is longer, at most RATE_LIMIT_MAX_WAIT_S, on the same
+        reservation (a 429 is not billed). When there is no time
         left for that, or the endpoint is out already, it stays Unavailable. A provider that answers 429 for
         the whole phase has no finished canary, so it is out for everybody; the other endpoints lose nothing
         by it. A limit that is reported as a 5xx still counts as a failure.
@@ -992,7 +994,7 @@ class Validator:
                 sent = ProbeResult(text=res.text, tokens=res.tokens, logprobs=res.logprobs)
                 return ProbeResult.model_validate_json(sent.model_dump_json())
             except RateLimited as exc:
-                return Later(max(RATE_LIMIT_WAIT_S, exc.retry_after or 0.0))
+                return Later(exc.retry_after or 0.0)
             except EndpointUnavailable as exc:
                 log.info("%s unavailable for one call (%s)", ep.label, type(exc).__name__)
                 return Unavailable()
@@ -1047,6 +1049,7 @@ class Validator:
             groups.setdefault(label, []).append(seen)
         served = {label: {"calls": 0, "mixed": 0} for label, g in groups.items() if len(g) > 1}
         seeds: dict[Call, int] = {}
+        limited: Counter = Counter()  # how often each call was answered 429
 
         def is_out(label: str) -> bool:
             return any(canaries_decide(seen) is False for seen in groups[label])
@@ -1104,8 +1107,12 @@ class Validator:
 
         def settle_result(lane: int, ep, what: ProbeKey | Canary, result) -> None:
             if isinstance(result, Later):
-                if result.seconds < end - loop.time() and not is_out(ep.label):
-                    later.append((loop.time() + result.seconds, lane, ep, what))
+                call = (ep.label, what.seed if isinstance(what, Canary) else what)
+                wait = min(RATE_LIMIT_MAX_WAIT_S,
+                           max(RATE_LIMIT_WAIT_S * 2 ** limited[call], result.seconds))
+                limited[call] += 1
+                if wait < end - loop.time() and not is_out(ep.label):
+                    later.append((loop.time() + wait, lane, ep, what))
                 elif lane == own:  # no time left, or no use: it won't be made, so its share is free
                     settle(own, -canary_w[ep.label])
                 else:

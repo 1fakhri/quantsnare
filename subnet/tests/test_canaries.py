@@ -259,12 +259,28 @@ def test_retry_after_is_respected_when_there_is_time(tmp_path, wallet):  # noqa:
         if slug == "p3" and text == "a0":
             seen.append(now())
             return limited(50) if len(seen) == 1 else 1
-        return limited(500) if slug == "p4" and text == "a1" else 1
+        return 1
 
     phase = Phase(tmp_path, wallet, reply, suite("a", 8)).run()
     assert len(seen) == 2 and 50 <= seen[1] - seen[0] <= 52
-    assert sum(text == "a1" and slug == "p4" for _t, slug, text, _c in phase.calls) == 1  # no time for that
     assert phase.took < 100 and phase.unavailable == set()
+
+
+def test_the_wait_after_a_429_grows_and_has_a_ceiling(tmp_path, wallet):  # noqa: F811
+    """Steady retries would keep a limit full that counts refused calls too, and a long Retry-After must not
+    cost an honest miner an answer from an endpoint that still counts."""
+    def waits(path, retry_after):
+        phase = Phase(tmp_path / path, wallet, lambda slug, text, _c: limited(retry_after)
+                      if slug == "p3" and text == "a0" else 1, suite("a", 8)).run()
+        assert phase.unavailable == set() and phase.took <= 240.5
+        at = [t for t, slug, text, _c in phase.calls if slug == "p3" and text == "a0"]
+        return [round(b - a) for a, b in itertools.pairwise(at)]
+
+    grown = waits("plain", None)
+    # the first wait ends behind the rest of the set's queue; later ones find it empty
+    assert grown[0] >= 10 and grown[1:] == [20, 40, 60, 60]
+    capped = waits("long", 500)
+    assert len(capped) >= 2 and all(60 <= g <= 62 for g in capped)
 
 
 def test_waiting_calls_keep_one_reservation(tmp_path, wallet):  # noqa: F811
