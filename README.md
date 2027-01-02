@@ -1,19 +1,19 @@
 # Quantsnare
 
-**A Bittensor subnet that tells AI teams which inference endpoints really serve the open model they claim.**
+**A Bittensor subnet that pays miners to catch LLM endpoints serving something worse than the open model they claim.**
 
 Live scoreboard: **https://quantsnare.vercel.app** · Judges: start with **[JUDGE.md](JUDGE.md)** · Every testnet
 round: [evidence/testnet-803/ROUNDS.md](evidence/testnet-803/ROUNDS.md)
 
 When you call an open-weights model such as `qwen/qwen3.8-27b` through a router, the provider that
-answers may quietly serve a cheaper version: a 4-bit quant, a truncated context, or a sibling model.
-The reply still looks fine, and the label still says fp8 or fp16. Quantsnare pays miners to catch
+answers may quietly serve a cheaper version: a 4-bit quant (a lower-precision copy), a truncated
+context, or a sibling model. The reply still looks fine, and the label still says fp8 or fp16 (8- or 16-bit). Quantsnare pays miners to catch
 this, and pays them only for catches the validator can check.
 
 ## How a round works
 
 1. **Commit.** The validator draws a secret plan over about 20 anonymised endpoints (`ep-01` … `ep-20`):
-   - **plants:** faults it injects itself on clean providers, such as fp4 dilution, sibling-model swaps, context truncation or a changed system prompt;
+   - **plants:** faults it injects itself on clean providers, such as a 4-bit endpoint mixed into part of the calls, sibling-model swaps, context truncation or a changed system prompt;
    - **controls:** untouched clean providers;
    - **targets:** real providers whose quality is unknown.
 
@@ -24,10 +24,12 @@ this, and pays them only for catches the validator can check.
 4. **Reveal and score.** After the timelock opens, the validator publishes the plan. Anyone can check it against
    the on-chain hash. Each miner is scored with a Brier skill score on plants and controls only. Controls weigh 3×, so false
    accusations cost more than misses. Miners that give identical answers split one score.
+   Answers that differ at all are scored separately.
 5. **Buyer output.** Verdicts on the real **targets** are weighted by each miner's accuracy on the plants. That
    gives the buyer list: endpoints flagged as degraded, which a team can drop from its OpenRouter routing.
 
-Miners never learn which endpoints were plants. A detector that games the score has to catch real degradation.
+Miners don't learn which endpoints were plants until the round is over. To score, a detector has to tell the planted
+faults from the clean controls.
 
 ## For hackathon judges
 
@@ -36,7 +38,8 @@ Quantsnare is live on **Bittensor testnet, netuid 803**:
 `5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG`.
 
 To check it in about a minute, open **[quantsnare.vercel.app/judge](https://quantsnare.vercel.app/judge)**: it gives a
-command that recomputes the latest round's plan hash, a signed API call and the miner quickstart. To check a round
+command that recomputes the latest round's plan hash, a signed API call and a local-chain miner quickstart (testnet:
+[below](#run-a-miner)). To check a round
 against the chain itself (Linux, macOS or WSL, with [uv](https://docs.astral.sh/uv/) and git; no account, no keys):
 
 ```sh
@@ -60,9 +63,10 @@ local chain and can't be checked against a public chain.
   detector, always-clean, copier, lookup, 5 Sybils), not independent operators. An external miner serves its own
   public axon.
 - Testnet rounds 11-21 (since Dec 27, 2026) caught 83 of 105 planted faults with **0 false accusations** on 55
-  controls, at about $0.032 of inference per round. None of the 14 plants of the withheld fault was caught.
-  `verify` prints `MATCH` for all 11. The generated [round ledger](evidence/testnet-803/ROUNDS.md) has every round,
-  the times the validator was offline, and what each attacker earned.
+  controls, at about $0.032 of inference per round. **A 4-bit endpoint mixed into
+  part of the calls was caught 0 of 14 times** (4 of 15 on the earlier local chain). `verify` prints `MATCH` for all 11.
+  The generated [round ledger](evidence/testnet-803/ROUNDS.md) has every round, the times the validator was offline, and
+  what each attacker earned.
 - Before testnet, rounds 1-10 (Dec 11-25, 2026) ran on a local subtensor chain (`subtensor-localnet`, netuid 2):
   the nine rounds with valid verdicts caught 30-100% of planted faults with **0% false accusations** on controls;
   round 9 had no valid verdicts. Round ids continue across the move.
@@ -111,12 +115,15 @@ docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners
 docker compose run --rm -e QS_WALLET_NAME=qs-miners dev uv run quantsnare miner --kind reference --hotkey miner-1
 ```
 
+This starts a miner and registers it on your chain: it logs `served axon`. No validator runs there, so nothing probes it.
+
 ### On testnet (netuid 803)
 
 You need:
 
 - A Linux or macOS machine, or WSL (the Bittensor SDK has no Windows wheel), with a **public IPv4 address** and
-  one open TCP port. A small VPS is enough. Keep its clock synced: requests more than 30 s old are refused.
+  one open TCP port. A small VPS is enough. Keep its clock synced with NTP: the miner refuses
+  requests more than 10 s old, or more than 2 s in the future.
 - git and [uv](https://docs.astral.sh/uv/).
 - A little testnet TAO. On 2026-12-30, registering cost 0.0005 TAO plus about 0.0012 TAO in fees.
 
@@ -212,9 +219,26 @@ response times is public, including your verdicts.
 
 ### Write your own
 
-A miner implements two calls: return a probe suite, and return sealed verdicts for the anonymised responses. See
-`subnet/quantsnare/protocol.py` (limits: 8 probes, 64 output tokens each, 10 s to reply) and
-`subnet/quantsnare/miner/`. Copying the reference miner unchanged is allowed and gets scored on its own, because each
+A miner is an HTTP server with two POST routes:
+
+- `/probes` returns a probe suite.
+- `/responses` returns `{"sealed": "<hex>"}`: your verdicts, under a drand timelock for the request's `reveal_round`.
+
+The shortest way is to implement `MinerStrategy` (`probes` and `verdicts`) and serve it with `make_miner_app`, both in
+`subnet/quantsnare/miner/server.py`. That handles signatures, sealing and size limits. `quantsnare miner --kind` runs
+only the built-in kinds, so add yours to `strategy_for` in `miner/adversaries.py` and to the `--kind` choices in
+`cli.py`.
+
+If you write your own server, the limits are:
+
+| What | Limit |
+|---|---|
+| Probe suite | 8 probes; each at most 16 messages, 4,000 characters as JSON and 64 output tokens |
+| Verdicts | 512 bytes before sealing (the compact encoding in `protocol.py`) |
+| Your reply | HTTP 200 within 10 s, at most 64 KiB, not compressed, no redirects |
+| What you receive | signed requests (btauth/1); `/responses` bodies of up to 1.5 MiB |
+
+The message formats are in `subnet/quantsnare/protocol.py`. Copying the reference miner unchanged is allowed and gets scored on its own, because each
 installation draws its own secret probe texts. Two miners whose answers are identical share one score.
 
 ## Run the whole stack locally
@@ -227,8 +251,8 @@ See `RUNBOOK.md`. In short: Docker, an OpenRouter key and a Vercel Blob token in
 - Built for the 2026 Bittensor Global Hackathon (Track 1: Build a Subnet). All code in this repo was written during
   the hackathon, starting 2026-12-10. There is no pre-existing project.
 - AI use: built with Claude Code as the coding assistant.
-- One mutation family is withheld from this public repo on purpose (`subnet/quantsnare/_withheld/`, gitignored). It
-  tests whether miners generalise to faults they have never seen.
+- One mutation family, partial 4-bit mixing, is withheld from this public repo on purpose (`subnet/quantsnare/_withheld/`, gitignored). It
+  tests whether detectors catch a fault whose code they can't read.
 
 ## License
 

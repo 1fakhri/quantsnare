@@ -1,10 +1,13 @@
 """Write evidence/testnet-803/ROUNDS.md from the public round documents. Python 3.11+, no packages.
 
-    python3 subnet/scripts/round_ledger.py          # from the repo root
+    python3 subnet/scripts/round_ledger.py             # from the repo root
+    python3 subnet/scripts/round_ledger.py --offline   # from the recorded documents only
 
 Reads index.json and rounds/<id>.json through the site proxy (https://quantsnare.vercel.app/data),
 newest first, one request per second (the proxy allows 120 a minute per IP), and stops at the first
-round that ran on another chain. No keys, no chain access: the "verify" column comes from saved
+round that ran on another chain. The site's index lists only the last 50 rounds, so every document
+is kept in <out dir>/rounds/ and the merged index in <out dir>/index.json: a round stays in the
+ledger after it leaves the index, and is downloaded once. No keys, no chain access: the "verify" column comes from saved
 `quantsnare verify` outputs, <out dir>/verify/round-<id>.txt, and says "not run" without one.
 Every figure and every comparison in the text is computed from the documents. One thing is not: the
 reason an incentive reading was 0 for every miner, which the documents don't hold. Reasons checked
@@ -34,7 +37,8 @@ NAMES = {"reference": "Reference detector", "sybil": "Sybil group", "copier": "C
 FAULTS = {"system_prompt": "Hidden system prompt", "truncate_context": "Context truncation",
           "sampling": "Sampling settings changed", "sibling_swap": "Sibling model, every call",
           "sibling_dilution": "Sibling model, some calls",
-          "withheld": "Withheld fault (its code is not in this repo)"}
+          "fp4_dilution": "Partial 4-bit mixing (withheld: its code is not in this repo)",
+          "withheld": "Another withheld fault"}
 FLAG_P = 0.6  # quantsnare/scoring.py FLAG_THRESHOLD
 RESULTS = ("MATCH", "MISMATCH", "UNVERIFIABLE")
 Fetch = Callable[[str], dict]
@@ -52,13 +56,54 @@ def http_fetch(base: str, pause: float) -> Fetch:
     return fetch
 
 
-def collect(fetch: Fetch, *, network: str, netuid: int) -> tuple[dict, dict[int, dict]]:
-    """(index cut to this chain's rounds, revealed documents by round id)."""
-    index = fetch("index.json")
+def load_recorded(folder: Path) -> tuple[dict | None, dict[int, dict]]:
+    """(merged index, documents by round id) as save_recorded left them; (None, {}) at first."""
+    path = folder / "index.json"
+    if not path.exists():
+        return None, {}
+    docs = [json.loads(p.read_text("utf-8")) for p in (folder / "rounds").glob("*.json")]
+    return json.loads(path.read_text("utf-8")), {d["id"]: d for d in docs}
+
+
+def save_recorded(folder: Path, index: dict, docs: dict[int, dict]) -> None:
+    def write(path: Path, obj: dict) -> None:
+        path.write_text(json.dumps(obj, separators=(",", ":")) + "\n", "utf-8", newline="\n")
+
+    (folder / "rounds").mkdir(parents=True, exist_ok=True)
+    for rid, doc in docs.items():
+        if not (folder / "rounds" / f"{rid}.json").exists():  # a revealed round never changes
+            write(folder / "rounds" / f"{rid}.json", doc)
+    write(folder / "index.json", {k: index[k] for k in ("updated_at", "rounds", "incentive")})
+
+
+def merge_index(old: dict | None, new: dict) -> dict:
+    """`new` plus what only `old` still has: rounds and incentive readings that left the window.
+    A stale copy of the index never turns a recorded revealed round back into a sealed one."""
+    if old is None:
+        return new
+    rounds = {r["id"]: r for r in old["rounds"]}
+    for r in new["rounds"]:
+        if rounds.get(r["id"], {}).get("status") != "revealed" or r["status"] == "revealed":
+            rounds[r["id"]] = r
+    incentive = {}
+    for kind in {**old["incentive"], **(new.get("incentive") or {})}:
+        points = {p["round_id"]: p for index in (old, new)
+                  for p in (index.get("incentive") or {}).get(kind, [])}
+        incentive[kind] = [points[r] for r in sorted(points)]
+    return {**new, "updated_at": max(old["updated_at"], new["updated_at"]), "incentive": incentive,
+            "rounds": [rounds[r] for r in sorted(rounds, reverse=True)]}
+
+
+def collect(fetch: Fetch, *, network: str, netuid: int, old: dict | None = None,
+            recorded: dict[int, dict] | None = None) -> tuple[dict, dict[int, dict]]:
+    """(index cut to this chain's rounds, revealed documents by round id), merged with what an
+    earlier run recorded."""
+    index = merge_index(old, fetch("index.json"))
+    recorded = recorded or {}
     entries, docs = [], {}
-    for entry in sorted(index["rounds"], key=lambda r: -r["id"]):
+    for entry in index["rounds"] if old else sorted(index["rounds"], key=lambda r: -r["id"]):
         if entry["status"] == "revealed":
-            doc = fetch(f"rounds/{entry['id']}.json")
+            doc = recorded.get(entry["id"]) or fetch(f"rounds/{entry['id']}.json")
             if (doc["network"], doc["netuid"]) != (network, netuid):
                 break  # round ids continue from an older chain: everything below is not ours
             docs[entry["id"]] = doc
@@ -148,6 +193,22 @@ def by_fault(docs: dict[int, dict]) -> dict[str, tuple[int, int]]:
         for e in doc["plan"]["endpoints"]:
             if e["role"] == "plant" and e["label"] not in doc.get("unavailable", []):
                 name = e["family"] if e["family"] in FAULTS else "withheld"
+                hit, n = out.get(name, (0, 0))
+                out[name] = (hit + flagged(doc, e["label"]), n + 1)
+    return out
+
+
+def by_declared(docs: dict[int, dict]) -> dict[str, tuple[int, int]]:
+    """{declared precision: (flagged, answered)} over the real providers. Not scored: nobody
+    knows the truth about them."""
+    out: dict[str, tuple[int, int]] = {}
+    for doc in docs.values():
+        for e in doc["plan"]["endpoints"]:
+            if (e["role"] == "target" and e["label"] not in doc.get("unavailable", [])
+                    and any(m["score"] > 0 for m in doc["miners"])):
+                quant = e.get("declared_quant", "unknown")
+                name = ("4-bit" if "fp4" in quant or "int4" in quant
+                        else "none" if quant == "unknown" else quant)
                 hit, n = out.get(name, (0, 0))
                 out[name] = (hit + flagged(doc, e["label"]), n + 1)
     return out
@@ -300,6 +361,14 @@ def findings(index: dict, docs: dict[int, dict], stats: list[KindStats],
                    + (f" against {by_kind['reference'].mean_score:.4f}." if "reference" in by_kind
                       else "."))
     last = docs[max(docs)]
+    if {"sybil", "reference"} <= by_kind.keys():
+        now = {k: sum(m.get("weight", 0) for m in last["miners"] if m["kind"] == k)
+               for k in ("sybil", "reference")}
+        mark = {k: group_score(last, k) for k in now}
+        if None not in mark.values():
+            out.append(f"- In round {last['id']}, the latest, the group scored {mark['sybil']:.4f} "
+                       f"against {mark['reference']:.4f}. After it, the group holds "
+                       f"{now['sybil']:.4f} of the weights and the reference {now['reference']:.4f}.")
     for s in stats:
         if s.kind in ("reference", "sybil"):
             continue
@@ -334,7 +403,7 @@ def render(index: dict, docs: dict[int, dict], verify: dict[int, str], notes: di
         "`python3 subnet/scripts/round_ledger.py` from the repo root."),
         "",
         (f"- Source: the public round documents at {SITE}/data/index.json and "
-        "`/data/rounds/<N>.json`."),
+        "`/data/rounds/<N>.json`. Copies are in `rounds/`: the site lists only the last 50."),
         (f"- Generated {_when(now):%Y-%m-%d %H:%M} UTC. The index was last updated "
         f"{_when(index['updated_at']):%Y-%m-%d %H:%M} UTC."),
         f"- Validator: `{last['validator_ss58']}`.",
@@ -368,6 +437,15 @@ def render(index: dict, docs: dict[int, dict], verify: dict[int, str], notes: di
         "|---|---|---|",
         *(f"| {FAULTS[k]} | {faults[k][0]} | {faults[k][1]} |" for k in FAULTS if k in faults),
         "",
+        "## Real providers, by declared precision",
+        "",
+        ("These endpoints are not scored: nobody knows for certain what they serve. A provider "
+        "drawn twice in one round counts twice."),
+        "",
+        "| Declares | Flagged | Answered |",
+        "|---|---|---|",
+        *(f"| {k} | {hit} | {n} |" for k, (hit, n) in sorted(by_declared(docs).items())),
+        "",
         "## Gaps",
         "",
         *([f"Rounds are meant to start every 6 h. Starts more than {GAP_H:.0f} h apart:", "", *found]
@@ -395,13 +473,18 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--network", default="test")
     p.add_argument("--netuid", type=int, default=803)
     p.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    p.add_argument("--offline", action="store_true", help="use the recorded documents only")
     args = p.parse_args(argv)
-    index, docs = collect(http_fetch(args.base_url, PAUSE_S), network=args.network,
-                          netuid=args.netuid)
+    old, recorded = load_recorded(args.out.parent)
+    if args.offline and old is None:
+        raise SystemExit(f"nothing recorded in {args.out.parent}")
+    fetch = http_fetch(args.base_url, PAUSE_S)
+    index, docs = collect((lambda _path: old) if args.offline else fetch, network=args.network,
+                          netuid=args.netuid, old=old, recorded=recorded)
+    save_recorded(args.out.parent, index, docs)
     text = render(index, docs, read_verify(args.out.parent / "verify"),
                   read_notes(args.out.parent / "zero-readings.json"),
                   now=datetime.now(UTC).isoformat())
-    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text, encoding="utf-8", newline="\n")
     print(f"wrote {args.out}: {len(docs)} rounds")
 

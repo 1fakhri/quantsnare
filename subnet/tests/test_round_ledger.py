@@ -149,7 +149,7 @@ def test_unprobed_rounds_are_left_out_of_the_mean():
     assert stats["reference"].mean_score == pytest.approx(0.8) and stats["reference"].rounds == 1
 
 
-def test_catches_per_fault_use_the_headline_rule_and_hide_the_withheld_name():
+def test_catches_per_fault_use_the_headline_rule_and_never_name_an_unknown_fault():
     low = {**GOOD, "ep-02": 0.3}
     d = doc(11, ref=0.8, syb=0.0)
     d["miners"][0]["verdicts"] = low
@@ -159,7 +159,26 @@ def test_catches_per_fault_use_the_headline_rule_and_hide_the_withheld_name():
     d["miners"][0]["score"] = 0.0  # nobody scored: no combined answer, nothing caught
     assert rl.by_fault({11: d}) == {"sampling": (0, 1)}
     text = render(index([11]), [doc(11)])
-    assert "secret_one" not in text and "Withheld fault" in text
+    assert "secret_one" not in text and "Another withheld fault" in text
+
+
+def test_real_providers_are_counted_by_declared_precision():
+    d = doc(11)
+    target = {"role": "target", "family": None}
+    d["plan"] = {"endpoints": [
+        {"label": "ep-01", "declared_quant": "nvfp4", **target},
+        {"label": "ep-03", "declared_quant": "fp4", **target},
+        {"label": "ep-04", "declared_quant": "fp8", **target},
+        {"label": "ep-02", "declared_quant": "fp8", "role": "control", "family": None}]}
+    assert rl.by_declared({11: d}) == {"4-bit": (1, 2), "fp8": (0, 1)}
+    d["unavailable"] = ["ep-03"]
+    assert rl.by_declared({11: d})["4-bit"] == (1, 1)
+
+
+def test_the_latest_round_of_the_sybil_group_is_stated():
+    text = render(index([11]), [doc(11, ref=0.7, syb=0.17)])
+    assert "the latest, the group scored 0.8500 against 0.7000" in text
+    assert "holds 0.5000 of the weights and the reference 0.1000" in text
 
 
 def test_gaps_are_listed():
@@ -180,6 +199,38 @@ def test_collect_stops_at_the_first_round_from_another_chain():
     idx, got = rl.collect(fetch, network="test", netuid=803)
     assert sorted(got) == [11, 12] and [r["id"] for r in idx["rounds"]] == [12, 11]
     assert asked == ["index.json", "rounds/12.json", "rounds/11.json", "rounds/10.json"]
+
+
+def test_rounds_that_left_the_index_are_kept(tmp_path):
+    first = {"index.json": index([12, 11], inc(reference={11: 0.5, 12: 0.4})),
+             "rounds/12.json": doc(12), "rounds/11.json": doc(11)}
+    idx, docs = rl.collect(first.__getitem__, network="test", netuid=803)
+    rl.save_recorded(tmp_path, idx, docs)
+    old, recorded = rl.load_recorded(tmp_path)
+    # round 11 has left the window, 13 is new, and 12 comes back sealed from a stale cache
+    later = {"index.json": index([13, 12], inc(reference={12: 0.45}), status={12: "sealed"}),
+             "rounds/13.json": doc(13)}
+    idx, docs = rl.collect(later.__getitem__, network="test", netuid=803, old=old,
+                           recorded=recorded)  # a KeyError here would be a needless download
+    assert sorted(docs) == [11, 12, 13]
+    assert [(r["id"], r["status"]) for r in idx["rounds"]] == [
+        (13, "revealed"), (12, "revealed"), (11, "revealed")]
+    assert rl.incentive_by_round(idx) == {11: {"reference": 0.5}, 12: {"reference": 0.45}}
+
+
+def test_offline_needs_a_record_and_then_no_network(tmp_path, monkeypatch):
+    def no_network(base, pause):
+        def fetch(path):
+            raise AssertionError(path)
+        return fetch
+
+    monkeypatch.setattr(rl, "http_fetch", no_network)
+    out = tmp_path / "ROUNDS.md"
+    with pytest.raises(SystemExit, match="nothing recorded"):
+        rl.main(["--offline", "--out", str(out)])
+    rl.save_recorded(tmp_path, index([11]), {11: doc(11)})
+    rl.main(["--offline", "--out", str(out)])
+    assert "| [11]" in out.read_text("utf-8")
 
 
 def test_verify_outputs_are_read_from_their_last_line(tmp_path):
