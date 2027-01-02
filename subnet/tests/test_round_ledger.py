@@ -135,6 +135,13 @@ def test_sybil_answers_are_compared_on_scored_endpoints_only():
     assert "not identical in round 11" in render(index([11]), [doc(11, syb_verdicts=other)])
 
 
+def test_an_attacker_that_scored_in_the_latest_round_is_reported_with_its_weight():
+    d = doc(12)
+    d["miners"][1].update(score=0.28, weight=0.05)
+    text = render(index([12, 11]), [doc(11), d])
+    assert "Always-clean scored above 0 in round 12 (1 of 2). It held 0.0500 of the weights" in text
+
+
 def test_unprobed_rounds_are_left_out_of_the_mean():
     d = doc(12)
     d["miners"][0].update(score=0.0, unprobed=True)
@@ -158,6 +165,8 @@ def test_catches_per_fault_use_the_headline_rule_and_hide_the_withheld_name():
 def test_gaps_are_listed():
     text = render(index([12, 11]), [doc(11), doc(12, started="2026-12-28T11:00:00Z")])
     assert "Round 11 to round 12: 16.0 h" in text
+    # generated at 08:00 on the 30th: an outage that is still going on is not hidden
+    assert "Round 12 to the time this file was generated: 45.0 h" in text
 
 
 def test_collect_stops_at_the_first_round_from_another_chain():

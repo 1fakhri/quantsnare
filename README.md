@@ -40,7 +40,7 @@ command that recomputes the latest round's plan hash, a signed API call and the 
 against the chain itself (Linux, macOS or WSL, with [uv](https://docs.astral.sh/uv/) and git; no account, no keys):
 
 ```sh
-N=13   # a recent round number from the site
+N=21   # a recent round number from the site
 QS_NETWORK='test' uvx --from "git+https://github.com/1fakhri/quantsnare#subdirectory=subnet" \
   quantsnare verify --round "$N" --validator 5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG
 ```
@@ -59,10 +59,10 @@ local chain and can't be checked against a public chain.
   (`172.29.16.10:8091-8099`) that only that host's validator can reach. They are the demo cast (reference
   detector, always-clean, copier, lookup, 5 Sybils), not independent operators. An external miner serves its own
   public axon.
-- Testnet rounds 11-18 (Dec 27-30, 2026) caught 60 of 75 planted faults with **0 false accusations** on 40
-  controls, at about $0.034 of inference per round. None of the 8 plants of the withheld fault was caught.
-  `verify` prints `MATCH` for all eight. The generated [round ledger](evidence/testnet-803/ROUNDS.md) has every
-  round, the gaps, and what each attacker earned.
+- Testnet rounds 11-21 (since Dec 27, 2026) caught 83 of 105 planted faults with **0 false accusations** on 55
+  controls, at about $0.032 of inference per round. None of the 14 plants of the withheld fault was caught.
+  `verify` prints `MATCH` for all 11. The generated [round ledger](evidence/testnet-803/ROUNDS.md) has every round,
+  the times the validator was offline, and what each attacker earned.
 - Before testnet, rounds 1-10 (Dec 11-25, 2026) ran on a local subtensor chain (`subtensor-localnet`, netuid 2):
   the nine rounds with valid verdicts caught 30-100% of planted faults with **0% false accusations** on controls;
   round 9 had no valid verdicts. Round ids continue across the move.
@@ -82,13 +82,14 @@ local chain and can't be checked against a public chain.
 ## Verify a round yourself
 
 ```sh
-N=13   # a recent round number from the site
+N=21   # a recent round number from the site
 docker compose run --rm --no-deps -e QS_NETWORK=test dev uv run quantsnare verify --round "$N" \
   --validator 5E2Z7ua4WdUxqoQ3V78KqiFr4v5zQ61Py6s11K8RjCEWRbRG
 ```
 
-`verify` reads the published round, recomputes the plan hash, checks it against the commitment, and re-scores the
-miners. It prints `MATCH` or the first mismatch.
+`verify` reads the published round, recomputes the plan's hash and compares it with the commitment on chain. It
+prints `MATCH`, or `MISMATCH` if the plan was changed after it was committed. It does not check the scores: those
+follow from the published plan and answers by the rule in `subnet/quantsnare/scoring.py`.
 
 The commitment is read from testnet's public node, so anyone can run this (rounds 1-10 were on the local chain;
 their commitments are only on the operator's node). Verify a recent round: a public node can prune old state, and
@@ -176,8 +177,10 @@ curl -i -X POST http://<your ip>:8091/probes
 
 **What to expect**
 
-- **Rounds are meant to start every 6 hours**, when our validator is up. It runs on a PC and has been offline for
-  up to a day; the [gaps are listed](evidence/testnet-803/ROUNDS.md#gaps).
+- **Rounds are meant to start every 6 hours, but only while our validator is on.** It runs on a PC that is often
+  switched off, once for about two days, so you can wait that long for a round. The
+  [gaps are listed](evidence/testnet-803/ROUNDS.md#gaps). After about 16.7 hours without the validator, every
+  miner's incentive drops to 0 until it is back.
 - **You are being probed** when the miner logs `round N: probe suite sent (8 probes)`, and a few minutes later
   `round N: sealed verdicts sent (… endpoints)`.
 - **Your first round will probably show only the first line.** The validator pays to probe at most 3 different probe

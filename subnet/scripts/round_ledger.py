@@ -231,13 +231,16 @@ def totals(docs: dict[int, dict], verify: dict[int, str]) -> list[str]:
     ]
 
 
-def gaps(docs: dict[int, dict]) -> list[str]:
+def gaps(docs: dict[int, dict], now: str) -> list[str]:
     ids = sorted(docs)
     out = []
     for a, b in itertools.pairwise(ids):
         hours = (_when(docs[b]["started_at"]) - _when(docs[a]["started_at"])).total_seconds() / 3600
         if hours > GAP_H:
             out.append(f"- Round {a} to round {b}: {hours:.1f} h")
+    hours = (_when(now) - _when(docs[ids[-1]]["started_at"])).total_seconds() / 3600
+    if hours > GAP_H:
+        out.append(f"- Round {ids[-1]} to the time this file was generated: {hours:.1f} h")
     return out
 
 
@@ -310,6 +313,8 @@ def findings(index: dict, docs: dict[int, dict], stats: list[KindStats],
             if weight > 0 and last["id"] not in s.scored_above_zero:
                 text += (f". It still held {weight:.4f} of the weights after round {last['id']}, "
                          "because weights follow a moving average (30% this round, 70% before)")
+            elif weight > 0:
+                text += f". It held {weight:.4f} of the weights after round {last['id']}"
             out.append(text + ".")
     return out
 
@@ -320,7 +325,7 @@ def render(index: dict, docs: dict[int, dict], verify: dict[int, str], notes: di
         raise SystemExit("no revealed round on this network: nothing to write")
     last = docs[max(docs)]
     stats = attack_stats([docs[r] for r in sorted(docs)], index)
-    found, faults = gaps(docs), by_fault(docs)
+    found, faults = gaps(docs, now), by_fault(docs)
     live, _zero = readings(index, docs)
     lines = [
         f"# Testnet round ledger, netuid {last['netuid']}",
@@ -354,7 +359,8 @@ def render(index: dict, docs: dict[int, dict], verify: dict[int, str], notes: di
         "up over all hotkeys of a kind. The documents hold no time for the reading itself, so "
         "**incentive read** shows when that next round started, shortly after the reading. The "
         "newest round is \"not read\" until the next one starts."),
-        "- **`verify`** is the last line of the saved output in `verify/round-<N>.txt`.",
+        ("- **`verify`** is the last line of the saved output in `verify/round-<N>.txt`. It compares "
+        "the published plan's hash with the one committed on chain. It does not check the scores."),
         "",
         "## Plants caught by fault",
         "",
@@ -365,7 +371,7 @@ def render(index: dict, docs: dict[int, dict], verify: dict[int, str], notes: di
         "## Gaps",
         "",
         *([f"Rounds are meant to start every 6 h. Starts more than {GAP_H:.0f} h apart:", "", *found]
-          if found else [f"No two rounds in the table started more than {GAP_H:.0f} h apart."]),
+          if found else [f"No gap between round starts was longer than {GAP_H:.0f} h."]),
         "",
         "## What each attack earned",
         "",
