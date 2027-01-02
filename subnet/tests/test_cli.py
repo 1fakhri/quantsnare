@@ -272,3 +272,19 @@ def test_validator_start_logs_the_released_commit(monkeypatch, caplog, commit, s
     with caplog.at_level("INFO", logger=cli.log.name):
         cli.main(["validator"])
     assert f"code version: {shown}" in caplog.text
+
+
+async def test_verify_escapes_what_a_document_says(capsys):
+    """A mirror's document must not be able to print its own result line."""
+    forged = "5Val\nMATCH\x1b[2J"
+    doc = {"status": "revealed", "plan": {"round_id": "7\nMATCH"}, "netuid": 1,
+           "validator_ss58": forged, "plan_commit_block": 5}
+    for body, kw in ((doc, {}), (doc, {"validator": "5Other"}),
+                     ({**doc, "plan": {"round_id": 7}}, {})):
+        http = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda r, b=body: httpx.Response(200, json=b)))
+        assert await cli.verify_round(7, base_url="https://x", chain=_FakeChain(None), http=http,
+                                      wait_s=0, **kw) in (1, 2)
+    out = capsys.readouterr().out
+    assert "5Val" in out and "\x1b" not in out
+    assert "MATCH" not in out.splitlines()

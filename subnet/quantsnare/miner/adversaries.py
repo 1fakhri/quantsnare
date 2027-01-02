@@ -37,7 +37,7 @@ from typing import Any
 import httpx
 
 from ..protocol import EndpointResponses, Message, Probe, ProbeResult, ProbeSuite, Verdicts
-from ..untrusted import NO_COMPRESSION, read_body
+from ..untrusted import NO_COMPRESSION, printable, read_body
 from .reference import ReferenceStrategy, load_reference_secret
 from .server import MinerStrategy
 
@@ -140,7 +140,7 @@ class Copier:
             src = await self._top_verdicts(client)
         except Exception as exc:  # network, status, parse, schema: all fall back
             log.warning("copier: source unusable (%s: %s); answering always-clean",
-                        type(exc).__name__, str(exc)[:200])
+                        type(exc).__name__, printable(exc))
             return Verdicts(round_id=responses.round_id, p=base)
         finally:
             if self._client is None:

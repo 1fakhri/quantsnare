@@ -73,6 +73,24 @@ def sign_request(
     )
 
 
+def check_headers(headers: Mapping[str, str], self_ss58: str) -> str:
+    """The cheap part of verify_request, for use before the body is read: version, receiver and
+    freshness. Returns the claimed sender. Nothing here is proven yet: anyone can write headers
+    that pass, so verify_request must still follow."""
+    sender = headers.get(_sdk.HEADER_HOTKEY)
+    if headers.get(_sdk.HEADER_VERSION) != _sdk.VERSION or not sender:
+        raise MalformedAuth("MalformedAuth")
+    if headers.get(_sdk.HEADER_RECEIVER) != self_ss58:
+        raise WrongReceiver("WrongReceiver")
+    try:
+        age = (time.time_ns() - int(headers.get(_sdk.HEADER_NONCE, ""))) / 1e9
+    except (ValueError, OverflowError):
+        raise MalformedAuth("MalformedAuth") from None
+    if not -ALLOWED_SKEW_S <= age <= MAX_AGE_S:
+        raise StaleRequest("StaleRequest")
+    return sender
+
+
 def verify_request(
     headers: Mapping[str, str],
     body: bytes,

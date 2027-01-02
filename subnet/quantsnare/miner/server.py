@@ -1,17 +1,23 @@
-"""Miner HTTP app: POST /probes and POST /responses behind btauth/1, a 2 MiB body cap and a
-validator-permit check. Order per request: cap -> raw body -> auth -> permit -> parse -> handler."""
+"""Miner HTTP app: POST /probes and POST /responses behind btauth/1, a body cap per path and a
+validator-permit check. Order per request: path and declared size -> auth headers and permit (cheap,
+unproven) -> raw body, capped and timed -> signature -> permit -> parse -> handler. So a stranger's
+body is never buffered, and a caller that copies a validator's headers holds at most one capped body
+for BODY_TIMEOUT_S."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Protocol
 
+import uvicorn
 from bittensor import timelock
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictInt, ValidationError
+from starlette.datastructures import Headers
 
 from .. import auth
 from ..protocol import EndpointResponses, ProbeSuite, Verdicts, encode_verdicts
@@ -19,7 +25,12 @@ from ..sealing import seal
 
 log = logging.getLogger("quantsnare.miner")
 
-MAX_BODY_BYTES = 2 * 1024 * 1024  # a full reference suite at 20 endpoints is ~0.35-1 MB
+# What each request needs. /probes is two integers. /responses is at most 20 endpoints x 8 probes x
+# 64 tokens; real rounds measure up to 109 bytes a token, so 1.1 MB (the reference sends ~0.45 MB).
+BODY_CAPS = {"/probes": 4096, "/responses": 1536 * 1024}
+BODY_TIMEOUT_S = 10.0  # to receive a whole body; the validator gives up on a request after 10 s too
+# Open connections per miner. Past it uvicorn answers 503. Validators are at most a few dozen.
+MAX_CONNECTIONS = 256
 
 
 class MinerStrategy(Protocol):
@@ -35,16 +46,25 @@ class ProbesRequest(BaseModel):
 
 
 class BodyCapMiddleware:
-    """Pure ASGI. Counts streamed bytes and answers 413 the moment the cap is passed, so the
-    app (and any parser) never sees an oversize body. Works with or without Content-Length."""
+    """Pure ASGI. Only POSTs to the paths in `caps` get a body buffer, and only after `gate` (which
+    raises AuthError) has seen the headers. Counts streamed bytes and answers 413 the moment the cap
+    is passed, so the app (and any parser) never sees an oversize body. Works with or without
+    Content-Length. A body that takes longer than BODY_TIMEOUT_S gets 408."""
 
-    def __init__(self, app, max_bytes: int = MAX_BODY_BYTES):
+    def __init__(self, app, caps: Mapping[str, int] = BODY_CAPS,
+                 gate: Callable[[Headers], Awaitable[None]] | None = None):
         self.app = app
-        self.max_bytes = max_bytes
+        self.caps = caps
+        self.gate = gate
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        max_bytes = self.caps.get(scope["path"])
+        if max_bytes is None:
+            return await self._reject(send, 404, "not found")
+        if scope.get("method", "POST") != "POST":
+            return await self._reject(send, 405, "method not allowed")
         for name, value in scope.get("headers", []):
             if name == b"content-length":
                 try:
@@ -53,21 +73,30 @@ class BodyCapMiddleware:
                     return await self._reject(send, 400, "bad request")
                 if declared < 0:
                     return await self._reject(send, 400, "bad request")
-                if declared > self.max_bytes:
+                if declared > max_bytes:
                     return await self._reject(send, 413, "payload too large")
+        if self.gate is not None:
+            try:
+                await self.gate(Headers(scope=scope))
+            except auth.AuthError as exc:
+                return await self._reject(send, exc.status, _auth_text(exc))
         chunks: list[bytes] = []
         total = 0
-        while True:
-            msg = await receive()
-            if msg["type"] == "http.disconnect":
-                return
-            chunk = msg.get("body", b"")
-            total += len(chunk)
-            if total > self.max_bytes:
-                return await self._reject(send, 413, "payload too large")
-            chunks.append(chunk)
-            if not msg.get("more_body", False):
-                break
+        try:
+            async with asyncio.timeout(BODY_TIMEOUT_S):
+                while True:
+                    msg = await receive()
+                    if msg["type"] == "http.disconnect":
+                        return
+                    chunk = msg.get("body", b"")
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return await self._reject(send, 413, "payload too large")
+                    chunks.append(chunk)
+                    if not msg.get("more_body", False):
+                        break
+        except TimeoutError:
+            return await self._reject(send, 408, "request timeout")
         replayed = False
 
         async def replay():
@@ -94,6 +123,10 @@ class BodyCapMiddleware:
             }
         )
         await send({"type": "http.response.body", "body": body})
+
+
+def _auth_text(exc: auth.AuthError) -> str:
+    return "unauthorized" if exc.status == 401 else "forbidden"
 
 
 class PermitCheck(Protocol):
@@ -197,7 +230,14 @@ def make_miner_app(
 ) -> FastAPI:
     store = auth.PermitGatedNonceStore(nonce_store, permit.allowed)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(BodyCapMiddleware, max_bytes=MAX_BODY_BYTES)
+
+    async def gate(headers: Headers) -> None:
+        sender = auth.check_headers(headers, self_ss58)
+        await permit.refresh()
+        if not permit.allowed(sender):
+            raise auth.NotPermitted("NotPermitted")
+
+    app.add_middleware(BodyCapMiddleware, gate=gate)
 
     async def authenticate(request: Request, body: bytes) -> None:
         raw = request.scope.get("raw_path")
@@ -213,7 +253,7 @@ def make_miner_app(
 
     @app.exception_handler(auth.AuthError)
     async def _auth_error(_request: Request, exc: auth.AuthError):
-        return _err(exc.status, "unauthorized" if exc.status == 401 else "forbidden")
+        return _err(exc.status, _auth_text(exc))
 
     @app.post("/probes")
     async def probes(request: Request):
@@ -251,3 +291,10 @@ def make_miner_app(
         return {"sealed": sealed}
 
     return app
+
+
+def server_config(app, port: int) -> uvicorn.Config:
+    """uvicorn for one miner. It has no timeout for request headers, so someone who holds
+    MAX_CONNECTIONS connections open can still keep others out; only a proxy or firewall stops that."""
+    return uvicorn.Config(app, host="0.0.0.0", port=port, log_level="warning",
+                          limit_concurrency=MAX_CONNECTIONS)

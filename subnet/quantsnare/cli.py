@@ -34,7 +34,7 @@ import httpx
 from .axon_policy import AxonPolicy
 from .config import SITE_DATA_URL, WALLETS_DIR, Settings, is_local_chain_endpoint, load_settings
 from .store import MAX_ROUNDS
-from .untrusted import NO_COMPRESSION, BodyRefused, read_body
+from .untrusted import NO_COMPRESSION, BodyRefused, printable, read_body
 
 log = logging.getLogger("quantsnare.cli")
 
@@ -111,7 +111,7 @@ async def _not_servable(http: httpx.AsyncClient, base: str,
                 "in a few minutes"), True
     if status == "sealed":
         return None
-    return (f"was not revealed (status {status or 'not listed'})", False)
+    return (f"was not revealed (status {printable(status or 'not listed')})", False)
 
 
 async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.AsyncClient,
@@ -151,7 +151,7 @@ async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.Async
                     print(f"round {round_id} {reason}: there is nothing to verify")
                 return 2
         if loop.time() >= end:
-            what = f"status {doc.get('status')!r}" if isinstance(doc, dict) else note
+            what = f"status {printable(repr(doc.get('status')))}" if isinstance(doc, dict) else note
             print(f"round {round_id}: not revealed yet ({what}) at {url}")
             return 2
         await asyncio.sleep(min(poll_s, max(0.0, end - loop.time())))
@@ -160,19 +160,20 @@ async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.Async
         plan, netuid, doc_validator, block = _revealed_fields(doc)
         canon = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
     except (ValueError, TypeError) as exc:
-        print(f"round {round_id}: malformed round document at {url} ({exc})")
+        print(f"round {round_id}: malformed round document at {url} ({printable(exc)})")
         return 2
     recomputed = hashlib.sha256(canon).hexdigest()
     print(f"round      {round_id}")
-    print(f"validator  {doc_validator} (netuid {netuid}), plan committed at block {block}")
+    shown = printable(doc_validator)  # from the document: must not be able to forge a result line
+    print(f"validator  {shown} (netuid {netuid}), plan committed at block {block}")
     if validator is not None and validator != doc_validator:
         print(f"expected validator {validator}, but the document is signed off by "
-              f"{doc_validator}")
+              f"{shown}")
         print("MISMATCH")
         return 1
     print(f"plan sha256 (recomputed) {recomputed}")
     if plan.get("round_id") != round_id:
-        print(f"the stored plan is for round {plan.get('round_id')!r}")
+        print(f"the stored plan is for round {printable(repr(plan.get('round_id')))}")
         print("MISMATCH")
         return 1
 
@@ -292,7 +293,7 @@ async def serve_miners(settings: Settings, specs: list[MinerSpec], *, ip: str | 
 
     from .auth import SqliteNonceStore
     from .chain import Chain
-    from .miner.server import MetagraphPermitCheck, make_miner_app
+    from .miner.server import MetagraphPermitCheck, make_miner_app, server_config
 
     if not specs:
         raise SystemExit("no miners to serve")
@@ -308,8 +309,7 @@ async def serve_miners(settings: Settings, specs: list[MinerSpec], *, ip: str | 
         state_dir.mkdir(parents=True, exist_ok=True)
         app = make_miner_app(build_strategy(s.kind, settings), ss58, permit,
                              SqliteNonceStore(str(state_dir / "nonces.sqlite")))
-        servers.append(uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=s.port,
-                                                     log_level="warning")))
+        servers.append(uvicorn.Server(server_config(app, s.port)))
         log.info("miner %s (%s) %s on %s:%d", s.hotkey, s.kind, ss58, ip, s.port)
 
     async def announce():

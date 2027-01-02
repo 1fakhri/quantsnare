@@ -9,6 +9,7 @@ from pathlib import Path
 
 import bittensor as bt
 import pytest
+import uvicorn
 from bittensor import timelock
 from fastapi.testclient import TestClient
 
@@ -189,26 +190,31 @@ def _no_parser(monkeypatch):
     monkeypatch.setattr(json, "loads", boom)
 
 
-def test_cap_is_2_mib():
-    assert srv.MAX_BODY_BYTES == 2 * 1024 * 1024
+def test_caps_follow_the_protocol():
+    """/probes carries two integers; /responses at most 20 endpoints x 8 probes x 64 tokens, which
+    measures about 109 bytes a token on real rounds."""
+    assert srv.BODY_CAPS["/probes"] == 4096
+    assert 109 * 20 * 8 * 64 * 1.25 < srv.BODY_CAPS["/responses"] < 2 * 1024 * 1024
 
 
 def test_rejects_oversize_body_content_length(env, monkeypatch):
     _no_parser(monkeypatch)
-    big = b"x" * (srv.MAX_BODY_BYTES + 1024)
-    assert env.post("/probes", big, sign=False).status_code == 413
-    assert env.post("/responses", big).status_code == 413
+    for path, cap in srv.BODY_CAPS.items():
+        assert env.post(path, b"x" * (cap + 1), sign=False).status_code == 413
+        assert env.post(path, b"x" * (cap + 1)).status_code == 413
 
 
 def test_rejects_oversize_body_chunked(env, monkeypatch):
     _no_parser(monkeypatch)
 
-    def gen():
-        for _ in range(srv.MAX_BODY_BYTES // 1024 + 10):
+    def gen(n):
+        for _ in range(n // 1024 + 10):
             yield b"x" * 1024
 
-    r = env.client.post("/probes", content=gen())
-    assert r.status_code == 413
+    for path, cap in srv.BODY_CAPS.items():
+        headers = auth.sign_request(env.validator, "POST", path, b"", env.miner_ss58)
+        r = env.client.post(path, content=gen(cap), headers=headers)
+        assert r.status_code == 413
 
 
 def test_chunked_under_cap_still_works(env):
@@ -240,11 +246,78 @@ async def test_middleware_stops_reading_at_cap():
     async def send(msg):
         sent.append(msg)
 
-    mw = srv.BodyCapMiddleware(app, max_bytes=srv.MAX_BODY_BYTES)
-    await mw({"type": "http", "headers": []}, receive, send)
+    mw = srv.BodyCapMiddleware(app, caps={"/x": 2 * 1024 * 1024})
+    await mw({"type": "http", "path": "/x", "headers": []}, receive, send)
     assert sent[0]["status"] == 413
     assert not inner_called
     assert reads == 21  # 2 MiB crossed on the 21st 100 KB chunk; nothing more was read
+
+
+@pytest.mark.parametrize("spoil, status", [
+    ({}, None),
+    ({"X-Bittensor-Version": None}, 401),
+    ({"X-Bittensor-Version": "2"}, 401),
+    ({"X-Bittensor-Hotkey": None}, 401),
+    ({"X-Bittensor-Receiver": None}, 401),
+    ({"X-Bittensor-Receiver": "5Other"}, 401),
+    ({"X-Bittensor-Nonce": None}, 401),
+    ({"X-Bittensor-Nonce": "x"}, 401),
+    ({"X-Bittensor-Nonce": "1"}, 401),
+    ({"X-Bittensor-Nonce": str(time.time_ns() + 3600 * 10**9)}, 401),
+    ({"X-Bittensor-Hotkey": "5Stranger"}, 403),
+])
+async def test_bad_headers_are_refused_before_the_body_is_read(env, spoil, status):
+    headers = auth.sign_request(env.validator, "POST", "/responses", b"", env.miner_ss58) | spoil
+    reads, sent = [], []
+
+    async def receive():
+        reads.append(1)
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(msg):
+        sent.append(msg)
+
+    await env.app({"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                   "method": "POST", "path": "/responses", "raw_path": b"/responses",
+                   "query_string": b"", "root_path": "", "scheme": "http",
+                   "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 2),
+                   "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()
+                               if v is not None]}, receive, send)
+    if status is None:  # good headers: the body is read and then judged
+        assert reads and sent[0]["status"] == 422
+    else:
+        assert not reads and sent[0]["status"] == status
+
+
+def test_unknown_paths_get_no_body_buffer(env):
+    assert env.client.post("/other", content=b"x" * 100).status_code == 404
+    assert env.client.get("/docs").status_code == 404
+
+
+async def test_real_server_cuts_a_slow_body_and_limits_connections(env, monkeypatch):
+    """A caller with good headers that never finishes its body, against the real uvicorn."""
+    monkeypatch.setattr(srv, "BODY_TIMEOUT_S", 0.3)
+    config = srv.server_config(env.app, 0)
+    config.host = "127.0.0.1"
+    assert 0 < config.limit_concurrency <= 256
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    try:
+        while not server.started:
+            await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        headers = auth.sign_request(env.validator, "POST", "/responses", b"x" * 1000,
+                                    env.miner_ss58)
+        head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"POST /responses HTTP/1.1\r\nhost: x\r\ncontent-length: 1000\r\n{head}"
+                     "\r\nabc".encode())
+        reply = await asyncio.wait_for(reader.read(), 5)  # answered, then closed by the server
+        assert reply.startswith(b"HTTP/1.1 408 ")
+        writer.close()
+    finally:
+        server.should_exit = True
+        await task
 
 
 def test_realistic_reference_responses_body_is_accepted(env):
@@ -252,7 +325,7 @@ def test_realistic_reference_responses_body_is_accepted(env):
     raw = json.loads(gzip.decompress(CALIBRATION.read_bytes()))
     body = EndpointResponses(round_id=7, reveal_round=timelock.current_round() + 20,
                              results=raw["responses"]["results"]).model_dump_json().encode()
-    assert 256 * 1024 < len(body) < srv.MAX_BODY_BYTES
+    assert 256 * 1024 < len(body) < srv.BODY_CAPS["/responses"]
     r = env.post("/responses", body)
     assert r.status_code == 200, r.text
     assert r.json()["sealed"]
