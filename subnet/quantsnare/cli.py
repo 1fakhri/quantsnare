@@ -11,6 +11,10 @@
                                          with the validator's on-chain commitment; the round
                                          document is read through the site proxy
                                          (https://quantsnare.vercel.app/data) by default
+  quantsnare rescore --from N [--to M] [--base-url URL]
+                                         recompute every score, headline, moving average and
+                                         weight of revealed rounds N to M from their public
+                                         documents; needs no chain access
   quantsnare blob-selftest               one PUT, public GET and delete of _selftest/<random>.json
                                          (manual only; charged to the 30-day write budget)
 """
@@ -33,6 +37,7 @@ import httpx
 
 from .axon_policy import AxonPolicy
 from .config import SITE_DATA_URL, WALLETS_DIR, Settings, is_local_chain_endpoint, load_settings
+from .rescore import Malformed, check_round
 from .store import MAX_ROUNDS
 from .untrusted import NO_COMPRESSION, BodyRefused, miner_client, printable, read_body
 
@@ -201,6 +206,68 @@ async def verify_round(round_id: int, *, base_url: str, chain, http: httpx.Async
     ok = at_block == recomputed
     print("MATCH" if ok else "MISMATCH")
     return 0 if ok else 1
+
+
+# ---- rescore ----------------------------------------------------------------------------
+
+async def rescore_rounds(first: int, last: int, *, base_url: str, http: httpx.AsyncClient,
+                         pause_s: float = 0.0) -> int:
+    """Re-score revealed rounds first..last, one line each. 0: all match, 1: something differs, 2: none
+    differs, but a round could not be read or none was revealed.
+
+    The moving average needs the revealed round before, so the one before `first` is read too. A failed
+    round scores nobody and leaves the average alone. After a round that can't be read, the next one's
+    average is not checked."""
+    base = base_url.rstrip("/")
+    prev: dict | None = None
+    checked = differing = unread = 0
+    for n in range(max(1, first - 1), last + 1):
+        status, doc, note = await _fetch_json(http, f"{base}/rounds/{n}.json")
+        await asyncio.sleep(pause_s)
+        state = doc.get("status") if isinstance(doc, dict) else None
+        if state == "revealed" and doc.get("id") != n:
+            state, note = None, "the document is for another round"
+        if state != "revealed":
+            # the site answers 404 for a failed round too, and only its index tells them apart
+            why = await _not_servable(http, base, n) if status == 404 else None
+            failed = state in ("failed", "paused_credit") or (why is not None and not why[1])
+            if not failed:
+                prev = None
+            if n >= first:
+                unread += not failed
+                print(f"round {n}: " + ("failed, nobody was scored" if failed
+                                        else f"not checked ({printable(note or repr(state))})"))
+            continue
+        if n >= first:
+            try:
+                if prev is not None and (prev.get("network"), prev.get("netuid")) != (
+                        doc.get("network"), doc.get("netuid")):
+                    prev = None  # the subnet moved to another chain: averages start again
+                bad, averaged = check_round(doc, prev)
+            except Malformed as exc:
+                unread += 1
+                print(f"round {n}: malformed document ({exc})")
+                prev = None
+                continue
+            checked += 1
+            differing += bool(bad)
+            what = "scores, headline" + (", moving averages, weights" if averaged
+                                         else " (no round before it to check moving averages)")
+            print(f"round {n}: " + ("MISMATCH" if bad else f"MATCH  {what}"))
+            for line in bad[:20]:
+                print(f"  {line}")
+        prev = doc
+    print(f"{checked - differing} of {checked} rounds match"
+          + (f", {unread} could not be checked" if unread else ""))
+    return 1 if differing else 2 if unread or not checked else 0
+
+
+async def run_rescore(first: int, last: int | None, base_url: str | None = None) -> int:
+    base = (base_url or Settings().verify_base_url or SITE_DATA_URL).strip()
+    async with httpx.AsyncClient() as http:
+        # the site allows 120 reads a minute per IP
+        return await rescore_rounds(first, first if last is None else last, base_url=base, http=http,
+                                    pause_s=0.5)
 
 
 # ---- miners -----------------------------------------------------------------------------
@@ -441,6 +508,10 @@ def main(argv: list[str] | None = None) -> None:
     pf.add_argument("--base-url", metavar="URL",
                     help=f"where to read rounds/<id>.json (default QS_VERIFY_BASE_URL, else "
                          f"{SITE_DATA_URL})")
+    ps = sub.add_parser("rescore", help="recompute the scores of revealed rounds")
+    ps.add_argument("--from", type=int, required=True, dest="first", metavar="N")
+    ps.add_argument("--to", type=int, dest="last", metavar="M", help="last round (default: only N)")
+    ps.add_argument("--base-url", metavar="URL", help="as for verify")
     sub.add_parser("blob-selftest", help="manual Blob API check (PUT, GET, delete)")
     args = p.parse_args(argv)
     if args.cmd in ("validator", "miner", "miners"):
@@ -462,6 +533,10 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(asyncio.run(run_blob_selftest()))
     elif args.cmd == "verify":
         sys.exit(asyncio.run(run_verify(args.round_id, args.validator, args.base_url)))
+    elif args.cmd == "rescore":
+        if args.first < 1 or (args.last is not None and args.last < args.first):
+            raise SystemExit("--from must be at least 1, and --to no smaller than --from")
+        sys.exit(asyncio.run(run_rescore(args.first, args.last, args.base_url)))
 
 
 if __name__ == "__main__":

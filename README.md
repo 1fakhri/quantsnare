@@ -93,8 +93,9 @@ docker compose run --rm --no-deps -e QS_NETWORK=test dev uv run quantsnare verif
 ```
 
 `verify` reads the published round, recomputes the plan's hash and compares it with the commitment on chain. It
-prints `MATCH`, or `MISMATCH` if the plan was changed after it was committed. It does not check the scores: those
-follow from the published plan and answers by the rule in `subnet/quantsnare/scoring.py`.
+prints `MATCH`, or `MISMATCH` if the plan was changed after it was committed. To check the scores, run
+`quantsnare rescore --from 11 --to "$N"` the same way: it recomputes them from the published plans and answers by the
+rule in `subnet/quantsnare/scoring.py`, with the moving averages and weights that follow.
 
 The commitment is read from testnet's public node, so anyone can run this (rounds 1-10 were on the local chain;
 their commitments are only on the operator's node). Verify a recent round: a public node can prune old state, and

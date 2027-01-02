@@ -64,6 +64,15 @@ QS_NETWORK=test uvx --from "git+https://github.com/1fakhri/quantsnare#subdirecto
 
 If round 21 has left the site's window of 50 rounds, use a recent number from the scoreboard.
 
+To recompute every miner's score, the headline, the moving averages and the weights of all testnet rounds from their
+public documents (about 30 s, no chain access), run the same `uvx` command with `rescore` instead:
+
+```sh
+uvx --from "git+https://github.com/1fakhri/quantsnare#subdirectory=subnet" quantsnare rescore --from 11 --to 22
+```
+
+It prints one line per round and ends with `12 of 12 rounds match`.
+
 ## Claims and evidence
 
 Code paths are under `subnet/quantsnare/`, tests under `subnet/tests/`.
@@ -132,9 +141,9 @@ To run the Python tests, with Docker: `docker compose run --rm --no-deps dev uv 
 - **An openly 4-bit provider isn't flagged every time.** `darkbloom/fp4` was a target in 5 rounds and was flagged in 3
   (0.56, 0.70, 0.46, 0.65, 0.64, with 0.6 as the bar).
 - **A flag says "degraded", not what is being served.** It doesn't name the model or the precision.
-- **`verify` checks the plan, not the scores.** It compares the published plan's hash with the one on chain. We
-  recomputed every score of rounds 11-21 from the public documents with `scoring.py` and they matched, but there is no
-  command for it yet. That the published answers are the ones miners sealed rests on the validator.
+- **`verify` and `rescore` can't show that the published answers are the ones miners sealed.** `verify` compares the
+  published plan with the hash on chain, and `rescore` recomputes the scores from the published answers. That those are
+  the sealed answers rests on the validator, which publishes only their hashes before the reveal.
 - **Our miners' incentive isn't paid out.** Their alpha balance on chain is 0. They belong to the subnet owner's
   coldkey, and the [chain's code](https://github.com/opentensor/subtensor/blob/main/pallets/subtensor/src/coinbase/run_coinbase.rs)
   recycles or burns incentive for the owner's own hotkeys. The incentive figures are shares, not earnings.
