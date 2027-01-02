@@ -3,6 +3,7 @@
  * verification snippets. The TS snippet is executed as-is in lib/judgeDocs.test.ts against the list
  * the Python SDK signed; API_ERRORS is checked against the route's codes.
  */
+import { REPO_URL } from "./repo";
 import { isSs58, shQuote } from "./shell";
 import {
   ALLOWED_SKEW_S,
@@ -80,6 +81,54 @@ export function callApiCommand(validatorSs58: string): string | null {
   if (!isSs58(validatorSs58)) return null;
   return `curl -fsSO ${SITE_URL}/call_api.py\nuv run call_api.py --receiver ${shQuote(validatorSs58)}`;
 }
+
+/**
+ * Step 5: the README's "Run a miner" commands, line for line (lib/shellCommands.test.ts compares
+ * them). Only the README's trailing comments are left out: zsh, the macOS default, doesn't take
+ * them in pasted lines.
+ */
+const CLONE = `git clone ${REPO_URL} && cd quantsnare/subnet`;
+export const TESTNET_MINER = {
+  install: [CLONE, "uv sync", "uv run btcli wallet create -w me -H miner"].join("\n"),
+  register: "uv run btcli -n test subnets register --netuid 803 -w me -H miner",
+  start: [
+    "export QS_NETWORK=test QS_NETUID=803 QS_WALLET_NAME=me QS_HOTKEY=miner",
+    "export QS_PUBLIC_IP=203.0.113.7",
+    "export QS_PORT=8091",
+    "uv run quantsnare miner --kind reference",
+  ].join("\n"),
+};
+export const LOCAL_MINER_COMMAND = [
+  CLONE,
+  "docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9",
+  "docker compose run --rm -e QS_WALLET_NAME=qs-miners dev uv run quantsnare miner --kind reference --hotkey miner-1",
+].join("\n");
+
+/**
+ * What the network flagged in testnet rounds 11-21: JUDGE.md's table, counted from the public round
+ * documents (evidence/testnet-803/ROUNDS.md). Fixed figures: they don't follow new rounds.
+ */
+export const DETECTION_ROUNDS = "11–21";
+export const DETECTION_ROWS: { what: string; note: string; flagged: string }[] = [
+  {
+    what: "Planted: a fault on every call",
+    note: "Cut context, a hidden system prompt, changed sampling or a sibling model.",
+    flagged: "73 of 76",
+  },
+  { what: "Planted: a sibling model on some calls", note: "Caught two times in three.", flagged: "10 of 15" },
+  {
+    what: "Planted: 4-bit mixed into part of a provider's calls",
+    note: "On 36% to 58% of the calls. Missed every time.",
+    flagged: "0 of 14",
+  },
+  { what: "Clean controls", note: "A flag here would be a false accusation.", flagged: "0 of 55" },
+  {
+    what: "Real providers that declare 4-bit",
+    note: "Two providers: darkbloom/fp4 (4 of 6), which was in the data the detector was tuned on, and inferact-vllm/nvfp4 (2 of 2), which was not.",
+    flagged: "6 of 8",
+  },
+  { what: "Real providers that declare 8-bit", note: "All declare fp8.", flagged: "0 of 31" },
+];
 
 export const REQUEST_HEADERS: { name: string; value: string }[] = [
   { name: "X-Bittensor-Version", value: "1" },

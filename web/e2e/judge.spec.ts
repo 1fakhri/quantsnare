@@ -45,6 +45,17 @@ for (const [name, width] of [
       // the fixture's netuid is synthetic (417): the page shows whatever the documents say
       await expect(page.getByRole("link", { name: /Open netuid 417 on taostats/ })).toHaveAttribute("href", "https://test.taostats.io/subnets/417");
       await expect(page.locator('pre[aria-label="quantsnare CLI"]')).toContainText("QS_NETWORK='test' uvx");
+      // what it catches and misses: right under the hero, a real table that fits the screen
+      const misses = page.getByRole("table", { name: /testnet rounds 11–21/i });
+      await expect(misses).toBeVisible();
+      await expect(misses.getByRole("row", { name: /4-bit mixed into part of a provider's calls.*0 of 14/ })).toBeVisible();
+      const box = (await misses.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+      expect(box.y).toBeLessThan((await page.getByRole("heading", { level: 2, name: "Five checks" }).boundingBox())!.y);
+      // step 5 leads with testnet
+      await expect(page.locator("#run-a-miner pre[aria-label]").first()).toContainText("cd quantsnare/subnet\nuv sync");
+      await expect(page.locator("#run-a-miner")).toContainText("btcli -n test subnets register --netuid 803");
       // step badges sit above their titles
       for (let i = 0; i < 5; i++) {
         const li = page.locator("ol > li").nth(i);

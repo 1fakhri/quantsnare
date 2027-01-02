@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import indexFixture from "@/lib/fixtures/index.json";
 import roundFixture from "@/lib/fixtures/round-1-revealed.json";
@@ -29,6 +29,8 @@ async function renderJudge() {
   return render(await JudgePage({ searchParams: Promise.resolve({}) } as never));
 }
 
+/** Step 5's option that needs no TAO. */
+const LOCAL_MINER = "On your own local chain (Docker, no TAO)";
 const copyValue = (label: string) => screen.getByLabelText(label, { selector: "pre" }).textContent ?? "";
 
 beforeEach(() => {
@@ -66,11 +68,11 @@ describe("/judge", () => {
     expect(cli.closest("[data-readonly-command]")!.textContent).toContain("can't be checked against a public chain");
     expect(document.body.textContent).not.toMatch(/staged|testnet deploy|netuid 803/i);
     // the repo is public: the miner quickstart is a normal, copyable command
-    const miner = copyValue("Reference miner on your own local chain");
-    expect(miner).toMatch(/^git clone https:\/\/github\.com\/1fakhri\/quantsnare && cd quantsnare\n/);
+    const miner = copyValue(LOCAL_MINER);
+    expect(miner).toMatch(/^git clone https:\/\/github\.com\/1fakhri\/quantsnare && cd quantsnare\/subnet\n/);
     expect(miner).toContain("scripts/localnet_bootstrap.py --miners 9");
     expect(miner).toContain("-e QS_WALLET_NAME=qs-miners");
-    expect(screen.getByLabelText("Reference miner on your own local chain", { selector: "pre" }).closest("[data-readonly-command]")).toBeNull();
+    expect(screen.getByLabelText(LOCAL_MINER, { selector: "pre" }).closest("[data-readonly-command]")).toBeNull();
     expect(document.getElementById("run-a-miner")).toBeTruthy();
     // step badges always sit on their own line above the title
     for (const li of document.querySelectorAll("ol > li")) {
@@ -128,8 +130,39 @@ describe("/judge", () => {
     expect(copyValue("quantsnare CLI")).toMatch(/^QS_NETWORK='test' uvx /);
     expect(document.querySelector("[data-readonly-command]")).toBeNull();
     expect(document.body.textContent).not.toMatch(/staged|testnet deploy|LOCAL CHAIN/);
+    // step 5 leads with joining testnet, the local chain second; full instructions in the README
+    const step5 = document.getElementById("run-a-miner")!;
+    expect([...step5.querySelectorAll("pre[aria-label]")].map((p) => p.getAttribute("aria-label"))).toEqual([
+      "1. Install and create a wallet",
+      "2. Register (spends testnet TAO)",
+      "3. Start, with your server's IP as QS_PUBLIC_IP",
+      LOCAL_MINER,
+    ]);
+    expect(step5.textContent).toContain("Join netuid 803");
+    expect(step5.querySelector('a[href="https://github.com/1fakhri/quantsnare#run-a-miner"]')).not.toBeNull();
+    expect(screen.getByTestId("judge-lede").textContent).toMatch(/Nothing here needs an account; only joining testnet in step 5 needs a wallet\.$/);
     // numbered from the documents: this data is all testnet, so no earlier-rounds limit
     expect(screen.queryByText("Earlier rounds")).toBeNull();
+  });
+
+  it("what it catches and what it misses: a real table above the checks, the misses included", async () => {
+    serve({ "index.json": testnetIndex, "rounds/1.json": testnetRound, "verdicts/latest.json": verdictsFixture });
+    await renderJudge();
+    const heading = screen.getByRole("heading", { level: 2, name: "What it catches and what it misses" });
+    const checks = screen.getByRole("heading", { level: 2, name: "Five checks" });
+    expect(heading.compareDocumentPosition(checks) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(heading.closest("section")!.textContent).toMatch(/testnet rounds 11–21/i);
+    const table = within(screen.getByRole("table", { name: /testnet rounds 11–21/i }));
+    expect(table.getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["Endpoint", "Flagged"]);
+    const row = (name: RegExp) => table.getByRole("rowheader", { name }).closest("tr")!;
+    expect(table.getAllByRole("rowheader")).toHaveLength(6);
+    const cell = (name: RegExp) => within(row(name)).getByRole("cell").textContent;
+    expect(cell(/4-bit mixed into part of a provider's calls/)).toBe("0 of 14");
+    expect(cell(/declare 4-bit/)).toBe("6 of 8");
+    expect(row(/declare 4-bit/).textContent).toMatch(/Two providers/);
+    expect(row(/declare 4-bit/).textContent).toMatch(/was in the data the detector was tuned on/);
+    expect(cell(/declare 8-bit/)).toBe("0 of 31");
+    expect(cell(/Clean controls/)).toBe("0 of 55");
   });
 
   it("testnet subnet, latest reveal still a local round: the subnet is live, that round's chain check is not", async () => {

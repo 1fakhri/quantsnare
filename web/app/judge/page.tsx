@@ -16,9 +16,13 @@ import {
   API_ERRORS,
   DEFAULT_MODEL,
   DEMO,
+  DETECTION_ROUNDS,
+  DETECTION_ROWS,
+  LOCAL_MINER_COMMAND,
   PY_VERIFY_SNIPPET,
   REQUEST_HEADERS,
   SIGNED_PAYLOAD_LINES,
+  TESTNET_MINER,
   TS_VERIFY_SNIPPET,
   apiExampleBody,
   callApiCommand,
@@ -50,12 +54,6 @@ export const metadata: Metadata = { title: "Verify it yourself · Quantsnare" };
 
 const CONTAINER = "mx-auto max-w-[1240px] px-6 md:px-10";
 const PLACEHOLDER_VALIDATOR = "<validator ss58>";
-/** Step 5, the README's quickstart: the bootstrap's demo wallet is qs-miners, hotkey miner-1. */
-const MINER_COMMAND = [
-  `git clone ${REPO_URL} && cd quantsnare`,
-  "docker compose run --rm dev uv run python scripts/localnet_bootstrap.py --miners 9",
-  "docker compose run --rm -e QS_WALLET_NAME=qs-miners dev uv run quantsnare miner --kind reference --hotkey miner-1",
-].join("\n");
 
 /** "local": the data behind that item ran on a local chain, so no public chain can confirm it. */
 type Live = "live" | "local";
@@ -166,7 +164,8 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               The plan-hash check below takes under a minute.{" "}
               {live === 5 ? "" : `${cap(WORDS[5 - live])} ${5 - live === 1 ? "needs" : "need"} a public chain, and this data ran on a local one. `}
               Each round&apos;s plan is hashed and committed before any probe runs, miners&apos; verdicts stay sealed
-              until it reveals, and the buyer list is signed by the validator. Nothing here needs an account.
+              until it reveals, and the buyer list is signed by the validator. Nothing here needs an account
+              {m.local ? "." : "; only joining testnet in step 5 needs a wallet."}
             </p>
             <div className="mt-8 min-w-0">
               <CopyField
@@ -221,6 +220,8 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
             </ul>
           </aside>
         </section>
+
+        <Detection />
 
         {/* ------------------------------------------------------------ checklist */}
         <section aria-labelledby="checklist" className="border-t border-line py-14 md:py-20">
@@ -348,15 +349,30 @@ export default async function JudgePage({ searchParams }: PageProps<"/judge">) {
               title="Run the reference miner"
               body={
                 <>
+                  {!m.local && (
+                    <>
+                      Join netuid {TESTNET.netuid} and be scored on the same hidden faults as our miners. You need Linux,
+                      macOS or WSL with a public IPv4 address and one open TCP port, git, uv and a little testnet TAO.{" "}
+                    </>
+                  )}
                   The{" "}
-                  <a href={`${REPO_URL}#run-a-miner`} className="text-fg-1 underline decoration-line-strong underline-offset-4 hover:decoration-fg-2">
-                    README quickstart
-                  </a>
-                  , on your own local chain: it needs Docker and no API key. The first build takes a few minutes.
+                  <a href={`${REPO_URL}#run-a-miner`} className={inlineLink}>
+                    README
+                  </a>{" "}
+                  has the full instructions{m.local ? "" : ", including where to get TAO and when to expect a score"}.{" "}
+                  {m.local ? "This" : "The local chain"} needs only git and Docker; the first build takes a few minutes.
                 </>
               }
             >
-              <CopyField label="Reference miner on your own local chain" value={MINER_COMMAND} />
+              {!m.local && (
+                <>
+                  <CopyField label="1. Install and create a wallet" value={TESTNET_MINER.install} />
+                  <CopyField label="2. Register (spends testnet TAO)" value={TESTNET_MINER.register} />
+                  <CopyField label="3. Start, with your server's IP as QS_PUBLIC_IP" value={TESTNET_MINER.start} />
+                  <Expected className="mb-5">{"served axon <your ip>:8091"}</Expected>
+                </>
+              )}
+              <CopyField label="On your own local chain (Docker, no TAO)" value={LOCAL_MINER_COMMAND} />
               <Expected>{"ok: register miner-9   (bootstrap)\nINFO quantsnare.cli: miner miner-1 (reference) <ss58> on <ip>:8091\nINFO quantsnare.cli: served axon <ip>:8091"}</Expected>
             </Step>
           </ol>
@@ -502,6 +518,55 @@ function ExpectedOutput({ text }: { text: string }) {
         </dl>
       </div>
     </>
+  );
+}
+
+/** What the network catches and misses, right under the hero. The misses get the same type as the catches. */
+function Detection() {
+  const head = "px-5 py-2.5 font-mono text-label font-normal tracking-[0.08em] text-fg-3 uppercase";
+  return (
+    <section aria-labelledby="detection" className="grid grid-cols-1 gap-6 border-t border-line py-14 md:py-20 lg:grid-cols-12 lg:gap-10">
+      <div className="lg:col-span-4">
+        <h2 id="detection" className="text-h3 font-medium tracking-tight text-balance text-fg-1">
+          What it catches and what it misses
+        </h2>
+        <p className="mt-3 max-w-[42ch] text-pretty text-meta text-fg-2">
+          How often the miners&apos; combined answer flagged an endpoint as degraded in testnet rounds{" "}
+          <span className="whitespace-nowrap">{DETECTION_ROUNDS}</span>. Newer rounds aren&apos;t counted here. Real
+          providers aren&apos;t scored, because nobody knows for certain what they serve.
+        </p>
+        <a href={`${REPO_URL}/blob/main/evidence/testnet-803/ROUNDS.md`} className={cn(linkButton, "mt-2")}>
+          Round by round, in the repo
+          <ArrowUpRight aria-hidden weight="regular" className="size-4" />
+        </a>
+      </div>
+      <div className="min-w-0 self-start overflow-hidden rounded-panel border border-line bg-surface-1 lg:col-span-8">
+        <table className="w-full text-left text-meta">
+          <caption className="sr-only">How often each kind of endpoint was flagged as degraded, testnet rounds {DETECTION_ROUNDS}</caption>
+          <thead>
+            <tr className="border-b border-line">
+              <th scope="col" className={head}>
+                Endpoint
+              </th>
+              <th scope="col" className={cn(head, "text-right")}>
+                Flagged
+              </th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {DETECTION_ROWS.map((r) => (
+              <tr key={r.what}>
+                <th scope="row" className="px-5 py-3 font-normal text-fg-1">
+                  <span className="block text-balance">{r.what}</span>
+                  <span className="mt-0.5 block text-pretty text-fg-2 [overflow-wrap:anywhere]">{r.note}</span>
+                </th>
+                <td className="px-5 py-3 text-right align-top font-mono whitespace-nowrap text-fg-1 tabular-nums">{r.flagged}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
   );
 }
 

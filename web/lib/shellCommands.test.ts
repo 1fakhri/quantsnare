@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { callApiCommand } from "./judgeDocs";
+import { TESTNET } from "./deployment";
+import { callApiCommand, LOCAL_MINER_COMMAND, TESTNET_MINER } from "./judgeDocs";
 import { uvxVerifyCommand, verifyCommand } from "./round";
 import { shQuote } from "./shell";
 
@@ -41,5 +44,42 @@ describe("copyable commands", () => {
       expect(callApiCommand(bad)).toBeNull();
     }
     expect(callApiCommand(KEY)).toContain(`--receiver '${KEY}'`);
+  });
+});
+
+/** The commands in one README heading's ```sh blocks, in order, without their trailing comments. */
+function readmeCommands(heading: string): string[] {
+  const readme = readFileSync(join(process.cwd(), "..", "README.md"), "utf8").replace(/\r\n/g, "\n");
+  const start = readme.indexOf(`\n${heading}\n`);
+  if (start === -1) throw new Error(`README has no heading "${heading}"`);
+  const body = readme.slice(start + heading.length + 2);
+  const end = body.search(/^#{2,3} /m);
+  const section = end === -1 ? body : body.slice(0, end);
+  return [...section.matchAll(/^```sh\n([\s\S]*?)^```/gm)].flatMap(([, code]) =>
+    code.split("\n").map((l) => l.replace(/\s+#.*$/, "")).filter(Boolean),
+  );
+}
+
+describe("/judge step 5: the README's miner commands, exactly", () => {
+  const testnet = readmeCommands("### On testnet (netuid 803)");
+  const local = readmeCommands("### On your own local chain");
+
+  it("testnet: every line is the README's, in its order, on the deployed netuid", () => {
+    const shown = [TESTNET_MINER.install, TESTNET_MINER.register, TESTNET_MINER.start].join("\n").split("\n");
+    expect(testnet.filter((l) => shown.includes(l))).toEqual(shown);
+    expect(TESTNET_MINER.register).toContain(`--netuid ${TESTNET.netuid} `);
+    expect(TESTNET_MINER.start).toContain(`QS_NETUID=${TESTNET.netuid} `);
+  });
+
+  it("the start block is the README's whole block: no export left out", () => {
+    const from = testnet.findIndex((l) => l.startsWith("export QS_NETWORK"));
+    const to = testnet.indexOf("uv run quantsnare miner --kind reference");
+    expect(from).toBeGreaterThan(-1);
+    expect(TESTNET_MINER.start.split("\n")).toEqual(testnet.slice(from, to + 1));
+  });
+
+  it("local chain: the README's clone line, then its whole local block", () => {
+    expect(LOCAL_MINER_COMMAND.split("\n")).toEqual([testnet[0], ...local]);
+    expect(testnet[0]).toMatch(/^git clone /);
   });
 });
